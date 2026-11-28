@@ -188,6 +188,19 @@ async function getCatalog(req, res, next) {
   }
 }
 
+async function getTransfersDelta(req, res) {
+  try {
+    if (req.query?.branch_id) {
+      notificationsService.recordHeartbeat(req.query.branch_id, 'online');
+    }
+    const delta = await syncService.exportTransfersDelta(req.query?.since || null);
+    res.json(delta);
+  } catch (err) {
+    console.error('Export transfers delta failed:', err);
+    res.status(500).json({ error: err.message });
+  }
+}
+
 async function pull(req, res, next) {
   try {
     const result = await syncService.pullCatalogFromCentral();
@@ -269,6 +282,7 @@ module.exports = {
   ping,
   apply,
   getCatalog,
+  getTransfersDelta,
   pull,
   getStatus,
   run,

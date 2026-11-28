@@ -8,6 +8,7 @@ const {
   getBranchCleanName,
   getReportBranchTitle,
   getReportBranchId,
+  extractDailyTrackItems,
 } = require('./reports.helpers');
 
 // Global styling palette matching reference workbook exactly
@@ -803,68 +804,8 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
     if (keyId) advanceByEmp.set(keyId, combined);
   });
 
-  // Track 4: Expenses & Drawer Deductions
-  const deductionItems = [];
-  (d?.expenses || []).forEach(exp => {
-    const expMethod = formatPaymentMethodLabel(exp);
-    const desc = exp.payment_method && exp.payment_method !== 'cash'
-      ? `${exp.description} (${expMethod})`
-      : exp.description;
-    deductionItems.push({
-      description: desc,
-      amount: Number(exp.amount || 0),
-    });
-  });
-  (d?.supplier_payments || []).forEach(sp => {
-    deductionItems.push({
-      description: `سداد مورد (كاش): ${sp.supplier_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-      amount: Number(sp.amount || 0),
-    });
-  });
-  (d?.salary_drawer_payments || []).forEach(sp => {
-    deductionItems.push({
-      description: `صرف راتب (كاش من الدرج): ${sp.employee_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-      amount: Number(sp.amount || 0),
-    });
-  });
-
-  // Track 3: Separate Electronic Payments
-  const electronicPayments = [];
-  (d?.sales_invoices || []).forEach(inv => {
-    if (inv.payment_splits && Array.isArray(inv.payment_splits) && inv.payment_splits.length > 0) {
-      inv.payment_splits.forEach(s => {
-        const m = (s.method || '').toLowerCase();
-        const a = Number(s.amount || 0);
-        if (a > 0 && m !== 'cash') {
-          let label = 'إلكتروني';
-          if (m === 'card' || m === 'visa') label = 'فيزا';
-          else if (m === 'bank_transfer' || m === 'bank' || m === 'instapay') label = 'انستاباي';
-          else if (m === 'wallet') label = 'فودافون كاش';
-          electronicPayments.push({
-            type: label,
-            ref: inv.invoice_number || inv.id,
-            amount: a,
-            notes: inv.seller_name || '',
-          });
-        }
-      });
-    } else {
-      const pm = (inv.payment_method || '').toLowerCase();
-      const cardAmt = Number(inv.card_amount || 0);
-      const bankAmt = Number(inv.bank_transfer_amount || 0);
-      const walletAmt = Number(inv.wallet_amount || 0);
-      if (cardAmt > 0) electronicPayments.push({ type: 'فيزا', ref: inv.invoice_number, amount: cardAmt });
-      if (bankAmt > 0) electronicPayments.push({ type: 'انستاباي', ref: inv.invoice_number, amount: bankAmt });
-      if (walletAmt > 0) electronicPayments.push({ type: 'فودافون كاش', ref: inv.invoice_number, amount: walletAmt });
-      if (cardAmt === 0 && bankAmt === 0 && walletAmt === 0 && pm !== 'cash' && Number(inv.paid_amount || 0) > 0) {
-        let label = 'إلكتروني';
-        if (pm === 'visa' || pm === 'card') label = 'فيزا';
-        else if (pm === 'bank_transfer' || pm === 'instapay') label = 'انستاباي';
-        else if (pm === 'wallet') label = 'فودافون كاش';
-        electronicPayments.push({ type: label, ref: inv.invoice_number || inv.id, amount: Number(inv.paid_amount || 0) });
-      }
-    }
-  });
+  // Track 4: Expenses & Drawer Deductions & Track 3: Separate Electronic Payments
+  const { deductionItems, electronicPayments } = extractDailyTrackItems(d);
 
   const maxRows = Math.max(
     (d?.sales_invoices || []).length,
@@ -957,7 +898,12 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
   r76.getCell(4).value = { formula: 'SUM(D3:D75)', result: d?.summary?.total_sales || 0 };
   r76.getCell(5).value = { formula: 'SUM(E3:E75)', result: d?.summary?.total_paid || 0 };
   r76.getCell(10).value = { formula: 'SUM(J3:J75)', result: d?.summary?.total_advances || 0 };
-  const totalL76 = (d?.summary?.total_expenses || 0) + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
+  const cashExpL76 = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
+    ? Number(d.summary.cash_expenses || 0)
+    : (d?.expenses
+      ? (d.expenses || []).reduce((s, exp) => (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(String(exp.payment_method || 'cash').toLowerCase().trim()) ? s + Number(exp.amount || 0) : s), 0)
+      : Number(d?.summary?.total_expenses || 0));
+  const totalL76 = cashExpL76 + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
   r76.getCell(12).value = { formula: 'SUM(L3:L75)', result: totalL76 };
   const totalElectronic = Number(d?.summary?.electronic_collections || 0);
   r76.getCell(15).value = { formula: 'SUM(O3:O75)', result: totalElectronic };
@@ -1587,13 +1533,28 @@ async function generateExpensesReportExcel(expensesData, options = {}) {
   const summary = expensesData.summary || {};
   const categories = Array.isArray(expensesData.categories) ? expensesData.categories : [];
 
-  ws.mergeCells('A4:C4');
+  const computedCash = expenses.reduce((sum, e) => {
+    const pm = String(e.payment_method || 'cash').toLowerCase().trim();
+    return ['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(pm) ? sum + Number(e.amount || 0) : sum;
+  }, 0);
+  const totalSummaryAmt = Number(summary.total_amount ?? expenses.reduce((sum, e) => sum + Number(e.amount || 0), 0));
+  const cashTotalVal = summary.cash_amount !== undefined ? Number(summary.cash_amount || 0) : computedCash;
+  const elecTotalVal = summary.electronic_amount !== undefined ? Number(summary.electronic_amount || 0) : Math.max(0, totalSummaryAmt - cashTotalVal);
+
+  ws.mergeCells('A4:B4');
   ws.getCell('A4').value = `إجمالي عدد السندات: ${Number(summary.total_count || expenses.length).toLocaleString('en-US')}`;
   ws.getCell('A4').font = { name: 'Arial', size: 10, bold: true };
 
-  ws.mergeCells('D4:F4');
-  ws.getCell('D4').value = formatMoneyLabel('إجمالي المصروفات', summary.total_amount);
-  ws.getCell('D4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFE11D48' } };
+  ws.mergeCells('C4:D4');
+  ws.getCell('C4').value = formatMoneyLabel('مصروفات كاش (بالدرج)', cashTotalVal);
+  ws.getCell('C4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFB45309' } };
+
+  ws.mergeCells('E4:F4');
+  ws.getCell('E4').value = formatMoneyLabel('مصروفات إلكترونية', elecTotalVal);
+  ws.getCell('E4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF1D4ED8' } };
+
+  ws.getCell('G4').value = formatMoneyLabel('إجمالي المصروفات', totalSummaryAmt);
+  ws.getCell('G4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFE11D48' } };
 
   ws.getRow(4).height = 24;
   ws.getRow(5).height = 10;
@@ -1605,6 +1566,7 @@ async function generateExpensesReportExcel(expensesData, options = {}) {
     'التصنيف',
     'البيان / الملاحظات',
     'الفرع',
+    'طريقة الدفع',
     'المبلغ (ج.م)',
   ];
   styleHeaderRow(headerRow);
@@ -1621,16 +1583,17 @@ async function generateExpensesReportExcel(expensesData, options = {}) {
       sanitizeFormulaValue(e.category || 'عام'),
       sanitizeFormulaValue(e.notes || '-'),
       sanitizeFormulaValue(e.branch_name || '-'),
+      sanitizeFormulaValue(formatPaymentMethodLabel(e)),
       amount,
     ];
     styleDataRow(row, idx % 2 === 1);
-    row.getCell(6).numFmt = '#,##0.00';
+    row.getCell(7).numFmt = '#,##0.00';
   });
 
   const totalRow = ws.getRow(7 + expenses.length);
-  totalRow.values = ['الإجمالي', '', '', '', '', totalAmount];
+  totalRow.values = ['الإجمالي', '', '', '', '', '', totalAmount];
   styleTotalRow(totalRow);
-  totalRow.getCell(6).numFmt = '#,##0.00';
+  totalRow.getCell(7).numFmt = '#,##0.00';
 
   autoFitColumns(ws);
 
@@ -1718,20 +1681,21 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
 
   const items = Array.isArray(inventoryData.items) ? inventoryData.items : [];
   const summary = inventoryData.summary || {};
+  const canSeeCost = summary.total_cost_value !== null && summary.total_cost_value !== undefined;
 
   ws.mergeCells('A4:C4');
   ws.getCell('A4').value = `إجمالي الأصناف: ${Number(summary.total_items || items.length).toLocaleString('en-US')}`;
   ws.getCell('A4').font = { name: 'Arial', size: 10, bold: true };
 
   ws.mergeCells('D4:F4');
-  ws.getCell('D4').value = `إجمالي كميات القطع: ${Number(summary.total_quantity || 0).toLocaleString('en-US')} قطعة`;
+  ws.getCell('D4').value = `إجمالي كميات القطع: ${Number(summary.total_quantity || 0).toLocaleString('en-US')} قطعة (بالطريق: ${Number(summary.total_in_transit || 0).toLocaleString('en-US')})`;
   ws.getCell('D4').font = { name: 'Arial', size: 10, bold: true };
 
   ws.mergeCells('G4:I4');
   ws.getCell('G4').value = formatMoneyLabel('القيمة بسعر البيع', summary.total_retail_value);
   ws.getCell('G4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF15803D' } };
 
-  if (summary.total_cost_value !== null && summary.total_cost_value !== undefined) {
+  if (canSeeCost) {
     ws.mergeCells('J4:L4');
     ws.getCell('J4').value = formatMoneyLabel('القيمة بسعر التكلفة', summary.total_cost_value);
     ws.getCell('J4').font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF4338CA' } };
@@ -1740,8 +1704,7 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
   ws.getRow(4).height = 24;
   ws.getRow(5).height = 10;
 
-  const headerRow = ws.getRow(6);
-  headerRow.values = [
+  const headerCols = [
     'كود الصنف',
     'اسم المنتج',
     'قسم البضاعة',
@@ -1749,25 +1712,31 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
     'القسم / التصنيف',
     'اللون',
     'المقاس',
+    'تفصيل المقاسات',
     'الرصيد الحالي',
+    'بضاعة بالطريق',
     'حد الطلب',
     'سعر البيع (ج.م)',
-    'سعر التكلفة (ج.م)',
+    ...(canSeeCost ? ['سعر التكلفة (ج.م)'] : []),
     'إجمالي قيمة البيع (ج.م)',
-    'إجمالي قيمة التكلفة (ج.م)',
+    ...(canSeeCost ? ['إجمالي قيمة التكلفة (ج.م)'] : []),
     'حالة المخزون',
   ];
+  const headerRow = ws.getRow(6);
+  headerRow.values = headerCols;
   styleHeaderRow(headerRow);
 
   let totalQty = 0;
+  let totalInTransit = 0;
   let totalRetail = 0;
   let totalCost = 0;
 
   items.forEach((item, idx) => {
     const row = ws.getRow(7 + idx);
     const qty = Number(item.stock_level || 0);
+    const inTransit = Number(item.in_transit_qty || 0);
     const price = Number(item.price || 0);
-    const cost = item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
+    const cost = canSeeCost && item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
     const retailVal = qty * price;
     const costVal = cost !== null ? qty * cost : null;
     const genderLabel = item.gender === 'women' || item.gender === 'حريمي'
@@ -1775,10 +1744,11 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
       : (item.gender === 'both' || item.gender === 'مشترك' || item.gender === 'كلاهما' ? 'مشترك' : 'رجالي');
 
     totalQty += qty;
+    totalInTransit += inTransit;
     totalRetail += retailVal;
     if (costVal !== null) totalCost += costVal;
 
-    row.values = [
+    const rowValues = [
       sanitizeFormulaValue(String(item.id || '-')),
       sanitizeFormulaValue(item.name || '-'),
       genderLabel,
@@ -1786,21 +1756,29 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
       sanitizeFormulaValue(item.category || 'عام'),
       sanitizeFormulaValue(item.color || '-'),
       sanitizeFormulaValue(item.size_cut || '-'),
+      sanitizeFormulaValue(item.sizes_summary || '-'),
       qty,
+      inTransit,
       Number(item.min_stock_level || 5),
       price,
-      cost !== null ? cost : '-',
+      ...(canSeeCost ? [cost !== null ? cost : 0] : []),
       retailVal,
-      costVal !== null ? costVal : '-',
+      ...(canSeeCost ? [costVal !== null ? costVal : 0] : []),
       item.is_low_stock ? 'منخفض' : 'متوفر',
     ];
+    row.values = rowValues;
     styleDataRow(row, idx % 2 === 1);
-    row.getCell(8).numFmt = '#,##0';
     row.getCell(9).numFmt = '#,##0';
-    row.getCell(10).numFmt = '#,##0.00';
-    if (cost !== null) row.getCell(11).numFmt = '#,##0.00';
+    row.getCell(10).numFmt = '#,##0';
+    row.getCell(11).numFmt = '#,##0';
     row.getCell(12).numFmt = '#,##0.00';
-    if (costVal !== null) row.getCell(13).numFmt = '#,##0.00';
+    if (canSeeCost) {
+      row.getCell(13).numFmt = '#,##0.00';
+      row.getCell(14).numFmt = '#,##0.00';
+      row.getCell(15).numFmt = '#,##0.00';
+    } else {
+      row.getCell(13).numFmt = '#,##0.00';
+    }
   });
 
   const totalRow = ws.getRow(7 + items.length);
@@ -1812,18 +1790,25 @@ async function generateInventoryReportExcel(inventoryData, options = {}) {
     '',
     '',
     '',
+    '',
     totalQty,
+    totalInTransit,
     '',
     '',
-    '',
+    ...(canSeeCost ? [''] : []),
     totalRetail,
-    totalCost > 0 ? totalCost : '-',
+    ...(canSeeCost ? [totalCost] : []),
     '',
   ];
   styleTotalRow(totalRow);
-  totalRow.getCell(8).numFmt = '#,##0';
-  totalRow.getCell(12).numFmt = '#,##0.00';
-  if (totalCost > 0) totalRow.getCell(13).numFmt = '#,##0.00';
+  totalRow.getCell(9).numFmt = '#,##0';
+  totalRow.getCell(10).numFmt = '#,##0';
+  if (canSeeCost) {
+    totalRow.getCell(14).numFmt = '#,##0.00';
+    totalRow.getCell(15).numFmt = '#,##0.00';
+  } else {
+    totalRow.getCell(13).numFmt = '#,##0.00';
+  }
 
   autoFitColumns(ws);
   return wb.xlsx.writeBuffer();
@@ -2684,17 +2669,26 @@ function buildSalaryWorksheet(salWs, salaryData, branding = {}, month = '', isCo
     r.getCell(16).value = extraDed || '';
 
     const allowedLv = Number(emp.allowed_leave_days ?? 4);
+    const hasAbsOverride = Boolean(emp.has_absent_override || (emp.absent_days_override !== null && emp.absent_days_override !== undefined));
+    const hasLeaveOverride = Boolean(emp.has_leave_override || (emp.leave_days_override !== null && emp.leave_days_override !== undefined));
+    const hasHalfOverride = Boolean(emp.has_half_day_override || (emp.half_days_override !== null && emp.half_days_override !== undefined));
 
     if (isConsolidated) {
       r.getCell(17).value = { formula: `SUMIF('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!J:J)`, result: Number(emp.advances || 0) };
       r.getCell(17).numFmt = '#,##0.00';
-      r.getCell(18).value = { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*غياب*")`, result: Number(emp.absent_days || 0) };
+      r.getCell(18).value = hasAbsOverride
+        ? Number(emp.absent_days || 0)
+        : { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*غياب*")`, result: Number(emp.absent_days || 0) };
       r.getCell(19).value = { formula: `R${rIdx} * J${rIdx} * 2`, result: Number(emp.absent_deduction || 0) };
       r.getCell(19).numFmt = '#,##0.00';
-      r.getCell(20).value = { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*جاز*")`, result: Number(emp.leave_days || 0) };
+      r.getCell(20).value = hasLeaveOverride
+        ? Number(emp.leave_days || 0)
+        : { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*جاز*")`, result: Number(emp.leave_days || 0) };
       r.getCell(21).value = { formula: `IF(T${rIdx} > ${allowedLv}, (T${rIdx} - ${allowedLv}) * J${rIdx}, 0)`, result: Number(emp.leave_deduction || 0) };
       r.getCell(21).numFmt = '#,##0.00';
-      r.getCell(22).value = { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*نص يوم*")`, result: Number(emp.half_days || 0) };
+      r.getCell(22).value = hasHalfOverride
+        ? Number(emp.half_days || 0)
+        : { formula: `COUNTIFS('MASTER SHEET'!I:I, B${rIdx}, 'MASTER SHEET'!T:T, "*نص يوم*")`, result: Number(emp.half_days || 0) };
       r.getCell(23).value = { formula: `V${rIdx} * (J${rIdx} / 2)`, result: Number(emp.half_day_deduction || 0) };
       r.getCell(23).numFmt = '#,##0.00';
     } else {
@@ -3009,68 +3003,8 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
       if (keyId) advanceByEmp.set(keyId, combined);
     });
 
-    // Deduction Track
-    const deductionItems = [];
-    (d?.expenses || []).forEach(exp => {
-      const expMethod = formatPaymentMethodLabel(exp);
-      const desc = exp.payment_method && exp.payment_method !== 'cash'
-        ? `${exp.description} (${expMethod})`
-        : exp.description;
-      deductionItems.push({
-        description: desc,
-        amount: Number(exp.amount || 0),
-      });
-    });
-    (d?.supplier_payments || []).forEach(sp => {
-      deductionItems.push({
-        description: `سداد مورد (كاش): ${sp.supplier_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-        amount: Number(sp.amount || 0),
-      });
-    });
-    (d?.salary_drawer_payments || []).forEach(sp => {
-      deductionItems.push({
-        description: `راتب من الدرج: ${sp.employee_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-        amount: Number(sp.amount || 0),
-      });
-    });
-
-    // Electronic Payments Track
-    const electronicPayments = [];
-    (d?.sales_invoices || []).forEach(inv => {
-      if (inv.payment_splits && Array.isArray(inv.payment_splits) && inv.payment_splits.length > 0) {
-        inv.payment_splits.forEach(s => {
-          const m = (s.method || '').toLowerCase();
-          const a = Number(s.amount || 0);
-          if (a > 0 && m !== 'cash') {
-            let label = 'إلكتروني';
-            if (m === 'card' || m === 'visa') label = 'فيزا';
-            else if (m === 'bank_transfer' || m === 'bank' || m === 'instapay') label = 'انستاباي';
-            else if (m === 'wallet') label = 'فودافون كاش';
-            electronicPayments.push({
-              type: label,
-              ref: inv.invoice_number || inv.id,
-              amount: a,
-              notes: inv.seller_name || '',
-            });
-          }
-        });
-      } else {
-        const pm = (inv.payment_method || '').toLowerCase();
-        const cardAmt = Number(inv.card_amount || 0);
-        const bankAmt = Number(inv.bank_transfer_amount || 0);
-        const walletAmt = Number(inv.wallet_amount || 0);
-        if (cardAmt > 0) electronicPayments.push({ type: 'فيزا', ref: inv.invoice_number, amount: cardAmt });
-        if (bankAmt > 0) electronicPayments.push({ type: 'انستاباي', ref: inv.invoice_number, amount: bankAmt });
-        if (walletAmt > 0) electronicPayments.push({ type: 'فودافون كاش', ref: inv.invoice_number, amount: walletAmt });
-        if (cardAmt === 0 && bankAmt === 0 && walletAmt === 0 && pm !== 'cash' && Number(inv.paid_amount || 0) > 0) {
-          let label = 'إلكتروني';
-          if (pm === 'visa' || pm === 'card') label = 'فيزا';
-          else if (pm === 'bank_transfer' || pm === 'instapay') label = 'انستاباي';
-          else if (pm === 'wallet') label = 'فودافون كاش';
-          electronicPayments.push({ type: label, ref: inv.invoice_number || inv.id, amount: Number(inv.paid_amount || 0) });
-        }
-      }
-    });
+    // Deduction Track & Electronic Payments Track
+    const { deductionItems, electronicPayments } = extractDailyTrackItems(d);
 
     const maxRows = Math.max(
       (d?.sales_invoices || []).length,
@@ -3159,7 +3093,12 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
     rTot.getCell(4).value = { formula: `SUM(D${blockStart}:D${blockEnd})`, result: d?.summary?.total_sales || 0 };
     rTot.getCell(5).value = { formula: `SUM(E${blockStart}:E${blockEnd})`, result: d?.summary?.total_paid || 0 };
     rTot.getCell(10).value = { formula: `SUM(J${blockStart}:J${blockEnd})`, result: d?.summary?.total_advances || 0 };
-    const totalL = (d?.summary?.total_expenses || 0)
+    const cashExpMaster = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
+      ? Number(d.summary.cash_expenses || 0)
+      : (d?.expenses
+        ? (d.expenses || []).reduce((s, exp) => (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(String(exp.payment_method || 'cash').toLowerCase().trim()) ? s + Number(exp.amount || 0) : s), 0)
+        : Number(d?.summary?.total_expenses || 0));
+    const totalL = cashExpMaster
       + (d?.summary?.total_supplier_cash_payments || 0)
       + (d?.summary?.total_salary_cash_payments || 0);
     rTot.getCell(12).value = { formula: `SUM(L${blockStart}:L${blockEnd})`, result: totalL };

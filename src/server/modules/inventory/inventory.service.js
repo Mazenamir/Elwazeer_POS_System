@@ -30,6 +30,16 @@ const auditService = require('../audit/audit.service');
 
 const TRANSFER_LIST_LIMIT = 200;
 
+function touchSyncActivity() {
+  if (config.IS_BRANCH_MODE) return;
+  try {
+    const syncService = require('../sync/sync.service');
+    if (typeof syncService.touchServerMutation === 'function') {
+      syncService.touchServerMutation();
+    }
+  } catch {}
+}
+
 // 12-digit numeric barcode used when a size row is saved without an explicit barcode.
 function generateNumericBarcode() {
   const ts = Date.now().toString().slice(-6);
@@ -1757,6 +1767,10 @@ async function updateProduct(id, body, user, file = null) {
           VALUES (?, ?, ?)
           ON CONFLICT(inventory_id, branch_id) DO UPDATE SET stock_level = excluded.stock_level
         `).run(id, targetBranchId, nextStock);
+        const branchSzRows = db.sqlite.prepare('SELECT id FROM inventory_sizes WHERE inventory_id = ? AND branch_id = ?').all(id, targetBranchId);
+        if (branchSzRows.length === 1) {
+          db.sqlite.prepare('UPDATE inventory_sizes SET stock_level = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(nextStock, branchSzRows[0].id);
+        }
         const totalRes = db.sqlite.prepare('SELECT COALESCE(SUM(stock_level), 0) AS total FROM inventory_branches WHERE inventory_id = ?').get(id);
         db.sqlite.prepare('UPDATE inventory SET stock_level = ? WHERE id = ?').run(Number(totalRes?.total || 0), id);
       }
@@ -1933,6 +1947,10 @@ async function updateProduct(id, body, user, file = null) {
           'INSERT INTO inventory_branches (inventory_id, branch_id, stock_level) VALUES ($1, $2, $3) ON CONFLICT (inventory_id, branch_id) DO UPDATE SET stock_level = EXCLUDED.stock_level',
           [id, targetBranchId, stock_level]
         );
+        const branchSzRes = await tx.query('SELECT id FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2', [id, targetBranchId]);
+        if (branchSzRes.rows.length === 1) {
+          await tx.query('UPDATE inventory_sizes SET stock_level = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [stock_level, branchSzRes.rows[0].id]);
+        }
       }
 
       const afterStockRes = await tx.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2', [id, targetBranchId]);
@@ -2238,15 +2256,17 @@ async function transferStock(body, user) {
     const creatorName = user?.full_name || user?.name || user?.username || null;
     const reqPriority = priority === 'urgent' ? 'urgent' : 'normal';
     const reqNotes = notes && String(notes).trim() ? String(notes).trim() : null;
+    const reqUuid = crypto.randomUUID();
     const reqRes = await db.query(
-      'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id',
-      [inventory_id, from_branch_id, to_branch_id, transferQty, 'requested', sizesDataJson, creatorId, creatorName, reqNotes, reqPriority]
+      'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP) RETURNING id',
+      [inventory_id, from_branch_id, to_branch_id, transferQty, 'requested', sizesDataJson, creatorId, creatorName, reqNotes, reqPriority, reqUuid]
     );
     const reqId = reqRes.rows?.[0]?.id || reqRes.lastInsertRowid || null;
     if (config.IS_BRANCH_MODE) {
       try {
         await queueSyncOperation(db, null, 'stock_transfer', 'request', reqId, to_branch_id, {
           id: reqId,
+          offline_uuid: reqUuid,
           inventory_id,
           from_branch_id,
           to_branch_id,
@@ -2261,11 +2281,14 @@ async function transferStock(body, user) {
       } catch (e) {
         console.warn('Failed to queue stock_transfer request sync:', e.message);
       }
+    } else {
+      touchSyncActivity();
     }
-    return { success: true, message: 'تم إرسال طلب بضاعة للفرع الآخر بنجاح' };
+    return { success: true, id: reqId, offline_uuid: reqUuid, message: 'تم إرسال طلب بضاعة للفرع الآخر بنجاح' };
   }
 
   const isDirect = direct_transfer !== false;
+  const transferUuid = crypto.randomUUID();
 
   await db.transaction(async (tx) => {
     let matchedSourceSizes = [];
@@ -2314,6 +2337,7 @@ async function transferStock(body, user) {
       inventoryId: inventory_id,
       branchId: from_branch_id,
       quantityDelta: -transferQty,
+      skipSizeUpdate: normalizedSizes.length > 0,
     });
 
     const senderId = await resolveExistingUserId(tx, user?.id);
@@ -2338,17 +2362,18 @@ async function transferStock(body, user) {
         inventoryId: inventory_id,
         branchId: to_branch_id,
         quantityDelta: transferQty,
+        skipSizeUpdate: normalizedSizes.length > 0,
       });
 
       const stRes = await tx.query(
-        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id',
-        [inventory_id, from_branch_id, to_branch_id, transferQty, 'completed', sizesDataJson, senderId, senderName, senderId, senderName, senderId, senderName]
+        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP) RETURNING id',
+        [inventory_id, from_branch_id, to_branch_id, transferQty, 'completed', sizesDataJson, senderId, senderName, senderId, senderName, senderId, senderName, transferUuid]
       );
       transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
     } else {
       const stRes = await tx.query(
-        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id',
-        [inventory_id, from_branch_id, to_branch_id, transferQty, 'pending', sizesDataJson, senderId, senderName, senderId, senderName]
+        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP) RETURNING id',
+        [inventory_id, from_branch_id, to_branch_id, transferQty, 'pending', sizesDataJson, senderId, senderName, senderId, senderName, transferUuid]
       );
       transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
     }
@@ -2357,6 +2382,7 @@ async function transferStock(body, user) {
       try {
         await queueSyncOperation(tx, null, 'stock_transfer', 'transfer', transferRecordId, from_branch_id, {
           id: transferRecordId,
+          offline_uuid: transferUuid,
           inventory_id,
           from_branch_id,
           to_branch_id,
@@ -2375,15 +2401,11 @@ async function transferStock(body, user) {
         console.warn('Failed to queue stock_transfer sync:', e.message);
       }
     }
-
-    // Refresh overall inventory stock_level
-    await tx.query(`
-      UPDATE inventory
-      SET stock_level = (SELECT COALESCE(SUM(stock_level), 0) FROM inventory_branches WHERE inventory_id = $1)
-      WHERE id = $1
-    `, [inventory_id]);
   });
 
+  if (!config.IS_BRANCH_MODE) {
+    touchSyncActivity();
+  }
   invalidateInventoryMetadata();
   return { 
     success: true, 
@@ -2500,14 +2522,8 @@ async function approveTransfer(transferId, user) {
       inventoryId: transfer.inventory_id,
       branchId: transfer.from_branch_id,
       quantityDelta: -transferQty,
+      skipSizeUpdate: normalizedSizes.length > 0,
     });
-
-    // Refresh overall inventory stock_level
-    await tx.query(`
-      UPDATE inventory
-      SET stock_level = (SELECT COALESCE(SUM(stock_level), 0) FROM inventory_branches WHERE inventory_id = $1)
-      WHERE id = $1
-    `, [transfer.inventory_id]);
 
     const senderId = await resolveExistingUserId(tx, user?.id);
     const senderName = user?.full_name || user?.name || user?.username || null;
@@ -2516,6 +2532,7 @@ async function approveTransfer(transferId, user) {
       try {
         await queueSyncOperation(tx, null, 'stock_transfer', 'approve', transfer.id, transfer.from_branch_id, {
           id: transfer.id,
+          offline_uuid: transfer.offline_uuid || null,
           inventory_id: transfer.inventory_id,
           from_branch_id: transfer.from_branch_id,
           to_branch_id: transfer.to_branch_id,
@@ -2531,6 +2548,9 @@ async function approveTransfer(transferId, user) {
     }
   });
 
+  if (!config.IS_BRANCH_MODE) {
+    touchSyncActivity();
+  }
   invalidateInventoryMetadata();
   return { success: true, message: 'تمت الموافقة وإرسال البضاعة بنجاح' };
 }
@@ -2553,19 +2573,24 @@ async function rejectTransfer(transferId, user) {
       branchFilter = ' AND from_branch_id = $2';
     }
   }
-  const res = await db.query(`UPDATE stock_transfers SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
-  if (res.rowCount === 0) {
+  const existingRes = await db.query(`SELECT id, offline_uuid FROM stock_transfers WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
+  if (existingRes.rows.length === 0) {
     throw createHttpError('الطلب غير موجود', 404);
   }
+  const rejectUuid = existingRes.rows[0]?.offline_uuid || null;
+  await db.query(`UPDATE stock_transfers SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
   if (config.IS_BRANCH_MODE) {
     try {
       await queueSyncOperation(db, null, 'stock_transfer', 'reject', Number(transferId), Number(user?.branch_id || config.BRANCH_ID || 1), {
         id: Number(transferId),
+        offline_uuid: rejectUuid,
         status: 'rejected',
       });
     } catch (e) {
       console.warn('Failed to queue stock_transfer reject sync:', e.message);
     }
+  } else {
+    touchSyncActivity();
   }
   return { success: true, message: 'تم رفض طلب البضاعة بنجاح' };
 }
@@ -2652,23 +2677,18 @@ async function receiveTransfer(transferId, user) {
       inventoryId: transfer.inventory_id,
       branchId: transfer.to_branch_id,
       quantityDelta: transfer.quantity,
+      skipSizeUpdate: normalizedSizes.length > 0,
     });
 
     const receiverId = await resolveExistingUserId(tx, user?.id);
     const receiverName = user?.full_name || user?.name || user?.username || null;
     await tx.query("UPDATE stock_transfers SET status = 'received', received_by = $1, received_by_name = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3", [receiverId, receiverName, transfer.id]);
 
-    // Refresh overall inventory stock_level
-    await tx.query(`
-      UPDATE inventory
-      SET stock_level = (SELECT COALESCE(SUM(stock_level), 0) FROM inventory_branches WHERE inventory_id = $1)
-      WHERE id = $1
-    `, [transfer.inventory_id]);
-
     if (config.IS_BRANCH_MODE) {
       try {
         await queueSyncOperation(tx, null, 'stock_transfer', 'receive', transfer.id, transfer.to_branch_id, {
           id: transfer.id,
+          offline_uuid: transfer.offline_uuid || null,
           inventory_id: transfer.inventory_id,
           from_branch_id: transfer.from_branch_id,
           to_branch_id: transfer.to_branch_id,
@@ -2684,6 +2704,9 @@ async function receiveTransfer(transferId, user) {
     }
   });
 
+  if (!config.IS_BRANCH_MODE) {
+    touchSyncActivity();
+  }
   invalidateInventoryMetadata();
   return { success: true, message: 'تم تأكيد استلام المخزون بنجاح' };
 }
@@ -2850,21 +2873,28 @@ async function listTransferLogs(query = {}, user = {}) {
     ${summaryWhereClause}
   `;
 
-  // Count query for pagination
-  const countSql = `
-    SELECT COUNT(*) as total
-    FROM stock_transfers st
-    LEFT JOIN inventory i ON st.inventory_id = i.id
-    LEFT JOIN branches b_from ON st.from_branch_id = b_from.id
-    LEFT JOIN branches b_to ON st.to_branch_id = b_to.id
-    LEFT JOIN users u_sender ON st.sender_id = u_sender.id
-    LEFT JOIN employees e_sender ON u_sender.employee_id = e_sender.id
-    LEFT JOIN users u_receiver ON st.received_by = u_receiver.id
-    LEFT JOIN employees e_receiver ON u_receiver.employee_id = e_receiver.id
-    LEFT JOIN users u_creator ON st.created_by = u_creator.id
-    LEFT JOIN employees e_creator ON u_creator.employee_id = e_creator.id
-    ${whereClause}
-  `;
+  // Count query for pagination (skip 8 unnecessary JOINs when no search filter is active)
+  const hasSearchFilter = Boolean(query.search && String(query.search).trim());
+  const countSql = hasSearchFilter
+    ? `
+      SELECT COUNT(*) as total
+      FROM stock_transfers st
+      LEFT JOIN inventory i ON st.inventory_id = i.id
+      LEFT JOIN branches b_from ON st.from_branch_id = b_from.id
+      LEFT JOIN branches b_to ON st.to_branch_id = b_to.id
+      LEFT JOIN users u_sender ON st.sender_id = u_sender.id
+      LEFT JOIN employees e_sender ON u_sender.employee_id = e_sender.id
+      LEFT JOIN users u_receiver ON st.received_by = u_receiver.id
+      LEFT JOIN employees e_receiver ON u_receiver.employee_id = e_receiver.id
+      LEFT JOIN users u_creator ON st.created_by = u_creator.id
+      LEFT JOIN employees e_creator ON u_creator.employee_id = e_creator.id
+      ${whereClause}
+    `
+    : `
+      SELECT COUNT(*) as total
+      FROM stock_transfers st
+      ${whereClause}
+    `;
 
   // Pagination params
   const isAll = query.limit === 'all' || query.all === 'true';
@@ -3322,7 +3352,7 @@ async function getBranchMatrix(query = {}, user = null) {
     }
   }
 
-  const where = ['i.is_deleted = FALSE'];
+  const where = ['COALESCE(i.is_deleted, FALSE) = FALSE'];
   const params = [];
 
   if (query.gender && query.gender !== 'all') {
@@ -3389,88 +3419,124 @@ async function getBranchMatrix(query = {}, user = null) {
   }
 
   const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-
-  // 1. Overall & Branch Summary
   const selBranchParamIdx = selectedBranchId ? (params.length + 1) : null;
   const summaryParams = selectedBranchId ? [...params, selectedBranchId] : [...params];
-
-  const summaryRes = await db.query(`
-    SELECT 
-      COUNT(DISTINCT i.id)::int as total_products,
-      COALESCE(SUM(ib.stock_level), 0)::int as total_company_stock,
-      COALESCE(SUM(CASE WHEN b.is_main_warehouse = TRUE OR b.id = 1 THEN ib.stock_level ELSE 0 END), 0)::int as main_warehouse_stock,
-      ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level ELSE 0 END), 0)::int as selected_branch_stock,` : '0 as selected_branch_stock,'}
-      ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level * i.price ELSE 0 END), 0)::numeric as selected_branch_retail_value,` : '0 as selected_branch_retail_value,'}
-      ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level * COALESCE(i.cost_price, 0) ELSE 0 END), 0)::numeric as selected_branch_cost_value,` : '0 as selected_branch_cost_value,'}
-      COALESCE(SUM(ib.stock_level * i.price), 0)::numeric as total_retail_value,
-      COALESCE(SUM(ib.stock_level * COALESCE(i.cost_price, 0)), 0)::numeric as total_cost_value
-    FROM inventory i
-    LEFT JOIN inventory_branches ib ON ib.inventory_id = i.id
-    LEFT JOIN branches b ON b.id = ib.branch_id
-    ${whereClause}
-  `, summaryParams);
-
-  // 2. Per-branch summaries
-  const branchSummariesRes = await db.query(`
-    SELECT 
-      b.id as branch_id,
-      b.name as branch_name,
-      b.is_main_warehouse,
-      COUNT(DISTINCT CASE WHEN ib.stock_level > 0 THEN i.id END)::int as active_items_count,
-      COALESCE(SUM(ib.stock_level), 0)::int as total_stock,
-      COALESCE(SUM(ib.stock_level * i.price), 0)::numeric as retail_value,
-      COALESCE(SUM(ib.stock_level * COALESCE(i.cost_price, 0)), 0)::numeric as cost_value
-    FROM branches b
-    LEFT JOIN inventory_branches ib ON ib.branch_id = b.id
-    LEFT JOIN inventory i ON i.id = ib.inventory_id AND ${where.join(' AND ')}
-    GROUP BY b.id, b.name, b.is_main_warehouse
-    ORDER BY b.is_main_warehouse DESC, b.id ASC
-  `, params);
-
-  // 3. Products count for pagination
-  const countRes = await db.query(`SELECT COUNT(*)::int as total FROM inventory i ${whereClause}`, params);
-  const total = countRes.rows[0]?.total || 0;
 
   const page = Math.max(1, parseInt(query.page, 10) || 1);
   const limit = query.limit === 'all' || parseInt(query.limit, 10) > 1000 ? 10000 : Math.max(10, parseInt(query.limit, 10) || 50);
   const offset = (page - 1) * limit;
 
-  // 4. Products query
   const productsQuery = `
     SELECT 
       i.id, i.name, i.category, i.gender, i.barcode, i.color, i.size_cut,
       i.price, ${isInventoryAdmin ? 'i.cost_price' : 'NULL as cost_price'},
-      COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id), 0)::int as total_stock,
-      COALESCE((
-        SELECT json_object_agg(ib.branch_id::text, ib.stock_level)
-        FROM inventory_branches ib
-        WHERE ib.inventory_id = i.id
-      ), '{}'::json) as branch_stocks,
-      COALESCE((
-        SELECT json_agg(json_build_object(
-          'size_name', s.size_name,
-          'color_name', s.color_name,
-          'total_stock', s.total_size_stock,
-          'branch_stocks', s.branch_stocks
-        ) ORDER BY s.size_name ASC)
-        FROM (
-          SELECT 
-            sz.size_name,
-            sz.color_name,
-            SUM(COALESCE(sz.stock_level, 0))::int as total_size_stock,
-            json_object_agg(sz.branch_id::text, COALESCE(sz.stock_level, 0)) as branch_stocks
-          FROM inventory_sizes sz
-          WHERE sz.inventory_id = i.id
-          GROUP BY sz.size_name, sz.color_name
-        ) s
-      ), '[]'::json) as sizes
+      COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id), 0)::int as total_stock
     FROM inventory i
     ${whereClause}
     ORDER BY i.id DESC
     LIMIT ${limit} OFFSET ${offset}
   `;
 
-  const productsRes = await db.query(productsQuery, params);
+  const [summaryRes, branchSummariesRes, countRes, productsRes] = await Promise.all([
+    db.query(`
+      SELECT 
+        COUNT(DISTINCT i.id)::int as total_products,
+        COALESCE(SUM(ib.stock_level), 0)::int as total_company_stock,
+        COALESCE(SUM(CASE WHEN COALESCE(b.is_main_warehouse, FALSE) = TRUE OR b.id = 1 THEN ib.stock_level ELSE 0 END), 0)::int as main_warehouse_stock,
+        ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level ELSE 0 END), 0)::int as selected_branch_stock,` : '0 as selected_branch_stock,'}
+        ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level * i.price ELSE 0 END), 0)::numeric as selected_branch_retail_value,` : '0 as selected_branch_retail_value,'}
+        ${selectedBranchId ? `COALESCE(SUM(CASE WHEN b.id = $${selBranchParamIdx} THEN ib.stock_level * COALESCE(i.cost_price, 0) ELSE 0 END), 0)::numeric as selected_branch_cost_value,` : '0 as selected_branch_cost_value,'}
+        COALESCE(SUM(ib.stock_level * i.price), 0)::numeric as total_retail_value,
+        COALESCE(SUM(ib.stock_level * COALESCE(i.cost_price, 0)), 0)::numeric as total_cost_value
+      FROM inventory i
+      LEFT JOIN inventory_branches ib ON ib.inventory_id = i.id
+      LEFT JOIN branches b ON b.id = ib.branch_id
+      ${whereClause}
+    `, summaryParams),
+    db.query(`
+      SELECT 
+        b.id as branch_id,
+        b.name as branch_name,
+        b.is_main_warehouse,
+        COUNT(DISTINCT CASE WHEN ib.stock_level > 0 THEN i.id END)::int as active_items_count,
+        COALESCE(SUM(ib.stock_level), 0)::int as total_stock,
+        COALESCE(SUM(ib.stock_level * i.price), 0)::numeric as retail_value,
+        COALESCE(SUM(ib.stock_level * COALESCE(i.cost_price, 0)), 0)::numeric as cost_value
+      FROM branches b
+      LEFT JOIN inventory_branches ib ON ib.branch_id = b.id
+      LEFT JOIN inventory i ON i.id = ib.inventory_id AND ${where.join(' AND ')}
+      GROUP BY b.id, b.name, b.is_main_warehouse
+      ORDER BY b.is_main_warehouse DESC, b.id ASC
+    `, params),
+    db.query(`SELECT COUNT(*)::int as total FROM inventory i ${whereClause}`, params),
+    db.query(productsQuery, params),
+  ]);
+
+  const total = countRes.rows[0]?.total || 0;
+  const rawItems = productsRes.rows || [];
+  const itemIds = rawItems.map((r) => Number(r.id)).filter((id) => Number.isInteger(id) && id > 0);
+
+  const branchStocksByInv = new Map();
+  const sizesByInv = new Map();
+
+  if (itemIds.length > 0) {
+    const idPlaceholders = itemIds.map((_, idx) => `$${idx + 1}`).join(', ');
+    const [ibRowsRes, szRowsRes] = await Promise.all([
+      db.query(
+        `SELECT inventory_id, branch_id, stock_level FROM inventory_branches WHERE inventory_id IN (${idPlaceholders})`,
+        itemIds
+      ),
+      db.query(
+        `SELECT inventory_id, size_name, COALESCE(color_name, '') as color_name, COALESCE(branch_id, 1) as branch_id, COALESCE(stock_level, 0) as stock_level
+         FROM inventory_sizes
+         WHERE inventory_id IN (${idPlaceholders})
+         ORDER BY size_name ASC, color_name ASC`,
+        itemIds
+      ),
+    ]);
+
+    for (const ib of (ibRowsRes.rows || [])) {
+      const invId = Number(ib.inventory_id);
+      if (!branchStocksByInv.has(invId)) branchStocksByInv.set(invId, {});
+      branchStocksByInv.get(invId)[String(ib.branch_id)] = Number(ib.stock_level || 0);
+    }
+
+    const sizeGroupMap = new Map();
+    for (const sz of (szRowsRes.rows || [])) {
+      const invId = Number(sz.inventory_id);
+      const sizeName = String(sz.size_name || '').trim();
+      const colorName = String(sz.color_name || '').trim();
+      const key = `${invId}|${sizeName}|${colorName}`;
+      let entry = sizeGroupMap.get(key);
+      if (!entry) {
+        entry = {
+          inventory_id: invId,
+          size_name: sizeName,
+          color_name: colorName,
+          total_stock: 0,
+          branch_stocks: {},
+        };
+        sizeGroupMap.set(key, entry);
+        if (!sizesByInv.has(invId)) sizesByInv.set(invId, []);
+        sizesByInv.get(invId).push(entry);
+      }
+      const bKey = String(sz.branch_id || 1);
+      const qty = Number(sz.stock_level || 0);
+      entry.total_stock += qty;
+      entry.branch_stocks[bKey] = (entry.branch_stocks[bKey] || 0) + qty;
+    }
+  }
+
+  const enrichedItems = rawItems.map((item) => ({
+    ...item,
+    branch_stocks: branchStocksByInv.get(Number(item.id)) || {},
+    sizes: (sizesByInv.get(Number(item.id)) || []).map(({ size_name, color_name, total_stock, branch_stocks }) => ({
+      size_name,
+      color_name,
+      total_stock,
+      branch_stocks,
+    })),
+  }));
 
   const summary = summaryRes.rows[0] || {
     total_products: 0,
@@ -3495,7 +3561,7 @@ async function getBranchMatrix(query = {}, user = null) {
     selectedBranchId,
     summary,
     branchSummaries: branchSummariesRes.rows,
-    items: productsRes.rows,
+    items: enrichedItems,
     pagination: {
       page,
       limit,

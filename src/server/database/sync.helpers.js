@@ -2,9 +2,30 @@ const config = require('../config/env');
 const { newUuid } = require('../../shared/utils/string');
 
 let immediateSyncTimer = null;
+let urgentTransferTimer = null;
 
-function scheduleImmediateSyncPush() {
+function scheduleImmediateSyncPush(entityType = null) {
   if (!config.IS_BRANCH_MODE || !config.SYNC_SERVER_URL || process.env.NODE_ENV === 'test') {
+    return;
+  }
+  if (entityType === 'stock_transfer') {
+    if (urgentTransferTimer) {
+      clearTimeout(urgentTransferTimer);
+    }
+    urgentTransferTimer = setTimeout(() => {
+      urgentTransferTimer = null;
+      try {
+        const syncService = require('../modules/sync/sync.service');
+        if (typeof syncService.pushUrgentTransferQueue === 'function') {
+          syncService.pushUrgentTransferQueue().catch(() => {});
+        } else if (typeof syncService.runSyncCycle === 'function') {
+          syncService.runSyncCycle({ isManual: false, limit: 50 }).catch(() => {});
+        }
+      } catch {}
+    }, 80);
+    if (typeof urgentTransferTimer.unref === 'function') {
+      urgentTransferTimer.unref();
+    }
     return;
   }
   if (immediateSyncTimer) {
@@ -38,7 +59,7 @@ async function queueSyncOperation(tx, req, entityType, action, entityId, branchI
      ON CONFLICT (operation_uuid) DO NOTHING`,
     [operationUuid, entityType, action, entityId || null, branchId || null, data]
   );
-  scheduleImmediateSyncPush();
+  scheduleImmediateSyncPush(entityType);
   return operationUuid;
 }
 

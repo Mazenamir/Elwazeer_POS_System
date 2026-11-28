@@ -2321,7 +2321,7 @@ export function POS() {
     if (returnSearchTimeoutRef.current) {
       clearTimeout(returnSearchTimeoutRef.current);
     }
-    if (!query || query.length < 2) {
+    if (!query || !query.trim().length) {
       setReturnFoundOrders([]);
       return;
     }
@@ -5449,6 +5449,7 @@ export function POS() {
               ''
             }
             storePhone={
+              branches.find((b) => b.id?.toString() === completedOrder.branch_id?.toString())?.phone ||
               branches.find((b) => b.name === completedOrder.branch_name)?.phone ||
               (activeBranchId && activeBranchId !== 'all'
                 ? branches.find((b) => b.id.toString() === activeBranchId.toString())?.phone
@@ -5457,6 +5458,7 @@ export function POS() {
               ''
             }
             storeAddress={
+              branches.find((b) => b.id?.toString() === completedOrder.branch_id?.toString())?.location ||
               branches.find((b) => b.name === completedOrder.branch_name)?.location ||
               (activeBranchId && activeBranchId !== 'all'
                 ? branches.find((b) => b.id.toString() === activeBranchId.toString())?.location

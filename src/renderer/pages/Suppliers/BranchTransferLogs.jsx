@@ -32,6 +32,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useToast } from '../../context/ToastContext';
 import api from '../../services/api/client';
+import { getCairoDateString } from '../../utils/date';
 import Button from '../../components/ui/Button';
 import Badge from '../../components/ui/Badge';
 import Modal from '../../components/ui/Modal';
@@ -200,13 +201,14 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
     return () => window.removeEventListener('elwazeer:sync-completed', handleSyncCompleted);
   }, [fetchTransferLogs]);
 
-  // Quick Action Handlers
+  // Quick Action Handlers (optimistic row state + silent refresh to prevent table flicker)
   const handleApprove = async (transferId) => {
     try {
       setActionLoadingId(transferId);
       await api.post(`/inventory/transfers/${transferId}/approve`);
       toast.success('تمت الموافقة على طلب التحويل وبدء الشحن بنجاح! 🚚');
-      fetchTransferLogs();
+      setItems((prev) => prev.map((it) => (it.id === transferId ? { ...it, status: 'pending' } : it)));
+      fetchTransferLogs(true);
       if (onRefreshBanners) onRefreshBanners();
       if (selectedTransferForModal?.id === transferId) {
         setSelectedTransferForModal(null);
@@ -223,7 +225,8 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
       setActionLoadingId(transferId);
       await api.post(`/inventory/transfers/${transferId}/reject`);
       toast.success('تم رفض طلب التحويل بنجاح');
-      fetchTransferLogs();
+      setItems((prev) => prev.map((it) => (it.id === transferId ? { ...it, status: 'rejected' } : it)));
+      fetchTransferLogs(true);
       if (onRefreshBanners) onRefreshBanners();
       if (selectedTransferForModal?.id === transferId) {
         setSelectedTransferForModal(null);
@@ -240,7 +243,8 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
       setActionLoadingId(transferId);
       await api.post(`/inventory/transfers/${transferId}/receive`);
       toast.success('تم تأكيد استلام الشحنة وإضافتها لمخزون الفرع بنجاح! 📦✅');
-      fetchTransferLogs();
+      setItems((prev) => prev.map((it) => (it.id === transferId ? { ...it, status: 'received' } : it)));
+      fetchTransferLogs(true);
       if (onRefreshBanners) onRefreshBanners();
       if (selectedTransferForModal?.id === transferId) {
         setSelectedTransferForModal(null);
@@ -252,21 +256,18 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
     }
   };
 
-  // Date Presets
+  // Date Presets (Cairo timezone)
   const applyDatePreset = (preset) => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getCairoDateString(new Date());
     if (preset === 'today') {
       setStartDate(today);
       setEndDate(today);
     } else if (preset === 'week') {
-      const d = new Date();
-      d.setDate(d.getDate() - 7);
-      setStartDate(d.toISOString().slice(0, 10));
+      const d = new Date(Date.now() - 7 * 86400000);
+      setStartDate(getCairoDateString(d));
       setEndDate(today);
     } else if (preset === 'month') {
-      const d = new Date();
-      d.setDate(1);
-      setStartDate(d.toISOString().slice(0, 10));
+      setStartDate(`${today.slice(0, 7)}-01`);
       setEndDate(today);
     } else if (preset === 'all') {
       setStartDate('');
@@ -309,7 +310,7 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      const fileName = `سجل_تحويلات_الفروع_${new Date().toISOString().split('T')[0]}.xlsx`;
+      const fileName = `سجل_تحويلات_الفروع_${getCairoDateString(new Date())}.xlsx`;
       link.download = fileName;
       link.setAttribute('download', fileName);
       document.body.appendChild(link);

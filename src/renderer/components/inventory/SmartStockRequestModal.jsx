@@ -332,19 +332,21 @@ export function SmartStockRequestModal({
           });
         }
 
-        for (const [invId, variantSizes] of byInvId.entries()) {
-          const variantTotal = variantSizes.reduce((s, x) => s + Number(x.quantity || 0), 0);
-          await api.post('/inventory/transfer', {
-            inventory_id: invId,
-            from_branch_id: Number(sourceBranchId),
-            to_branch_id: Number(targetBranchId),
-            quantity: variantTotal,
-            sizes: variantSizes,
-            priority,
-            notes: notes.trim() || undefined,
-            is_request: true,
-          });
-        }
+        await Promise.all(
+          Array.from(byInvId.entries()).map(([invId, variantSizes]) => {
+            const variantTotal = variantSizes.reduce((s, x) => s + Number(x.quantity || 0), 0);
+            return api.post('/inventory/transfer', {
+              inventory_id: invId,
+              from_branch_id: Number(sourceBranchId),
+              to_branch_id: Number(targetBranchId),
+              quantity: variantTotal,
+              sizes: variantSizes,
+              priority,
+              notes: notes.trim() || undefined,
+              is_request: true,
+            });
+          })
+        );
       } else {
         await api.post('/inventory/transfer', {
           inventory_id: product.id,

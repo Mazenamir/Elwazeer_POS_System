@@ -25,8 +25,9 @@ router.post('/orders/reset-counter', (req, res, next) => {
   next();
 }, controller.resetInvoiceCounter);
 
-// Order Search (must be declared before /orders/:id)
+// Order Search & Branch Invoice Lookup (must be declared before /orders/:id)
 router.get('/orders/search', requirePermission('pos.invoices.search', 'pos.invoices.view', 'pos.returns.view', 'pos.invoices.refund'), controller.searchOrders);
+router.get('/orders/by-invoice/:invoiceNumber', requirePermission('pos.invoices.view', 'pos.sales.view', 'alterations.view', 'alterations.create', 'alterations.edit'), controller.getOrderByBranchInvoice);
 
 // Orders CRUD & Cashier
 router.get('/orders', requirePermission('pos.invoices.view'), controller.listOrders);

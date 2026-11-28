@@ -1093,6 +1093,7 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
     sqlite.exec('CREATE INDEX IF NOT EXISTS idx_inventory_barcode ON inventory(barcode)');
     sqlite.exec('CREATE INDEX IF NOT EXISTS idx_inventory_sizes_inv_branch ON inventory_sizes(inventory_id, branch_id)');
     sqlite.exec('CREATE INDEX IF NOT EXISTS idx_inventory_branches_branch_inv ON inventory_branches(branch_id, inventory_id)');
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_inventory_lower_trim_name ON inventory(LOWER(TRIM(name)))');
   } catch {}
   try {
     sqlite.exec(`
@@ -1112,6 +1113,19 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN created_by_name TEXT'); } catch {}
   try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN notes TEXT'); } catch {}
   try { sqlite.exec("ALTER TABLE stock_transfers ADD COLUMN priority TEXT DEFAULT 'normal'"); } catch {}
+  try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN offline_uuid TEXT'); } catch {}
+  try { sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_transfers_offline_uuid ON stock_transfers(offline_uuid) WHERE offline_uuid IS NOT NULL'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_status_from_date ON stock_transfers(status, from_branch_id, transfer_date DESC)'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_status_to_date ON stock_transfers(status, to_branch_id, transfer_date DESC)'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_date_id ON stock_transfers(transfer_date DESC, id DESC)'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_inv_status ON stock_transfers(inventory_id, status)'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_updated_at ON stock_transfers(updated_at DESC)'); } catch {}
+  try { sqlite.exec('ALTER TABLE alterations ADD COLUMN offline_uuid TEXT'); } catch {}
+  try { sqlite.exec('ALTER TABLE alterations ADD COLUMN order_item_id INTEGER'); } catch {}
+  try { sqlite.exec('ALTER TABLE alterations ADD COLUMN product_size TEXT'); } catch {}
+  try { sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_alterations_offline_uuid ON alterations(offline_uuid) WHERE offline_uuid IS NOT NULL'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_alterations_order_id ON alterations(order_id)'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_alterations_branch_created ON alterations(branch_id, created_at DESC)'); } catch {}
   try { sqlite.exec('ALTER TABLE returns ADD COLUMN refund_method TEXT DEFAULT \'cash\''); } catch {}
   try { sqlite.exec('ALTER TABLE rentals ADD COLUMN actual_pickup_date TEXT'); } catch {}
   try { sqlite.exec('ALTER TABLE customers ADD COLUMN wallet_balance REAL DEFAULT 0'); } catch {}

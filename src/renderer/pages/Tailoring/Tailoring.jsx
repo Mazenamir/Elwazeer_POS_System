@@ -1066,6 +1066,8 @@ export function Tailoring() {
                 : null
             }
             branchName={branches.find((b) => b.id?.toString() === (selectedReceiptOrder.branch_id || activeBranchId)?.toString())?.name || 'المقر الرئيسي'}
+            storePhone={branches.find((b) => b.id?.toString() === (selectedReceiptOrder.branch_id || activeBranchId)?.toString())?.phone || ''}
+            storeAddress={branches.find((b) => b.id?.toString() === (selectedReceiptOrder.branch_id || activeBranchId)?.toString())?.location || ''}
             items={[
               {
                 name: selectedReceiptOrder.product_description || 'أمر تفصيل',

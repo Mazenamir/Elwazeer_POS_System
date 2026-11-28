@@ -50,6 +50,15 @@ async function getOrderDetails(req, res, next) {
   }
 }
 
+async function getOrderByBranchInvoice(req, res, next) {
+  try {
+    const result = await service.getOrderByBranchInvoice(req.params.invoiceNumber, req.query.branch_id, req.user);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function updateOrder(req, res, next) {
   try {
     const result = await service.updateOrder(req.params.id, req.body, req.user, req);
@@ -110,6 +119,7 @@ module.exports = {
   createOrder,
   payRemaining,
   getOrderDetails,
+  getOrderByBranchInvoice,
   updateOrder,
   searchOrders,
   createReturn,

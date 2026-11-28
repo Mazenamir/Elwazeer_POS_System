@@ -97,6 +97,9 @@ export function ThermalReceipt({
     branchLogo ||
     '/logos/app-icon.png';
 
+  const effectiveStorePhone = storePhone || branchObj?.phone || '';
+  const effectiveStoreAddress = branchName || branchObj?.name || storeAddress || branchObj?.location || '';
+
   // Derive title based on receipt type
   const receiptTitle =
     title ||
@@ -185,17 +188,27 @@ export function ThermalReceipt({
               }}
             />
           </div>
-          <h2 className="text-xs font-black text-slate-900 tracking-tight leading-none mt-0.5">
+          <h2 className="text-xs font-black text-black tracking-tight leading-none mt-0.5" style={{ color: '#000000' }}>
             {receiptTitle}
           </h2>
-          {(branchName || branchObj?.name || storeAddress) && (
-            <p className="text-[10px] font-bold text-slate-700 leading-tight">
-              {branchName || branchObj?.name || storeAddress}
+          {effectiveStoreAddress && (
+            <p className="text-[11px] font-black text-black leading-tight" style={{ color: '#000000', fontWeight: 800 }}>
+              {effectiveStoreAddress}
             </p>
           )}
-          {storePhone && (
-            <p className="text-[9.5px] font-bold text-slate-600 leading-tight" dir="ltr">
-              للتواصل: {storePhone}
+          {effectiveStorePhone && (
+            <p
+              className="text-xs font-black text-black leading-snug mt-0.5"
+              style={{ color: '#000000', fontWeight: 900 }}
+            >
+              <span>للتواصل: </span>
+              <span
+                dir="ltr"
+                className="inline-block font-mono font-black tracking-wide"
+                style={{ fontSize: '12.5px', fontWeight: 900, color: '#000000' }}
+              >
+                {effectiveStorePhone}
+              </span>
             </p>
           )}
         </div>
@@ -204,20 +217,20 @@ export function ThermalReceipt({
         <div className="border-b-[1.5px] border-black w-full my-0.5" style={{ borderColor: '#000000' }} />
 
         {/* METADATA 2-COLUMN GRID */}
-        <div className="space-y-0.5 text-xs mb-0.5">
+        <div className="space-y-0.5 text-xs mb-0.5 text-black" style={{ color: '#000000' }}>
           {/* Row 1: Invoice Number & Date */}
           <div className="flex justify-between items-baseline py-0">
             <div className="text-right">
-              <span className="text-[9px] text-black font-extrabold ml-1">
+              <span className="text-[9.5px] text-black font-black ml-1">
                 {type === 'return' ? 'رقم الإيصال:' : 'رقم الفاتورة:'}
               </span>
-              <span className="font-black text-slate-900 text-xs sm:text-[13px]">
+              <span className="font-black text-black text-xs sm:text-[13px]">
                 {orderNumber}
               </span>
             </div>
-            <div className="text-left pl-1 flex items-baseline gap-1" dir="ltr">
-              <span className="text-[9px] text-black font-extrabold">التاريخ:</span>
-              <span className="font-bold text-slate-900 text-[10px]">
+            <div className="text-left pl-1 flex items-baseline gap-1">
+              <span className="text-[9.5px] text-black font-black">التاريخ:</span>
+              <span dir="ltr" className="font-black text-black text-[10.5px]">
                 {formattedDateTime}
               </span>
             </div>
@@ -226,14 +239,14 @@ export function ThermalReceipt({
           {/* Row 2: Customer & Phone */}
           <div className="flex justify-between items-baseline py-0">
             <div className="text-right">
-              <span className="text-[9px] text-black font-extrabold ml-1">العميل:</span>
-              <span className="font-bold text-slate-900 text-xs">
+              <span className="text-[9.5px] text-black font-black ml-1">العميل:</span>
+              <span className="font-black text-black text-xs">
                 {customerName || 'عميل نقدي'}
               </span>
             </div>
-            <div className="text-left pl-1 flex items-baseline gap-1" dir="ltr">
-              <span className="text-[9px] text-black font-extrabold">الهاتف:</span>
-              <span className="font-bold text-slate-900 text-[10px]">
+            <div className="text-left pl-1 flex items-baseline gap-1">
+              <span className="text-[9.5px] text-black font-black">الهاتف:</span>
+              <span dir="ltr" className="font-mono font-black text-black text-[11px]" style={{ fontWeight: 900, color: '#000000' }}>
                 {customerPhone || '-'}
               </span>
             </div>
@@ -242,16 +255,16 @@ export function ThermalReceipt({
           {/* Row 3: Cashier/Seller & Payment Method */}
           <div className="flex justify-between items-baseline py-0">
             <div className="text-right">
-              <span className="text-[9px] text-black font-extrabold ml-1">
+              <span className="text-[9.5px] text-black font-black ml-1">
                 {type === 'rental' ? 'مسؤول الحجز:' : 'البائع:'}
               </span>
-              <span className="font-bold text-slate-900 text-xs">
+              <span className="font-black text-black text-xs">
                 {sellerName || (type === 'rental' ? 'مسؤول التأجير' : 'الكاشير')}
               </span>
             </div>
             <div className="text-left pl-1 flex items-baseline gap-1">
-              <span className="text-[9px] text-black font-extrabold">الدفع:</span>
-              <span className="font-bold text-slate-900 text-xs text-left">
+              <span className="text-[9.5px] text-black font-black">الدفع:</span>
+              <span className="font-black text-black text-xs text-left">
                 {paymentMethodLabel}
               </span>
             </div>
@@ -261,11 +274,11 @@ export function ThermalReceipt({
           {type === 'return' && originalOrderId && (
             <div className="flex justify-between items-baseline py-0">
               <div className="text-right">
-                <span className="text-[9px] text-black font-extrabold ml-1">الطلب الأصلي:</span>
-                <span className="font-bold text-slate-900 text-xs">#{originalOrderId}</span>
+                <span className="text-[9.5px] text-black font-black ml-1">الطلب الأصلي:</span>
+                <span className="font-black text-black text-xs">#{originalOrderId}</span>
               </div>
               <div className="text-left pl-1">
-                <span className="font-bold text-rose-600 text-[10px]">مرتجع مبيعات</span>
+                <span className="font-black text-black text-[10.5px]">مرتجع مبيعات</span>
               </div>
             </div>
           )}
@@ -274,12 +287,12 @@ export function ThermalReceipt({
           {type === 'rental' && (pickupDate || returnDate) && (
             <div className="flex justify-between items-baseline py-0">
               <div className="text-right">
-                <span className="text-[9px] text-black font-extrabold ml-1">الاستلام:</span>
-                <span className="font-bold text-slate-900 text-[10px]">{pickupDate || '-'}</span>
+                <span className="text-[9.5px] text-black font-black ml-1">الاستلام:</span>
+                <span dir="ltr" className="font-black text-black text-[10.5px]">{pickupDate || '-'}</span>
               </div>
-              <div className="text-left pl-1 flex items-baseline gap-1" dir="ltr">
-                <span className="text-[9px] text-black font-extrabold">الإرجاع:</span>
-                <span className="font-bold text-slate-900 text-[10px]">{returnDate || '-'}</span>
+              <div className="text-left pl-1 flex items-baseline gap-1">
+                <span className="text-[9.5px] text-black font-black">الإرجاع:</span>
+                <span dir="ltr" className="font-black text-black text-[10.5px]">{returnDate || '-'}</span>
               </div>
             </div>
           )}
@@ -292,15 +305,15 @@ export function ThermalReceipt({
         <div className="mb-0.5">
           {/* Table Header Columns */}
           <div className="flex justify-between items-center text-[10px] font-black text-black pb-0.5 border-b-[1.5px] border-black" style={{ borderColor: '#000000' }}>
-            <div className="w-[50%] text-right font-bold">الصنف</div>
-            <div className="w-[18%] text-center font-bold">الكمية</div>
-            <div className="w-[32%] text-left font-bold pl-1">
+            <div className="w-[50%] text-right font-black">الصنف</div>
+            <div className="w-[18%] text-center font-black">الكمية</div>
+            <div className="w-[32%] text-left font-black pl-1">
               {type === 'return' ? 'المسترد' : 'الإجمالي'}
             </div>
           </div>
 
           {/* Items Rows */}
-          <div className="divide-y divide-black/20" style={{ borderColor: '#000000' }}>
+          <div className="divide-y divide-black" style={{ borderColor: '#000000' }}>
             {safeItems && safeItems.length > 0 ? (
               safeItems.map((item, idx) => {
                 const qty = Number(item.quantity || 1);
@@ -335,15 +348,15 @@ export function ThermalReceipt({
 
                 return (
                   <div key={idx} className="py-0.5">
-                    <div className="flex justify-between items-start text-xs font-bold text-slate-900">
-                      <div className="w-[50%] text-right font-bold leading-tight break-words">
+                    <div className="flex justify-between items-start text-xs font-black text-black">
+                      <div className="w-[50%] text-right font-black leading-tight break-words">
                         {fullItemName}
                       </div>
                       <div className="w-[18%] text-center font-black text-black">
                         {qty}
                       </div>
                       <div
-                        className="w-[32%] text-left font-bold text-slate-950 pl-1"
+                        className="w-[32%] text-left font-black text-black pl-1"
                         dir="ltr"
                       >
                         {lineTotal.toFixed(2)}
@@ -352,14 +365,14 @@ export function ThermalReceipt({
 
                     {/* Secondary line: Barcode | Color | Size */}
                     {detailsText && (
-                      <div className="text-[8.5px] text-slate-900 font-bold mt-0 text-right leading-tight">
+                      <div className="text-[9px] text-black font-extrabold mt-0 text-right leading-tight">
                         {detailsText}
                       </div>
                     )}
 
                     {/* Discount notice if applied */}
                     {discAmt > 0 && (
-                      <div className="text-[8.5px] text-rose-600 font-bold mt-0 text-right leading-tight">
+                      <div className="text-[9px] text-black font-black mt-0 text-right leading-tight">
                         خصم صنف: -{discAmt.toFixed(2)} ج.م
                       </div>
                     )}
@@ -367,7 +380,7 @@ export function ThermalReceipt({
                 );
               })
             ) : (
-              <div className="py-0.5 text-center text-slate-400 text-xs">
+              <div className="py-0.5 text-center text-black font-bold text-xs">
                 لا توجد أصناف
               </div>
             )}
@@ -378,27 +391,27 @@ export function ThermalReceipt({
         <div className="border-b-[1.5px] border-black w-full my-0.5" style={{ borderColor: '#000000' }} />
 
         {/* FINANCIAL SUMMARY / SUBTOTALS */}
-        <div className="space-y-0.5 text-xs text-slate-700 my-0.5">
-          <div className="flex justify-between items-center font-bold">
+        <div className="space-y-0.5 text-xs text-black my-0.5">
+          <div className="flex justify-between items-center font-extrabold">
             <span>المجموع الفرعي</span>
             <span dir="ltr" className="pl-1">{numSubtotal.toFixed(2)}</span>
           </div>
 
           {numDiscount > 0 && (
-            <div className="flex justify-between items-center font-bold text-rose-600">
+            <div className="flex justify-between items-center font-black text-black">
               <span>الخصم</span>
               <span dir="ltr" className="pl-1">- {numDiscount.toFixed(2)}</span>
             </div>
           )}
 
-          <div className="flex justify-between items-center font-bold">
+          <div className="flex justify-between items-center font-extrabold">
             <span>الضريبة ({taxRate || 0}%)</span>
             <span dir="ltr" className="pl-1">{numTax.toFixed(2)}</span>
           </div>
 
           {/* Deposit for Rentals */}
           {type === 'rental' && deposit > 0 && (
-            <div className="flex justify-between items-center font-bold text-emerald-700">
+            <div className="flex justify-between items-center font-black text-black">
               <span>مبلغ التأمين المسترد</span>
               <span dir="ltr" className="pl-1">{Number(deposit).toFixed(2)} ج.م</span>
             </div>
@@ -412,13 +425,11 @@ export function ThermalReceipt({
         <div className="space-y-0.5 text-xs mb-1">
           {/* Grand Total */}
           <div className="flex justify-between items-center py-0.5">
-            <span className="text-xs sm:text-[13px] font-black text-slate-900">
+            <span className="text-xs sm:text-[13px] font-black text-black">
               {type === 'return' ? 'إجمالي المبلغ المسترد:' : 'الإجمالي الكلي:'}
             </span>
             <span
-              className={`text-sm sm:text-base font-black pl-1 ${
-                type === 'return' ? 'text-rose-600' : 'text-slate-950'
-              }`}
+              className="text-sm sm:text-base font-black pl-1 text-black"
               dir="ltr"
             >
               {(type === 'return' && totalReturnAmount > 0
@@ -444,7 +455,7 @@ export function ThermalReceipt({
               </div>
               {normalizedSplits && normalizedSplits.length > 0 ? (
                 normalizedSplits.map((s, idx) => (
-                  <div key={idx} className="flex justify-between items-center text-slate-700">
+                  <div key={idx} className="flex justify-between items-center text-black font-bold">
                     <span>{getPaymentMethodArabic(s.method || s.payment_method)}:</span>
                     <span dir="ltr" className="font-black text-black pl-1">{Number(s.amount || 0).toFixed(2)} ج.م</span>
                   </div>
@@ -452,25 +463,25 @@ export function ThermalReceipt({
               ) : (
                 <>
                   {Number(cashAmount) > 0 && (
-                    <div className="flex justify-between items-center text-slate-700">
+                    <div className="flex justify-between items-center text-black font-bold">
                       <span>نقداً (بالدرج):</span>
                       <span dir="ltr" className="font-black text-black pl-1">{Number(cashAmount).toFixed(2)} ج.م</span>
                     </div>
                   )}
                   {Number(bankTransferAmount) > 0 && (
-                    <div className="flex justify-between items-center text-slate-700">
+                    <div className="flex justify-between items-center text-black font-bold">
                       <span>انستاباي / تحويل بنكي:</span>
                       <span dir="ltr" className="font-black text-black pl-1">{Number(bankTransferAmount).toFixed(2)} ج.م</span>
                     </div>
                   )}
                   {Number(cardAmount) > 0 && (
-                    <div className="flex justify-between items-center text-slate-700">
+                    <div className="flex justify-between items-center text-black font-bold">
                       <span>بطاقة بنكية (فيزا):</span>
                       <span dir="ltr" className="font-black text-black pl-1">{Number(cardAmount).toFixed(2)} ج.م</span>
                     </div>
                   )}
                   {Number(walletAmount) > 0 && (
-                    <div className="flex justify-between items-center text-slate-700">
+                    <div className="flex justify-between items-center text-black font-bold">
                       <span>فودافون كاش:</span>
                       <span dir="ltr" className="font-black text-black pl-1">{Number(walletAmount).toFixed(2)} ج.م</span>
                     </div>
@@ -483,7 +494,7 @@ export function ThermalReceipt({
           {/* Remaining / Customer Change */}
           {type !== 'return' &&
             (numRemaining > 0 ? (
-              <div className="flex justify-between items-center text-rose-700 font-bold">
+              <div className="flex justify-between items-center text-black font-black">
                 <span>المتبقي (على العميل):</span>
                 <span dir="ltr" className="pl-1">{numRemaining.toFixed(2)} ج.م</span>
               </div>
@@ -508,22 +519,22 @@ export function ThermalReceipt({
         )}
 
         {showQrCode && (
-          <div className="flex items-center justify-center gap-1 py-0.5 px-2 my-0.5 bg-white rounded border border-black text-[8.5px] text-black font-extrabold" style={{ borderColor: '#000000' }}>
-            <QrCode className="w-2.5 h-2.5 text-slate-800 shrink-0" />
+          <div className="flex items-center justify-center gap-1 py-0.5 px-2 my-0.5 bg-white rounded border border-black text-[8.5px] text-black font-black" style={{ borderColor: '#000000' }}>
+            <QrCode className="w-2.5 h-2.5 text-black shrink-0" />
             <span>فاتورة إلكترونية موثقة • {branchObj?.name || 'BEBYOON'} POS</span>
-            <ShieldCheck className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
+            <ShieldCheck className="w-2.5 h-2.5 text-black shrink-0" />
           </div>
         )}
 
         {/* STORE POLICY & TERMS FOOTER */}
-        <div className="text-center pt-0.5 space-y-0 text-[8px] text-black font-extrabold leading-tight">
+        <div className="text-center pt-0.5 space-y-0 text-[8.5px] text-black font-black leading-tight">
           {footerMessage ? (
-            <p className="font-bold text-slate-800 whitespace-pre-line">
+            <p className="font-black text-black whitespace-pre-line">
               {footerMessage}
             </p>
           ) : (
             <>
-              <p className="font-black text-slate-800 text-[9px]">
+              <p className="font-black text-black text-[9.5px]">
                 شكراً لتعاملكم معنا ✨
               </p>
               <p>البضاعة المباعة تستبدل وتسترجع خلال 14 يوماً وفق الشروط والأحكام</p>

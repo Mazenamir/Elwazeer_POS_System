@@ -16,6 +16,8 @@ import {
   formatTimeAmPm,
   computeWorkedHHMM,
   formatHoursHHMM,
+  getCairoDateString,
+  getCairoMonthString,
 } from '../../utils/date';
 import {
   BarChart3,
@@ -52,6 +54,7 @@ import {
   Briefcase,
   FileCheck,
   Check,
+  Search,
 } from 'lucide-react';
 import { getPaymentMethodArabic } from '../../utils/receiptHelpers';
 
@@ -286,9 +289,15 @@ export function Reports() {
   const [inventoryReport, setInventoryReport] = useState({ items: [], summary: {} });
   const [loadingInventory, setLoadingInventory] = useState(false);
   const [inventoryGender, setInventoryGender] = useState('all'); // 'all' | 'men' | 'women'
+  const [inventorySearch, setInventorySearch] = useState('');
+  const [debouncedInventorySearch, setDebouncedInventorySearch] = useState('');
+  const [inventoryCategory, setInventoryCategory] = useState('all');
+  const [includeZeroStock, setIncludeZeroStock] = useState(false);
+  const [knownInventoryCategories, setKnownInventoryCategories] = useState([]);
 
   // Top products
   const [topProducts, setTopProducts] = useState([]);
+  const [topRentals, setTopRentals] = useState([]);
   const [loadingTopProducts, setLoadingTopProducts] = useState(false);
 
   // Overall profit summary
@@ -311,7 +320,7 @@ export function Reports() {
   const setExportingPdf = setExportingPDF;
 
   // Consolidated branch workbook states (OHDA, Salary, KPI, Master)
-  const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState(() => getCairoMonthString());
   const [masterReport, setMasterReport] = useState(null);
   const [loadingMaster, setLoadingMaster] = useState(false);
   const [masterSelectedDay, setMasterSelectedDay] = useState(1);
@@ -451,18 +460,28 @@ export function Reports() {
     }
   }, [selectedBranch, toast]);
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedInventorySearch(inventorySearch);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [inventorySearch]);
+
   // Load Top Products
   const loadTopProducts = useCallback(async (silent = false) => {
     try {
       if (!silent) setLoadingTopProducts(true);
       const params = new URLSearchParams({ limit: '20' });
       if (selectedBranch !== 'all') params.set('branch_id', selectedBranch);
+      if (dailyFrom) params.set('date_from', dailyFrom);
+      if (dailyTo) params.set('date_to', dailyTo);
 
       const res = await client.get(`/reports/top-products?${params.toString()}`);
       const list = Array.isArray(res.data)
         ? res.data
-        : (res.data?.products || res.data?.top_sales || []);
+        : (res.data?.top_sales || res.data?.products || []);
       setTopProducts(list);
+      setTopRentals(Array.isArray(res.data?.top_rentals) ? res.data.top_rentals : []);
     } catch (err) {
       toast({
         title: 'خطأ',
@@ -472,7 +491,7 @@ export function Reports() {
     } finally {
       if (!silent) setLoadingTopProducts(false);
     }
-  }, [selectedBranch, toast]);
+  }, [selectedBranch, dailyFrom, dailyTo, toast]);
 
   // Load Sales Report
   const loadSalesReport = useCallback(async (silent = false) => {
@@ -547,9 +566,17 @@ export function Reports() {
       const params = new URLSearchParams();
       if (selectedBranch !== 'all') params.set('branch_id', selectedBranch);
       if (inventoryGender !== 'all') params.set('gender', inventoryGender);
+      if (debouncedInventorySearch.trim()) params.set('search', debouncedInventorySearch.trim());
+      if (inventoryCategory && inventoryCategory !== 'all') params.set('category', inventoryCategory);
+      if (includeZeroStock) params.set('include_zero', 'true');
 
       const res = await client.get(`/reports/inventory?${params.toString()}`);
-      setInventoryReport(res.data || { items: [], summary: {} });
+      const data = res.data || { items: [], summary: {} };
+      setInventoryReport(data);
+      if (inventoryCategory === 'all' && !debouncedInventorySearch.trim()) {
+        const cats = [...new Set((data.items || []).map((it) => String(it.category || '').trim()).filter(Boolean))];
+        if (cats.length > 0) setKnownInventoryCategories(cats);
+      }
     } catch (err) {
       toast({
         title: 'خطأ',
@@ -559,7 +586,7 @@ export function Reports() {
     } finally {
       if (!silent) setLoadingInventory(false);
     }
-  }, [selectedBranch, inventoryGender, toast]);
+  }, [selectedBranch, inventoryGender, debouncedInventorySearch, inventoryCategory, includeZeroStock, toast]);
 
   // Load Master Sheet Report
   const loadMasterReport = useCallback(async (silent = false) => {
@@ -1155,7 +1182,12 @@ export function Reports() {
       if (dailyFrom) params.set('date_from', dailyFrom);
       if (dailyTo) params.set('date_to', dailyTo);
       if (selectedMonth) params.set('month', selectedMonth);
-      if (mappedType === 'inventory' && inventoryGender !== 'all') params.set('gender', inventoryGender);
+      if (mappedType === 'inventory') {
+        if (inventoryGender !== 'all') params.set('gender', inventoryGender);
+        if (debouncedInventorySearch.trim()) params.set('search', debouncedInventorySearch.trim());
+        if (inventoryCategory && inventoryCategory !== 'all') params.set('category', inventoryCategory);
+        if (includeZeroStock) params.set('include_zero', 'true');
+      }
 
       const res = await client.get(`/reports/export/excel?${params.toString()}`, {
         responseType: 'blob',
@@ -1221,7 +1253,7 @@ export function Reports() {
         : reportType === 'top_products'
         ? 'الأكثر-مبيعاً'
         : (reportType || 'عام');
-      const downloadFileName = `تقرير-${typeLabel}-${bName}-${new Date().toISOString().split('T')[0]}.xlsx`;
+      const downloadFileName = `تقرير-${typeLabel}-${bName}-${getCairoDateString()}.xlsx`;
       link.download = downloadFileName;
       link.setAttribute('download', downloadFileName);
       link.style.display = 'none';
@@ -1287,7 +1319,12 @@ export function Reports() {
       if (dailyFrom) params.set('date_from', dailyFrom);
       if (dailyTo) params.set('date_to', dailyTo);
       if (selectedMonth) params.set('month', selectedMonth);
-      if (mappedType === 'inventory' && inventoryGender !== 'all') params.set('gender', inventoryGender);
+      if (mappedType === 'inventory') {
+        if (inventoryGender !== 'all') params.set('gender', inventoryGender);
+        if (debouncedInventorySearch.trim()) params.set('search', debouncedInventorySearch.trim());
+        if (inventoryCategory && inventoryCategory !== 'all') params.set('category', inventoryCategory);
+        if (includeZeroStock) params.set('include_zero', 'true');
+      }
 
       const res = await client.get(`/reports/export/pdf-html?${params.toString()}`);
       const html = typeof res === 'string' ? res : (res?.data || res);
@@ -1331,7 +1368,7 @@ export function Reports() {
         : (reportType || 'عام');
 
       if (window.electronAPI?.exportPdf) {
-        const defaultName = `تقرير-${typeLabel}-${bName}-${new Date().toISOString().split('T')[0]}.pdf`;
+        const defaultName = `تقرير-${typeLabel}-${bName}-${getCairoDateString()}.pdf`;
         const result = await window.electronAPI.exportPdf({ html, defaultFileName: defaultName });
         if (result?.success) {
           toast({
@@ -1750,7 +1787,7 @@ export function Reports() {
       )}
 
       {/* Date Filter Bar for Date-based Tabs */}
-      {['daily', 'sales', 'rentals', 'expenses'].includes(activeTab) && (
+      {['daily', 'sales', 'rentals', 'expenses', 'top_products'].includes(activeTab) && (
         <Card>
           <div className="p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -1780,6 +1817,7 @@ export function Reports() {
                     else if (activeTab === 'sales') loadSalesReport();
                     else if (activeTab === 'rentals') loadRentalsReport();
                     else if (activeTab === 'expenses') loadExpensesReport();
+                    else if (activeTab === 'top_products') loadTopProducts();
                   }}
                 >
                   تطبيق
@@ -1798,6 +1836,7 @@ export function Reports() {
                     else if (activeTab === 'sales') loadSalesReport();
                     else if (activeTab === 'rentals') loadRentalsReport();
                     else if (activeTab === 'expenses') loadExpensesReport();
+                    else if (activeTab === 'top_products') loadTopProducts();
                   }}
                   className="text-xs font-bold text-slate-500 hover:text-slate-900 flex items-center gap-1"
                 >
@@ -3808,7 +3847,7 @@ export function Reports() {
       {/* Tab: Sales Invoices Report */}
       {activeTab === 'sales' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
             <StatCard
               title="عدد الفواتير"
               value={Number(salesReport.summary?.total_orders || 0).toLocaleString('en-US')}
@@ -3816,10 +3855,16 @@ export function Reports() {
               variant="default"
             />
             <StatCard
-              title="إجمالي المبيعات"
+              title="صافي المبيعات"
               value={formatCurrency(salesReport.summary?.total_amount || 0)}
               icon={TrendingUp}
               variant="success"
+            />
+            <StatCard
+              title="إجمالي المرتجعات"
+              value={formatCurrency(salesReport.summary?.total_returned || 0)}
+              icon={RotateCcw}
+              variant="danger"
             />
             <StatCard
               title="إجمالي المحصل"
@@ -3945,7 +3990,14 @@ export function Reports() {
                             </span>
                           )}
                         </td>
-                        <td className="py-3 px-4 font-black text-slate-900">{formatCurrency(o.total_amount)}</td>
+                        <td className="py-3 px-4 font-black text-slate-900">
+                          <div>{formatCurrency(o.total_amount)}</div>
+                          {Number(o.returned_amount || 0) > 0 && (
+                            <div className="text-[11px] font-bold text-emerald-700">
+                              صافي: {formatCurrency(o.net_total)}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-4 font-black text-emerald-600">{formatCurrency(o.paid_amount)}</td>
                         <td className="py-3 px-4 font-black">
                           {o.status === 'returned' ? (
@@ -4130,12 +4182,24 @@ export function Reports() {
       {/* Tab: Expenses Report */}
       {activeTab === 'expenses' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <StatCard
               title="عدد سندات الصرف"
               value={Number(expensesReport.summary?.total_count || 0).toLocaleString('en-US')}
               icon={TrendingDown}
               variant="default"
+            />
+            <StatCard
+              title="مصروفات كاش (بالدرج)"
+              value={formatCurrency(expensesReport.summary?.cash_amount ?? expensesReport.summary?.total_amount ?? 0)}
+              icon={Wallet}
+              variant="warning"
+            />
+            <StatCard
+              title="مصروفات إلكترونية"
+              value={formatCurrency(expensesReport.summary?.electronic_amount || 0)}
+              icon={CreditCard}
+              variant="info"
             />
             <StatCard
               title="إجمالي المصروفات"
@@ -4169,6 +4233,7 @@ export function Reports() {
                     <th className="py-3.5 px-4">التاريخ</th>
                     <th className="py-3.5 px-4">البند / التصنيف</th>
                     <th className="py-3.5 px-4">الفرع</th>
+                    <th className="py-3.5 px-4">طريقة الدفع</th>
                     <th className="py-3.5 px-4">المبلغ</th>
                     <th className="py-3.5 px-4">البيان والملاحظات</th>
                   </tr>
@@ -4176,13 +4241,13 @@ export function Reports() {
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {loadingExpenses ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-slate-400 font-bold">
+                      <td colSpan={7} className="py-12 text-center text-slate-400 font-bold">
                         جارِ تحميل سجل المصروفات...
                       </td>
                     </tr>
                   ) : !expensesReport.expenses || expensesReport.expenses.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-16 text-center text-slate-400 font-bold">
+                      <td colSpan={7} className="py-16 text-center text-slate-400 font-bold">
                         لا توجد مصروفات مسجلة في هذه الفترة
                       </td>
                     </tr>
@@ -4193,6 +4258,17 @@ export function Reports() {
                         <td className="py-3 px-4 font-mono text-xs text-slate-600">{e.expense_date || '-'}</td>
                         <td className="py-3 px-4 font-bold text-slate-900">{e.category || 'غير محدد'}</td>
                         <td className="py-3 px-4 text-xs text-slate-600">{e.branch_name || '-'}</td>
+                        <td className="py-3 px-4">
+                          <span
+                            className={`px-2 py-0.5 rounded text-xs font-bold ${
+                              (e.payment_method || 'cash') === 'cash'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-blue-100 text-blue-800'
+                            }`}
+                          >
+                            {getPaymentMethodArabic(e.payment_method || 'cash')}
+                          </span>
+                        </td>
                         <td className="py-3 px-4 font-black text-rose-600">{formatCurrency(e.amount)}</td>
                         <td className="py-3 px-4 text-xs text-slate-500">{e.notes || '-'}</td>
                       </tr>
@@ -4208,7 +4284,7 @@ export function Reports() {
       {/* Tab: Inventory Report */}
       {activeTab === 'inventory' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <StatCard
               title="عدد الأصناف"
               value={Number(inventoryReport.summary?.total_items || 0).toLocaleString('en-US')}
@@ -4220,6 +4296,12 @@ export function Reports() {
               value={`${Number(inventoryReport.summary?.total_quantity || 0).toLocaleString('en-US')} قطعة`}
               icon={Layers}
               variant="primary"
+            />
+            <StatCard
+              title="بضاعة بالطريق"
+              value={`${Number(inventoryReport.summary?.total_in_transit || 0).toLocaleString('en-US')} قطعة`}
+              icon={Repeat}
+              variant={Number(inventoryReport.summary?.total_in_transit || 0) > 0 ? 'warning' : 'default'}
             />
             <StatCard
               title="قيمة المخزون (سعر البيع)"
@@ -4248,7 +4330,7 @@ export function Reports() {
               title="جرد وتقييم المخزون الحالي"
               subtitle="أرصدة الأصناف بجميع الفروع وتقييم إجمالي المبيعات والتكلفة"
               action={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
                     <button
                       type="button"
@@ -4287,6 +4369,46 @@ export function Reports() {
                 </div>
               }
             />
+            <div className="px-4 pb-3 flex flex-wrap items-center gap-3 border-b border-slate-100">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={inventorySearch}
+                  onChange={(e) => setInventorySearch(e.target.value)}
+                  placeholder="ابحث بالاسم، الباركود، اللون، أو المقاس..."
+                  className="w-full h-9 pr-9 pl-3 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+              <select
+                value={inventoryCategory}
+                onChange={(e) => setInventoryCategory(e.target.value)}
+                className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+              >
+                <option value="all">كل التصنيفات</option>
+                {[...new Set([
+                  ...knownInventoryCategories,
+                  'بدل',
+                  'بليزرات',
+                  'بناطيل',
+                  'قمصان',
+                  'أحذية',
+                  'إكسسوارات',
+                  'أخرى',
+                ])].map((cat) => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
+              </select>
+              <label className="flex items-center gap-2 px-3 h-9 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer select-none text-xs font-bold text-slate-700 hover:bg-slate-100">
+                <input
+                  type="checkbox"
+                  checked={includeZeroStock}
+                  onChange={(e) => setIncludeZeroStock(e.target.checked)}
+                  className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                <span>إظهار الأصناف الصفرية</span>
+              </label>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-right border-collapse">
                 <thead>
@@ -4309,13 +4431,13 @@ export function Reports() {
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {loadingInventory ? (
                     <tr>
-                      <td colSpan={11} className="py-12 text-center text-slate-400 font-bold">
+                      <td colSpan={profitVisible && inventoryReport.summary?.total_cost_value !== null ? 11 : 10} className="py-12 text-center text-slate-400 font-bold">
                         جارِ جرد وحساب المخزون...
                       </td>
                     </tr>
                   ) : !inventoryReport.items || inventoryReport.items.length === 0 ? (
                     <tr>
-                      <td colSpan={11} className="py-16 text-center text-slate-400 font-bold">
+                      <td colSpan={profitVisible && inventoryReport.summary?.total_cost_value !== null ? 11 : 10} className="py-16 text-center text-slate-400 font-bold">
                         لا توجد أصناف مسجلة بالمخزون
                       </td>
                     </tr>
@@ -4348,9 +4470,21 @@ export function Reports() {
                           </div>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-600">
-                          {[it.color, it.size_cut].filter(Boolean).join(' / ') || '-'}
+                          <div>{[it.color, it.size_cut].filter(Boolean).join(' / ') || '-'}</div>
+                          {it.sizes_summary && (
+                            <div className="mt-1 text-[11px] font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded inline-block">
+                              {it.sizes_summary}
+                            </div>
+                          )}
                         </td>
-                        <td className="py-3 px-4 font-black text-indigo-600">{it.stock_level}</td>
+                        <td className="py-3 px-4">
+                          <span className="font-black text-indigo-600">{it.stock_level}</span>
+                          {Number(it.in_transit_qty || 0) > 0 && (
+                            <span className="mr-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-black inline-block">
+                              +{it.in_transit_qty} بالطريق
+                            </span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-xs font-mono text-slate-500">{it.min_stock_level}</td>
                         <td className="py-3 px-4 font-bold text-slate-900">{formatCurrency(it.price)}</td>
                         {profitVisible && inventoryReport.summary?.total_cost_value !== null && (
@@ -4376,70 +4510,117 @@ export function Reports() {
 
       {/* Tab 3: Top Selling Products */}
       {activeTab === 'top_products' && (
-        <Card>
-          <CardHeader
-            title="أكثر المنتجات طلباً ومبيعاً"
-            subtitle="ترتيب المنتجات الأكثر تحقيقاً للإيرادات وحركة المبيعات"
-          />
+        <div className="space-y-4">
+          <Card>
+            <CardHeader
+              title="أكثر المنتجات طلباً ومبيعاً"
+              subtitle="ترتيب المنتجات الأكثر تحقيقاً للإيرادات وحركة المبيعات"
+            />
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-right border-collapse">
-              <thead>
-                <tr className="bg-slate-900 text-white text-xs font-black">
-                  <th className="py-3.5 px-4">#</th>
-                  <th className="py-3.5 px-4">المنتج</th>
-                  <th className="py-3.5 px-4">الباركود</th>
-                  <th className="py-3.5 px-4">القسم</th>
-                  <th className="py-3.5 px-4">الكمية المباعة</th>
-                  <th className="py-3.5 px-4">إجمالي الإيرادات المحققة</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {loadingTopProducts ? (
-                  <tr>
-                    <td colSpan={6} className="py-12 text-center text-slate-400 font-bold">
-                      جارِ تحليل مبيعات المنتجات...
-                    </td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-right border-collapse">
+                <thead>
+                  <tr className="bg-slate-900 text-white text-xs font-black">
+                    <th className="py-3.5 px-4">#</th>
+                    <th className="py-3.5 px-4">المنتج</th>
+                    <th className="py-3.5 px-4">الباركود</th>
+                    <th className="py-3.5 px-4">القسم</th>
+                    <th className="py-3.5 px-4">الكمية المباعة</th>
+                    <th className="py-3.5 px-4">إجمالي الإيرادات المحققة</th>
                   </tr>
-                ) : topProducts.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-16 text-center text-slate-400 font-bold">
-                      لا تتوفر بيانات مبيعات كافية لتحليل المنتجات
-                    </td>
-                  </tr>
-                ) : (
-                  topProducts.map((p, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3.5 px-4 font-black text-slate-400">{idx + 1}</td>
-                      <td className="py-3.5 px-4">
-                        <div className="font-black text-slate-900">{p.name}</div>
-                        {(p.id || p.inventory_id) && (
-                          <div className="text-[10px] font-mono text-slate-400 font-bold">
-                            كود: #{p.id || p.inventory_id}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-500">
-                        {p.barcode ? `#${p.barcode}` : '-'}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span className="px-2.5 py-1 rounded-full text-xs font-black bg-slate-100 text-slate-700">
-                          {p.category || 'عام'}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 font-black text-indigo-600">
-                        {p.quantity_sold || p.total_quantity || 0} قطعة
-                      </td>
-                      <td className="py-3.5 px-4 font-black text-emerald-600">
-                        {formatCurrency(p.total_revenue || p.revenue)}
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {loadingTopProducts ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 text-center text-slate-400 font-bold">
+                        جارِ تحليل مبيعات المنتجات...
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+                  ) : topProducts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-16 text-center text-slate-400 font-bold">
+                        لا تتوفر بيانات مبيعات كافية لتحليل المنتجات
+                      </td>
+                    </tr>
+                  ) : (
+                    topProducts.map((p, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3.5 px-4 font-black text-slate-400">{idx + 1}</td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-black text-slate-900">{p.name}</div>
+                          {(p.id || p.inventory_id) && (
+                            <div className="text-[10px] font-mono text-slate-400 font-bold">
+                              كود: #{p.id || p.inventory_id}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-xs text-slate-500">
+                          {p.barcode ? `#${p.barcode}` : '-'}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="px-2.5 py-1 rounded-full text-xs font-black bg-slate-100 text-slate-700">
+                            {p.category || 'عام'}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 font-black text-indigo-600">
+                          {p.quantity_sold || p.total_quantity || 0} قطعة
+                        </td>
+                        <td className="py-3.5 px-4 font-black text-emerald-600">
+                          {formatCurrency(p.total_revenue || p.revenue)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+
+          {topRentals.length > 0 && (
+            <Card>
+              <CardHeader
+                title="أكثر بدلات التأجير طلباً"
+                subtitle="ترتيب بدلات التأجير الأعلى إقبالاً وإيراداً"
+              />
+              <div className="overflow-x-auto">
+                <table className="w-full text-right border-collapse">
+                  <thead>
+                    <tr className="bg-slate-900 text-white text-xs font-black">
+                      <th className="py-3.5 px-4">#</th>
+                      <th className="py-3.5 px-4">بدلة التأجير</th>
+                      <th className="py-3.5 px-4">الباركود</th>
+                      <th className="py-3.5 px-4">القسم</th>
+                      <th className="py-3.5 px-4">مرات التأجير</th>
+                      <th className="py-3.5 px-4">إجمالي الإيراد</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {topRentals.map((r, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3.5 px-4 font-black text-slate-400">{idx + 1}</td>
+                        <td className="py-3.5 px-4 font-black text-slate-900">{r.name}</td>
+                        <td className="py-3.5 px-4 font-mono text-xs text-slate-500">
+                          {r.barcode ? `#${r.barcode}` : '-'}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="px-2.5 py-1 rounded-full text-xs font-black bg-purple-50 text-purple-700">
+                            {r.category || 'تأجير'}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 font-black text-indigo-600">
+                          {r.times_rented || 0} مرة
+                        </td>
+                        <td className="py-3.5 px-4 font-black text-emerald-600">
+                          {formatCurrency(r.rental_revenue || r.total_revenue || 0)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </div>
       )}
 
       {/* Tab: Suppliers Ledger & Statements (File 1) */}

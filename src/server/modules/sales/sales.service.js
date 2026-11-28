@@ -6,7 +6,7 @@ const { likePattern, newUuid, getInitialsFromName } = require('../../../shared/u
 const { parsePositiveInt, roundCurrency } = require('../../../shared/utils/numbers');
 const { parsePagination, appendPagination, paginatedPayload } = require('../../../shared/utils/pagination');
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
-const { resolveOrderId } = require('./sales.helpers');
+const { resolveOrderId, resolveBranchInvoiceOrder } = require('./sales.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
 const { adjustInventoryStock } = require('../inventory/inventory.helpers');
 const { resolveEffectiveBranchId, validateBranchAccess, hasBranchAccess } = require('../../middleware/branchScope.middleware');
@@ -212,6 +212,9 @@ async function createOrder(body, user, req) {
     invoice_discount,
     invoice_discount_type,
     offline_uuid,
+    needs_alteration,
+    alteration_due_date,
+    alteration_notes,
   } = body || {};
 
   const orderOfflineUuid = newUuid(offline_uuid);
@@ -319,7 +322,7 @@ async function createOrder(body, user, req) {
 
       // Lock and validate global inventory row
       const globalStockCheck = await tx.query(
-        'SELECT id, name, price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
+        'SELECT id, name, price, COALESCE(cost_price, 0) as cost_price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
         [itemId]
       );
       if (globalStockCheck.rows.length === 0) {
@@ -330,13 +333,13 @@ async function createOrder(body, user, req) {
       const globalRow = globalStockCheck.rows[0];
       canonicalProducts.set(itemId, globalRow);
 
-      // Lock and validate branch inventory row (reconciling from branch sizes if branch row drifted)
+      // Lock and validate branch inventory row (only seed from branch sizes when no inventory_branches row exists yet)
       const branchStockCheck = await tx.query(
         'SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE',
         [itemId, b_id]
       );
       let branchStock = branchStockCheck.rows.length > 0 ? Number(branchStockCheck.rows[0].stock_level || 0) : 0;
-      if (branchStock < requiredQty) {
+      if (branchStockCheck.rows.length === 0) {
         const branchSizeSumRes = await tx.query(
           'SELECT COALESCE(SUM(stock_level), 0) AS sz_total FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2',
           [itemId, b_id]
@@ -378,12 +381,16 @@ async function createOrder(body, user, req) {
 
     // 2. Recalculate line prices and total using canonical database prices (anti-tampering)
     let calculatedSubtotal = 0;
+    let calculatedTotalCost = 0;
     const processedOrderItems = [];
 
     for (const item of items) {
       const itemId = Number(item.id ?? item.inventory_id);
       const itemQty = parsePositiveInt(item.quantity, 'quantity');
-      const canonicalPrice = roundCurrency(Number(canonicalProducts.get(itemId).price || 0));
+      const productObj = canonicalProducts.get(itemId);
+      const canonicalPrice = roundCurrency(Number(productObj.price || 0));
+      const canonicalCost = roundCurrency(Number(productObj.cost_price || 0));
+      calculatedTotalCost = roundCurrency(calculatedTotalCost + canonicalCost * itemQty);
 
       const discountVal = Math.max(0, Number(item.discount || 0));
       const discountType = item.discount_type || 'amount';
@@ -553,32 +560,44 @@ async function createOrder(body, user, req) {
     const netPaid = roundCurrency(Math.min(effectivePaid, finalTotalAmount));
     const paymentSplitsJson = cleanSplits && cleanSplits.length > 1 ? JSON.stringify(cleanSplits) : null;
 
+    const orderProfit = roundCurrency(finalTotalAmount - calculatedTotalCost);
+
     // 5. Create the Order
     const orderResult = await tx.query(
       `INSERT INTO orders (
         customer_id, total_amount, order_date, branch_id, payment_method,
         seller_id, paid_amount, change_amount, invoice_discount, invoice_discount_type,
         branch_invoice_number, offline_uuid,
-        cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits, order_source
+        cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits,
+        total_cost_price, profit, order_source
       ) 
-       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'cashier')
+       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'cashier')
        RETURNING id, branch_invoice_number, order_date`,
       [
         customerId, finalTotalAmount, b_id, finalPaymentMethod,
         sellerId, netPaid, effectiveChange, invDiscountVal, invDiscountType,
         nextBranchInvoiceNumber, orderOfflineUuid,
-        netCash, p_card, p_wallet, p_bank, paymentSplitsJson
+        netCash, p_card, p_wallet, p_bank, paymentSplitsJson,
+        calculatedTotalCost, orderProfit
       ]
     );
     const newOrderId = orderResult.rows[0].id;
     const newOrderDate = orderResult.rows[0].order_date || null;
 
     // 6. Add Items & Update Inventory atomically
+    let firstOrderItem = null;
     for (const item of processedOrderItems) {
-      await tx.query(
-        'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      const oiRes = await tx.query(
+        'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
         [newOrderId, item.inventory_id, item.quantity, item.price_at_time, item.discount, item.discount_type, item.size]
       );
+      if (!firstOrderItem) {
+        firstOrderItem = {
+          id: oiRes.rows?.[0]?.id || oiRes.lastInsertRowid || null,
+          inventory_id: item.inventory_id,
+          size: item.size || null,
+        };
+      }
 
       // Decrement inventory stock across sizes, branch, and global canonical level
       await adjustInventoryStock(tx, {
@@ -623,6 +642,8 @@ async function createOrder(body, user, req) {
         wallet_amount: p_wallet,
         bank_transfer_amount: p_bank,
         payment_splits: cleanSplits,
+        total_cost_price: calculatedTotalCost,
+        profit: orderProfit,
       },
       items: processedOrderItems.map((item) => ({
         inventory_id: item.inventory_id,
@@ -634,6 +655,34 @@ async function createOrder(body, user, req) {
         color: item.color || null,
       })),
     });
+
+    if (needs_alteration) {
+      const altUuid = newUuid();
+      const altDesc = String(alteration_notes || '').trim() || `تعديل / بروفة فاتورة #${nextBranchInvoiceNumber}`;
+      const altDue = alteration_due_date || null;
+      const altRes = await tx.query(
+        `INSERT INTO alterations (order_id, customer_id, branch_id, description, status, due_date, inventory_id, offline_uuid, order_item_id, product_size)
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9) RETURNING *`,
+        [
+          newOrderId,
+          customerId,
+          b_id,
+          altDesc,
+          altDue,
+          firstOrderItem?.inventory_id || null,
+          altUuid,
+          firstOrderItem?.id || null,
+          firstOrderItem?.size || null,
+        ]
+      );
+      const createdAlt = altRes.rows?.[0];
+      if (createdAlt) {
+        await queueSyncOperation(tx, req, 'alteration', 'create', createdAlt.id, b_id, {
+          ...createdAlt,
+          order_offline_uuid: orderOfflineUuid,
+        });
+      }
+    }
 
     return {
       orderId: newOrderId,
@@ -1883,12 +1932,27 @@ async function listReturns(query = {}, user = null, req = null) {
   }));
 }
 
+async function getOrderByBranchInvoice(invoiceNumber, branchId = null, user = null) {
+  const effectiveBranchId = resolveEffectiveBranchId(user, branchId);
+  if (user && effectiveBranchId) {
+    validateBranchAccess(user, effectiveBranchId);
+  }
+  const matched = await resolveBranchInvoiceOrder(db, invoiceNumber, effectiveBranchId);
+  if (!matched) {
+    const err = new Error(`لا توجد فاتورة برقم #${invoiceNumber} في هذا الفرع`);
+    err.statusCode = 404;
+    throw err;
+  }
+  return getOrderDetails(matched.id, user);
+}
+
 module.exports = {
   getNextOrderId,
   listOrders,
   createOrder,
   payRemaining,
   getOrderDetails,
+  getOrderByBranchInvoice,
   updateOrder,
   searchOrders,
   createReturn,

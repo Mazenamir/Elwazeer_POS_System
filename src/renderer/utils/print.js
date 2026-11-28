@@ -94,6 +94,7 @@ export function printHtml(htmlContent, title = 'طباعة', options = {}) {
       #printable-rental-receipt,
       #printable-sale-receipt,
       #tailoring-receipt-ticket,
+      #alteration-ticket,
       .receipt-wrapper {
         max-width: 72mm !important;
         width: 72mm !important;
@@ -105,8 +106,24 @@ export function printHtml(htmlContent, title = 'طباعة', options = {}) {
         line-height: 1.18 !important;
       }
       .receipt-card,
-      .receipt-card * {
+      .receipt-card *,
+      #printable-receipt,
+      #printable-receipt *,
+      #printable-return-receipt,
+      #printable-return-receipt *,
+      #printable-rental-receipt,
+      #printable-rental-receipt *,
+      #printable-sale-receipt,
+      #printable-sale-receipt *,
+      #tailoring-receipt-ticket,
+      #tailoring-receipt-ticket *,
+      #alteration-ticket,
+      #alteration-ticket * {
         box-sizing: border-box !important;
+        color: #000000 !important;
+        -webkit-font-smoothing: none !important;
+        -moz-osx-font-smoothing: unset !important;
+        text-rendering: geometricPrecision !important;
       }
       .receipt-card p,
       .receipt-card h1,
@@ -136,7 +153,8 @@ export function printHtml(htmlContent, title = 'طباعة', options = {}) {
       #printable-return-receipt [class*="border-b"],
       #printable-rental-receipt [class*="border-b"],
       #printable-sale-receipt [class*="border-b"],
-      #tailoring-receipt-ticket [class*="border-b"] {
+      #tailoring-receipt-ticket [class*="border-b"],
+      #alteration-ticket [class*="border-b"] {
         border-bottom-color: #000000 !important;
         border-bottom-width: 1.5px !important;
       }
@@ -145,7 +163,8 @@ export function printHtml(htmlContent, title = 'طباعة', options = {}) {
       #printable-return-receipt [class*="border-t"],
       #printable-rental-receipt [class*="border-t"],
       #printable-sale-receipt [class*="border-t"],
-      #tailoring-receipt-ticket [class*="border-t"] {
+      #tailoring-receipt-ticket [class*="border-t"],
+      #alteration-ticket [class*="border-t"] {
         border-top-color: #000000 !important;
         border-top-width: 1.5px !important;
       }
@@ -154,7 +173,9 @@ export function printHtml(htmlContent, title = 'طباعة', options = {}) {
       .receipt-card hr,
       #printable-receipt [class*="border-slate-"],
       #printable-receipt [class*="border-gray-"],
-      #printable-receipt hr {
+      #printable-receipt hr,
+      #alteration-ticket [class*="border-slate-"],
+      #alteration-ticket [class*="border-gray-"] {
         border-color: #000000 !important;
       }
     `;

@@ -500,7 +500,14 @@ export function Header({ onToggleMobileMenu }) {
     const notifInterval = setInterval(() => {
       fetchNotifications(true);
     }, 15000);
-    return () => clearInterval(notifInterval);
+    const handleSyncNotifRefresh = () => {
+      fetchNotifications(true);
+    };
+    window.addEventListener('elwazeer:sync-completed', handleSyncNotifRefresh);
+    return () => {
+      clearInterval(notifInterval);
+      window.removeEventListener('elwazeer:sync-completed', handleSyncNotifRefresh);
+    };
   }, [fetchNotifications]);
 
   useEffect(() => {
@@ -517,7 +524,7 @@ export function Header({ onToggleMobileMenu }) {
 
   useEffect(() => {
     fetchSyncStatus();
-    const statusInterval = setInterval(fetchSyncStatus, 10000);
+    const statusInterval = setInterval(fetchSyncStatus, 4000);
     return () => clearInterval(statusInterval);
   }, []);
 

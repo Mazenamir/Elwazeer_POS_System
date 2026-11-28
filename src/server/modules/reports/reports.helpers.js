@@ -587,6 +587,78 @@ function formatPaymentMethodLabel(item) {
  * S: عداد الساعات (worked hours)
  * T: ملاحظات (attendance notes)
  */
+function classifyElectronicLabel(method) {
+  const m = String(method || '').toLowerCase().trim();
+  if (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(m)) return null;
+  if (['deposit', 'تأمين', 'خصم من التأمين', 'debt', 'آجل', 'مديونية', 'credit_customer', 'آجل / مديونية'].includes(m)) return null;
+  if (['card', 'visa', 'credit', 'فيزا', 'بطاقة', 'بطاقة (فيزا)', 'فيزا / بطاقة', 'فيزا / بطاقات'].includes(m)) return 'فيزا';
+  if (['bank_transfer', 'bank', 'transfer', 'instapay', 'انستاباي', 'تحويل بنكي', 'انستاباي / تحويل بنكي', 'تحويل بنكي / انستاباي', 'انستاباي / بنكي'].includes(m)) return 'انستاباي';
+  if (['wallet', 'mobile_wallet', 'smart_wallet', 'vodafone', 'vodafone_cash', 'vodafone cash', 'vodafonecash', 'فودافون', 'فودافون كاش', 'محفظة', 'محفظه', 'محافظ', 'محافظ إلكترونية', 'محفظة إلكترونية', 'فودافون كاش / محفظة'].includes(m)) return 'فودافون كاش';
+  if (['customer_credit', 'store_credit', 'رصيد_عميل', 'رصيد عميل'].includes(m)) return 'رصيد عميل';
+  return 'إلكتروني';
+}
+
+function extractDailyTrackItems(d) {
+  const deductionItems = [];
+  (d?.expenses || []).forEach((exp) => {
+    // Only cash expenses reduce the physical cash drawer
+    const pm = String(exp.payment_method || 'cash').toLowerCase().trim();
+    if (!['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(pm)) return;
+    deductionItems.push({
+      description: exp.description,
+      amount: Number(exp.amount || 0),
+    });
+  });
+  (d?.supplier_payments || []).forEach((sp) => {
+    deductionItems.push({
+      description: `سداد مورد (كاش): ${sp.supplier_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
+      amount: Number(sp.amount || 0),
+    });
+  });
+  (d?.salary_drawer_payments || []).forEach((sp) => {
+    deductionItems.push({
+      description: `صرف راتب (كاش من الدرج): ${sp.employee_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
+      amount: Number(sp.amount || 0),
+    });
+  });
+
+  const electronicPayments = [];
+  (d?.sales_invoices || []).forEach((inv) => {
+    const ref = inv.invoice_number || inv.id;
+    const notes = inv.seller_name || '';
+    if (inv.payment_splits && Array.isArray(inv.payment_splits) && inv.payment_splits.length > 0) {
+      inv.payment_splits.forEach((s) => {
+        const label = classifyElectronicLabel(s.method);
+        const a = Number(s.amount || 0);
+        if (a !== 0 && label) {
+          electronicPayments.push({ type: label, ref, amount: a, notes });
+        }
+      });
+      return;
+    }
+
+    const cardAmt = Number(inv.card_amount || 0);
+    const bankAmt = Number(inv.bank_transfer_amount || 0);
+    const walletAmt = Number(inv.wallet_amount || 0);
+    const cashAmt = Number(inv.cash_amount || 0);
+    if (cardAmt !== 0) electronicPayments.push({ type: 'فيزا', ref, amount: cardAmt, notes });
+    if (bankAmt !== 0) electronicPayments.push({ type: 'انستاباي', ref, amount: bankAmt, notes });
+    if (walletAmt !== 0) electronicPayments.push({ type: 'فودافون كاش', ref, amount: walletAmt, notes });
+
+    if (cashAmt === 0 && cardAmt === 0 && bankAmt === 0 && walletAmt === 0) {
+      const paid = Number(inv.paid_amount || 0);
+      if (paid !== 0) {
+        const label = classifyElectronicLabel(inv.raw_payment_method || inv.payment_method);
+        if (label) {
+          electronicPayments.push({ type: label, ref, amount: paid, notes });
+        }
+      }
+    }
+  });
+
+  return { deductionItems, electronicPayments };
+}
+
 function buildDaily20ColumnRows(d, options = {}) {
   const staffList = [...(d?.attendance || [])];
   const staffNames = new Set(staffList.map(s => s.employee_name));
@@ -615,66 +687,7 @@ function buildDaily20ColumnRows(d, options = {}) {
     if (keyId) advanceByEmp.set(keyId, combined);
   });
 
-  const deductionItems = [];
-  (d?.expenses || []).forEach(exp => {
-    const expMethod = formatPaymentMethodLabel(exp);
-    const desc = exp.payment_method && exp.payment_method !== 'cash'
-      ? `${exp.description} (${expMethod})`
-      : exp.description;
-    deductionItems.push({
-      description: desc,
-      amount: Number(exp.amount || 0),
-    });
-  });
-  (d?.supplier_payments || []).forEach(sp => {
-    deductionItems.push({
-      description: `سداد مورد (كاش): ${sp.supplier_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-      amount: Number(sp.amount || 0),
-    });
-  });
-  (d?.salary_drawer_payments || []).forEach(sp => {
-    deductionItems.push({
-      description: `صرف راتب (كاش من الدرج): ${sp.employee_name}${sp.notes ? ` - ${sp.notes}` : ''}`,
-      amount: Number(sp.amount || 0),
-    });
-  });
-
-  const electronicPayments = [];
-  (d?.sales_invoices || []).forEach(inv => {
-    if (inv.payment_splits && Array.isArray(inv.payment_splits) && inv.payment_splits.length > 0) {
-      inv.payment_splits.forEach(s => {
-        const m = (s.method || '').toLowerCase();
-        const a = Number(s.amount || 0);
-        if (a > 0 && m !== 'cash') {
-          let label = 'إلكتروني';
-          if (m === 'card' || m === 'visa') label = 'فيزا';
-          else if (m === 'bank_transfer' || m === 'bank' || m === 'instapay') label = 'انستاباي';
-          else if (m === 'wallet') label = 'فودافون كاش';
-          electronicPayments.push({
-            type: label,
-            ref: inv.invoice_number || inv.id,
-            amount: a,
-            notes: inv.seller_name || '',
-          });
-        }
-      });
-    } else {
-      const pm = (inv.payment_method || '').toLowerCase();
-      const cardAmt = Number(inv.card_amount || 0);
-      const bankAmt = Number(inv.bank_transfer_amount || 0);
-      const walletAmt = Number(inv.wallet_amount || 0);
-      if (cardAmt > 0) electronicPayments.push({ type: 'فيزا', ref: inv.invoice_number, amount: cardAmt });
-      if (bankAmt > 0) electronicPayments.push({ type: 'انستاباي', ref: inv.invoice_number, amount: bankAmt });
-      if (walletAmt > 0) electronicPayments.push({ type: 'فودافون كاش', ref: inv.invoice_number, amount: walletAmt });
-      if (cardAmt === 0 && bankAmt === 0 && walletAmt === 0 && pm !== 'cash' && Number(inv.paid_amount || 0) > 0) {
-        let label = 'إلكتروني';
-        if (pm === 'visa' || pm === 'card') label = 'فيزا';
-        else if (pm === 'bank_transfer' || pm === 'instapay') label = 'انستاباي';
-        else if (pm === 'wallet') label = 'فودافون كاش';
-        electronicPayments.push({ type: label, ref: inv.invoice_number || inv.id, amount: Number(inv.paid_amount || 0) });
-      }
-    }
-  });
+  const { deductionItems, electronicPayments } = extractDailyTrackItems(d);
 
   const rawCount = Math.max(
     (d?.sales_invoices || []).length,
@@ -777,7 +790,16 @@ function buildDaily20ColumnRows(d, options = {}) {
   const totalD76 = d?.summary?.total_sales || 0;
   const totalE76 = d?.summary?.total_paid || 0;
   const totalJ76 = d?.summary?.total_advances || 0;
-  const totalL76 = (d?.summary?.total_expenses || 0) + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
+  const cashExpensesFallback = d?.expenses
+    ? (d.expenses || []).reduce((sum, exp) => {
+        const pm = String(exp.payment_method || 'cash').toLowerCase().trim();
+        return ['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(pm) ? sum + Number(exp.amount || 0) : sum;
+      }, 0)
+    : Number(d?.summary?.total_expenses || 0);
+  const cashExpensesTotal = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
+    ? Number(d.summary.cash_expenses || 0)
+    : cashExpensesFallback;
+  const totalL76 = cashExpensesTotal + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
   const totalO76 = Number(d?.summary?.electronic_collections || 0);
   const totalK77 = totalJ76 + totalL76 + totalO76;
   const totalD77 = totalE76 - totalK77;
@@ -826,6 +848,8 @@ module.exports = {
   getBranchBranding,
   generateReportBrandingMetadata: getBranchBranding,
   formatPaymentMethodLabel,
+  classifyElectronicLabel,
+  extractDailyTrackItems,
   buildDaily20ColumnRows,
 };
 

@@ -1554,6 +1554,8 @@ async function returnRental(id, bodyOrFine, user, req) {
     const currentRemaining = Number(rentals[0].remaining || 0);
     const depositAmount = Number(rentals[0].deposit || 0);
     let noteAppend = '';
+    let collectedAmtOnReturn = 0;
+    let collectedPaymentsOnReturn = [];
     finalPaymentMethod = rentals[0].payment_method || 'cash';
     newPaidAmount = Number(rentals[0].paid_amount || 0) || depositAmount;
     let currentCash = Number(rentals[0].cash_amount || 0);
@@ -1606,6 +1608,9 @@ async function returnRental(id, bodyOrFine, user, req) {
           for (const s of options.payment_splits) {
             const m = normalizePaymentMethod(s.method || s.payment_method || s.id || 'cash');
             const a = roundCurrency(Number(s.amount || 0));
+            if (a > 0) {
+              collectedPaymentsOnReturn.push({ method: m, amount: a });
+            }
             if (m === 'card') currentCard += a;
             else if (m === 'bank_transfer') currentBank += a;
             else if (m === 'wallet') currentWallet += a;
@@ -1613,11 +1618,15 @@ async function returnRental(id, bodyOrFine, user, req) {
           }
         } else {
           const normMethod = normalizePaymentMethod(options.payment_method || 'cash');
+          if (paid > 0) {
+            collectedPaymentsOnReturn.push({ method: normMethod, amount: paid });
+          }
           if (normMethod === 'card') currentCard += paid;
           else if (normMethod === 'bank_transfer') currentBank += paid;
           else if (normMethod === 'wallet') currentWallet += paid;
           else currentCash += paid;
         }
+        collectedAmtOnReturn = paid;
 
         const positiveBuckets = [];
         if (currentCash > 0) positiveBuckets.push({ method: 'cash', amount: roundCurrency(currentCash) });
@@ -1734,6 +1743,16 @@ async function returnRental(id, bodyOrFine, user, req) {
       );
     }
 
+    if (collectedPaymentsOnReturn.length > 0) {
+      for (const cp of collectedPaymentsOnReturn) {
+        await tx.query(
+          `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
+          [rentals[0].id, cp.amount, cp.method, branchId, user?.employee_id || rentals[0].seller_id || null, noteAppend]
+        );
+      }
+    }
+
     await queueSyncOperation(tx, req, 'rental', 'update', rentals[0].id, branchId, {
       id: rentals[0].id,
       offline_uuid: rentals[0].offline_uuid || null,
@@ -1751,6 +1770,14 @@ async function returnRental(id, bodyOrFine, user, req) {
       bank_transfer_amount: currentBank,
       payment_method: finalPaymentMethod,
       payment_splits: finalSplitsJson,
+      ...(collectedAmtOnReturn > 0
+        ? {
+            settled_payment_amount: collectedAmtOnReturn,
+            settled_payment_method: collectedPaymentsOnReturn.length === 1 ? collectedPaymentsOnReturn[0].method : finalPaymentMethod,
+            settled_payment_notes: noteAppend,
+            seller_id: user?.employee_id || rentals[0].seller_id || null,
+          }
+        : {}),
     });
 
     if (user) {
@@ -2765,10 +2792,26 @@ async function addRentalItems(id, body, user) {
     const currentTotal = Number(mainRental.total_price || 0);
     const currentRemaining = Number(mainRental.remaining || 0);
     const currentDeposit = Number(mainRental.deposit || 0);
+    const extraDepNum = Math.max(0, roundCurrency(Number(extra_deposit || 0)));
 
     const newTotal = roundCurrency(currentTotal + addedPrice);
-    const newRemaining = roundCurrency(currentRemaining + addedPrice);
-    const newDeposit = extra_deposit ? roundCurrency(currentDeposit + Number(extra_deposit)) : currentDeposit;
+    const newRemaining = Math.max(0, roundCurrency(currentRemaining + addedPrice - extraDepNum));
+    const newDeposit = extraDepNum > 0 ? roundCurrency(currentDeposit + extraDepNum) : currentDeposit;
+    const prevPaid = Number(mainRental.paid_amount || 0) || currentDeposit;
+    const newPaid = extraDepNum > 0 ? roundCurrency(prevPaid + extraDepNum) : prevPaid;
+    const extraMethod = normalizePaymentMethod(body?.payment_method || 'cash');
+    const newCashAmt = extraDepNum > 0 && extraMethod === 'cash'
+      ? roundCurrency(Number(mainRental.cash_amount || 0) + extraDepNum)
+      : Number(mainRental.cash_amount || 0);
+    const newCardAmt = extraDepNum > 0 && extraMethod === 'card'
+      ? roundCurrency(Number(mainRental.card_amount || 0) + extraDepNum)
+      : Number(mainRental.card_amount || 0);
+    const newWalletAmt = extraDepNum > 0 && extraMethod === 'wallet'
+      ? roundCurrency(Number(mainRental.wallet_amount || 0) + extraDepNum)
+      : Number(mainRental.wallet_amount || 0);
+    const newBankAmt = extraDepNum > 0 && extraMethod === 'bank_transfer'
+      ? roundCurrency(Number(mainRental.bank_transfer_amount || 0) + extraDepNum)
+      : Number(mainRental.bank_transfer_amount || 0);
 
     const updatedNotes = notes
       ? `${mainRental.notes ? mainRental.notes + ' | ' : ''}[إضافة قطع إضافية: +${addedPrice} ج.م - ${notes}]`
@@ -2779,11 +2822,24 @@ async function addRentalItems(id, body, user) {
        SET total_price = $1,
            remaining = $2,
            deposit = $3,
-           custom_items = $4,
-           notes = $5
-       WHERE id = $6`,
-      [newTotal, newRemaining, newDeposit, JSON.stringify(existingCustom), updatedNotes, mainRental.id]
+           paid_amount = $4,
+           cash_amount = $5,
+           card_amount = $6,
+           wallet_amount = $7,
+           bank_transfer_amount = $8,
+           custom_items = $9,
+           notes = $10
+       WHERE id = $11`,
+      [newTotal, newRemaining, newDeposit, newPaid, newCashAmt, newCardAmt, newWalletAmt, newBankAmt, JSON.stringify(existingCustom), updatedNotes, mainRental.id]
     );
+
+    if (extraDepNum > 0) {
+      await tx.query(
+        `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
+         VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
+        [mainRental.id, extraDepNum, extraMethod, b_id, user?.employee_id || mainRental.seller_id || null, `[عربون إضافي عند إضافة قطع: ${extraDepNum} ج.م]`]
+      );
+    }
 
     await queueSyncOperation(tx, null, 'rental', 'add_items', mainRental.id, b_id, {
       id: mainRental.id,
@@ -2792,6 +2848,11 @@ async function addRentalItems(id, body, user) {
       total_price: newTotal,
       remaining: newRemaining,
       deposit: newDeposit,
+      paid_amount: newPaid,
+      cash_amount: newCashAmt,
+      card_amount: newCardAmt,
+      wallet_amount: newWalletAmt,
+      bank_transfer_amount: newBankAmt,
       custom_items: JSON.stringify(existingCustom),
       notes: updatedNotes,
       added_inventory_ids: addedInventoryItemsSync.map((it) => it.rental_inventory_id),

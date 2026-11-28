@@ -4,7 +4,7 @@ const { isBranchScopedUser } = require('../../../shared/constants/permissions');
 const { CAIRO_DATE_SQL, CAIRO_NOW_SQL } = require('../../../shared/constants/system');
 const { likePattern, newUuid, getInitialsFromName } = require('../../../shared/utils/string');
 const { parsePagination, appendPagination, paginatedPayload } = require('../../../shared/utils/pagination');
-const { resolveOrderId } = require('../sales/sales.helpers');
+const { resolveOrderId, resolveBranchInvoiceOrder } = require('../sales/sales.helpers');
 const { roundCurrency } = require('../../../shared/utils/numbers');
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
@@ -18,22 +18,27 @@ async function listAlterations(query = {}, user = null, req = null) {
 
   let selectQuery = `
     SELECT alt.*,
-           c.name as customer_name,
-           c.phone as customer_phone,
+           o.branch_invoice_number,
+           COALESCE(c.name, oc.name) as customer_name,
+           COALESCE(c.phone, oc.phone) as customer_phone,
            b.name as branch_name,
-           COALESCE(ai.id, first_item.id) as product_id,
-           COALESCE(ai.name, first_item.name) as product_name,
-           COALESCE(ai.category, first_item.category) as product_category,
-           COALESCE(ai.barcode, first_item.barcode) as product_barcode,
-           COALESCE(ai.image_url, first_item.image_url) as product_image_url,
-           COALESCE(ai.color, first_item.color) as product_color,
-           COALESCE(ai.size_cut, first_item.size_cut) as product_size
+           COALESCE(ai.id, i_sel.id, first_item.id) as product_id,
+           COALESCE(ai.name, i_sel.name, first_item.name) as product_name,
+           COALESCE(ai.category, i_sel.category, first_item.category) as product_category,
+           COALESCE(ai.barcode, i_sel.barcode, first_item.barcode) as product_barcode,
+           COALESCE(ai.image_url, i_sel.image_url, first_item.image_url) as product_image_url,
+           COALESCE(ai.color, i_sel.color, first_item.color) as product_color,
+           COALESCE(alt.product_size, oi_sel.size, first_item.sold_size, ai.size_cut, i_sel.size_cut, first_item.size_cut) as product_size
     FROM alterations alt
+    LEFT JOIN orders o ON alt.order_id = o.id
     LEFT JOIN customers c ON alt.customer_id = c.id
+    LEFT JOIN customers oc ON o.customer_id = oc.id
     LEFT JOIN branches b ON alt.branch_id = b.id
     LEFT JOIN inventory ai ON alt.inventory_id = ai.id
+    LEFT JOIN order_items oi_sel ON alt.order_item_id = oi_sel.id
+    LEFT JOIN inventory i_sel ON oi_sel.inventory_id = i_sel.id
     LEFT JOIN (
-      SELECT oi.order_id, i.id, i.name, i.category, i.barcode, i.image_url, i.color, i.size_cut
+      SELECT oi.order_id, oi.size as sold_size, i.id, i.name, i.category, i.barcode, i.image_url, i.color, i.size_cut
       FROM order_items oi
       JOIN inventory i ON oi.inventory_id = i.id
       WHERE oi.id = (
@@ -45,8 +50,12 @@ async function listAlterations(query = {}, user = null, req = null) {
   let countQuery = `
     SELECT COUNT(*)::int as total
     FROM alterations alt
+    LEFT JOIN orders o ON alt.order_id = o.id
     LEFT JOIN customers c ON alt.customer_id = c.id
+    LEFT JOIN customers oc ON o.customer_id = oc.id
     LEFT JOIN inventory ai ON alt.inventory_id = ai.id
+    LEFT JOIN order_items oi_sel ON alt.order_item_id = oi_sel.id
+    LEFT JOIN inventory i_sel ON oi_sel.inventory_id = i_sel.id
     LEFT JOIN (
       SELECT oi.order_id, i.id, i.name, i.category, i.barcode
       FROM order_items oi
@@ -71,10 +80,13 @@ async function listAlterations(query = {}, user = null, req = null) {
   if (query.search) {
     params.push(likePattern(query.search));
     where.push(`(
-      c.name ILIKE $${params.length}
-      OR COALESCE(ai.name, first_item.name, '') ILIKE $${params.length}
-      OR COALESCE(ai.category, first_item.category, '') ILIKE $${params.length}
-      OR COALESCE(ai.barcode, first_item.barcode, '') ILIKE $${params.length}
+      COALESCE(c.name, oc.name, '') ILIKE $${params.length}
+      OR COALESCE(c.phone, oc.phone, '') ILIKE $${params.length}
+      OR COALESCE(ai.name, i_sel.name, first_item.name, '') ILIKE $${params.length}
+      OR COALESCE(ai.category, i_sel.category, first_item.category, '') ILIKE $${params.length}
+      OR COALESCE(ai.barcode, i_sel.barcode, first_item.barcode, '') ILIKE $${params.length}
+      OR CAST(o.branch_invoice_number AS TEXT) ILIKE $${params.length}
+      OR CAST(alt.order_id AS TEXT) ILIKE $${params.length}
     )`);
   }
 
@@ -110,7 +122,7 @@ async function listAlterations(query = {}, user = null, req = null) {
 }
 
 async function createAlteration(body, user) {
-  let { order_id, customer_id, branch_id, description, type, due_date, inventory_id } = body || {};
+  let { order_id, invoice_number, order_item_id, product_size, customer_id, branch_id, description, type, due_date, inventory_id } = body || {};
   description = String(description || type || '').trim();
   if (!description) {
     const err = new Error('وصف التعديل مطلوب');
@@ -118,44 +130,83 @@ async function createAlteration(body, user) {
     throw err;
   }
 
-  // Resolve offline order IDs (OFF-xxxx) to real database IDs
-  if (order_id) {
-    const resolvedId = await resolveOrderId(db, order_id);
-    if (resolvedId) order_id = resolvedId;
-  }
-
   if (!branch_id) {
     branch_id = user ? user.branch_id : null;
   }
+  const b_id = resolveEffectiveBranchId(user, branch_id);
 
-  if (!branch_id && order_id) {
-    const orderRes = await db.query('SELECT branch_id FROM orders WHERE id = $1', [order_id]);
-    if (orderRes.rows.length > 0) {
-      branch_id = orderRes.rows[0].branch_id;
+  // Resolve branch invoice number (preferred) or order ID scoped to the target branch
+  const rawInvoiceInput = invoice_number !== undefined && invoice_number !== null && String(invoice_number).trim() !== ''
+    ? invoice_number
+    : order_id;
+
+  let resolvedOrderId = null;
+  if (rawInvoiceInput !== undefined && rawInvoiceInput !== null && String(rawInvoiceInput).trim() !== '') {
+    const matchedOrder = await resolveBranchInvoiceOrder(db, rawInvoiceInput, b_id);
+    if (!matchedOrder) {
+      const err = new Error(`لا توجد فاتورة برقم #${String(rawInvoiceInput).trim()} في هذا الفرع`);
+      err.statusCode = 404;
+      throw err;
+    }
+    resolvedOrderId = matchedOrder.id;
+    const ordDetails = await db.query('SELECT customer_id FROM orders WHERE id = $1', [resolvedOrderId]);
+    if (!customer_id && ordDetails.rows[0]?.customer_id) {
+      customer_id = ordDetails.rows[0].customer_id;
     }
   }
 
-  const b_id = resolveEffectiveBranchId(user, branch_id);
-  let finalInventoryId = inventory_id || null;
+  let finalOrderItemId = order_item_id ? Number(order_item_id) : null;
+  let finalInventoryId = inventory_id ? Number(inventory_id) : null;
+  let finalProductSize = product_size ? String(product_size).trim() : null;
 
-  if (!finalInventoryId && order_id) {
-    const itemRes = await db.query(
-      'SELECT inventory_id FROM order_items WHERE order_id = $1 ORDER BY id LIMIT 1',
-      [order_id]
-    );
-    finalInventoryId = itemRes.rows[0]?.inventory_id || null;
+  if (resolvedOrderId) {
+    if (finalOrderItemId) {
+      const selItemRes = await db.query(
+        'SELECT id, inventory_id, size FROM order_items WHERE id = $1 AND order_id = $2 LIMIT 1',
+        [finalOrderItemId, resolvedOrderId]
+      );
+      if (selItemRes.rows.length > 0) {
+        finalInventoryId = finalInventoryId || selItemRes.rows[0].inventory_id || null;
+        finalProductSize = finalProductSize || selItemRes.rows[0].size || null;
+      } else {
+        finalOrderItemId = null;
+      }
+    }
+    if (!finalOrderItemId && finalInventoryId) {
+      const byInvRes = await db.query(
+        'SELECT id, inventory_id, size FROM order_items WHERE order_id = $1 AND inventory_id = $2 ORDER BY id LIMIT 1',
+        [resolvedOrderId, finalInventoryId]
+      );
+      if (byInvRes.rows.length > 0) {
+        finalOrderItemId = byInvRes.rows[0].id;
+        finalProductSize = finalProductSize || byInvRes.rows[0].size || null;
+      }
+    }
+    if (!finalOrderItemId && !finalInventoryId) {
+      const itemRes = await db.query(
+        'SELECT id, inventory_id, size FROM order_items WHERE order_id = $1 ORDER BY id LIMIT 1',
+        [resolvedOrderId]
+      );
+      if (itemRes.rows.length > 0) {
+        finalOrderItemId = itemRes.rows[0].id;
+        finalInventoryId = itemRes.rows[0].inventory_id || null;
+        finalProductSize = finalProductSize || itemRes.rows[0].size || null;
+      }
+    }
   }
 
+  const altOfflineUuid = newUuid();
   const { rows } = await db.query(
-    'INSERT INTO alterations (order_id, customer_id, branch_id, description, due_date, inventory_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-    [order_id, customer_id, b_id, description, due_date, finalInventoryId]
+    `INSERT INTO alterations (order_id, customer_id, branch_id, description, due_date, inventory_id, offline_uuid, order_item_id, product_size)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+    [resolvedOrderId, customer_id || null, b_id, description, due_date || null, finalInventoryId, altOfflineUuid, finalOrderItemId, finalProductSize]
   );
   const createdAlt = rows[0];
   let orderOfflineUuid = null;
   let customerOfflineUuid = null;
-  if (order_id) {
+  if (resolvedOrderId) {
     try {
-      const ordCheck = await db.query('SELECT offline_uuid FROM orders WHERE id = $1', [order_id]);
+      const ordCheck = await db.query('SELECT offline_uuid FROM orders WHERE id = $1', [resolvedOrderId]);
       orderOfflineUuid = ordCheck.rows[0]?.offline_uuid || null;
     } catch {}
   }
@@ -203,7 +254,7 @@ async function deleteAlteration(id, user) {
     query += ` AND branch_id = $2`;
   }
 
-  query += ' RETURNING id, order_id';
+  query += ' RETURNING id, order_id, offline_uuid';
   const { rows } = await db.query(query, params);
 
   if (rows.length === 0) {
@@ -222,7 +273,7 @@ async function deleteAlteration(id, user) {
     );
   }
 
-  await queueSyncOperation(db, null, 'alteration', 'delete', rows[0].id, null, { id: rows[0].id, order_id: rows[0].order_id });
+  await queueSyncOperation(db, null, 'alteration', 'delete', rows[0].id, null, { id: rows[0].id, order_id: rows[0].order_id, offline_uuid: rows[0].offline_uuid || null });
   return { message: 'تم حذف طلب التعديل بنجاح' };
 }
 

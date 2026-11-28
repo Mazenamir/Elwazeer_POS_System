@@ -885,14 +885,15 @@ total: 0,
     }
     try {
       if (!silent) setLoadingRequests(true);
-      const data = await api.get('/inventory/transfers/requests').catch(() => []);
+      const branchParam = activeBranchId && activeBranchId !== 'all' ? `?branch_id=${activeBranchId}` : '';
+      const data = await api.get(`/inventory/transfers/requests${branchParam}`).catch(() => []);
       setIncomingRequests(Array.isArray(data) ? data : data?.requests || []);
     } catch {
       setIncomingRequests([]);
     } finally {
       if (!silent) setLoadingRequests(false);
     }
-  }, [canAccessTransfers]);
+  }, [activeBranchId, canAccessTransfers]);
 
   // Load Incoming Shipments pending confirmation
   const fetchIncomingShipments = useCallback(async (silent = false) => {
@@ -918,10 +919,8 @@ total: 0,
       setReceivingTransferId(transferId);
       await api.post(`/inventory/transfers/${transferId}/receive`);
       toast.success('تم تأكيد استلام الشحنة وإضافتها لمخزون ومقاسات الفرع بنجاح! 📦✅');
-      fetchIncomingShipments();
-      fetchProducts();
-      lastFetchedSupplierQueryRef.current = '';
-      fetchSuppliers({ force: true });
+      fetchIncomingShipments(true);
+      fetchProducts(true);
     } catch (err) {
       toast.error(err.message || 'فشل تأكيد استلام الشحنة');
     } finally {
@@ -935,8 +934,10 @@ total: 0,
     const refreshCurrentTab = (silent = false) => {
       if (activeTab === 'inventory' && canAccessInventory) {
         fetchProducts(silent);
-        lastFetchedSupplierQueryRef.current = '';
-        fetchSuppliers({ force: true, silent });
+        if (!silent && canAccessSuppliers) {
+          lastFetchedSupplierQueryRef.current = '';
+          fetchSuppliers({ force: true, silent });
+        }
         if (canAccessTransfers) {
           fetchRequests(silent);
           fetchIncomingShipments(silent);
@@ -1632,11 +1633,9 @@ total: 0,
 
       toast.success(res?.message || 'تم تحويل كمية المخزون للفرع الآخر بنجاح! 🚚');
       setShowTransferModal(false);
-      fetchProducts();
-      lastFetchedSupplierQueryRef.current = '';
-      fetchSuppliers({ force: true });
-      fetchRequests();
-      fetchIncomingShipments();
+      fetchProducts(true);
+      fetchRequests(true);
+      fetchIncomingShipments(true);
     } catch (err) {
       toast.error(err.message || 'فشل تحويل المخزون');
     } finally {
@@ -1820,10 +1819,8 @@ total: 0,
     try {
       await api.post(`/inventory/transfers/${requestId}/approve`);
       toast.success('تمت الموافقة على طلب التحويل بنجاح! ✅');
-      fetchRequests();
-      fetchProducts();
-      lastFetchedSupplierQueryRef.current = '';
-      fetchSuppliers({ force: true });
+      fetchRequests(true);
+      fetchProducts(true);
     } catch (err) {
       toast.error(err.message || 'فشل الموافقة على الطلب');
     }

@@ -12,6 +12,9 @@ export function exportToCSV(filename, rows) {
           .map((k) => {
             let cell = row[k] === null || row[k] === undefined ? '' : row[k];
             cell = cell instanceof Date ? cell.toLocaleString() : cell.toString();
+            if (/^[=+\-@\t\r]/.test(cell)) {
+              cell = `'${cell}`;
+            }
             cell = cell.replace(/"/g, '""');
             if (cell.search(/("|,|\n)/g) >= 0) cell = `"${cell}"`;
             return cell;

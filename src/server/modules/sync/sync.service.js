@@ -16,6 +16,15 @@ const { adjustInventoryStock, generateUniqueBarcode, normalizeBarcodeInput } = r
 
 const MAX_SYNC_ATTEMPTS = 5;
 let lastServerMutationAt = null;
+let hasRepairedLegacyImages = false;
+let lastTransfersDeltaAt = null;
+let isUrgentTransferPushActive = false;
+const inFlightSyncOpIds = new Set();
+
+function touchServerMutation() {
+  lastServerMutationAt = new Date().toISOString();
+  return lastServerMutationAt;
+}
 
 function parseSyncBool(val) {
   if (val === true || val === 1 || val === '1') return true;
@@ -3288,6 +3297,7 @@ async function applyOperation(operation) {
       const isApprove = operation.action === 'approve';
       const isDirect = payload.is_direct === true || payload.status === 'completed';
       const isReceive = operation.action === 'receive' || payload.status === 'received';
+      const transferUuid = payload.offline_uuid ? String(payload.offline_uuid) : null;
       let parsedSizes = null;
       if (typeof payload.sizes === 'string') {
         try {
@@ -3300,7 +3310,12 @@ async function applyOperation(operation) {
       }
 
       if (isReject) {
-        const rejectId = payload.id || operation.entity_id;
+        let rejectRow = null;
+        if (transferUuid) {
+          const byUuid = await tx.query("SELECT id FROM stock_transfers WHERE offline_uuid = $1 AND status = 'requested' LIMIT 1", [transferUuid]);
+          if (byUuid.rows.length) rejectRow = byUuid.rows[0];
+        }
+        const rejectId = rejectRow?.id || payload.id || operation.entity_id;
         if (rejectId) {
           await tx.query(
             "UPDATE stock_transfers SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'requested'",
@@ -3311,15 +3326,21 @@ async function applyOperation(operation) {
       }
 
       if (isRequest && invId && fromBranch && toBranch && qty > 0) {
+        if (transferUuid) {
+          const existingReq = await tx.query('SELECT id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1', [transferUuid]);
+          if (existingReq.rows.length) {
+            return { success: true, id: existingReq.rows[0].id, deduplicated: true };
+          }
+        }
         const sizesJson = parsedSizes ? JSON.stringify(parsedSizes) : null;
         const createdBy = await resolveUserId(tx, payload.created_by);
         const reqPriority = payload.priority === 'urgent' ? 'urgent' : 'normal';
         const reqNotes = payload.notes ? String(payload.notes) : null;
         const insReq = await tx.query(
-          `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority)
-           VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8, $9)
+          `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at)
+           VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
            RETURNING id`,
-          [invId, fromBranch, toBranch, qty, sizesJson, createdBy, payload.created_by_name || null, reqNotes, reqPriority]
+          [invId, fromBranch, toBranch, qty, sizesJson, createdBy, payload.created_by_name || null, reqNotes, reqPriority, transferUuid]
         );
         return { success: true, id: insReq.rows[0]?.id };
       }
@@ -3327,7 +3348,11 @@ async function applyOperation(operation) {
       if (isApprove) {
         const transferId = payload.id || operation.entity_id;
         let reqRow = null;
-        if (transferId) {
+        if (transferUuid) {
+          const byUuid = await tx.query("SELECT * FROM stock_transfers WHERE offline_uuid = $1 AND status = 'requested' FOR UPDATE", [transferUuid]);
+          if (byUuid.rows.length) reqRow = byUuid.rows[0];
+        }
+        if (!reqRow && transferId) {
           const byId = await tx.query("SELECT * FROM stock_transfers WHERE id = $1 AND status = 'requested' FOR UPDATE", [transferId]);
           if (byId.rows.length) reqRow = byId.rows[0];
         }
@@ -3392,6 +3417,12 @@ async function applyOperation(operation) {
 
       if (invId && qty > 0) {
         if (operation.action === 'transfer' || operation.action === 'create') {
+          if (transferUuid) {
+            const existingTr = await tx.query('SELECT id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1', [transferUuid]);
+            if (existingTr.rows.length) {
+              return { success: true, id: existingTr.rows[0].id, deduplicated: true };
+            }
+          }
           if (fromBranch) {
             await tx.query(
               `INSERT INTO inventory_branches (inventory_id, branch_id, stock_level)
@@ -3453,14 +3484,26 @@ async function applyOperation(operation) {
             const receivedBy = isDirect ? await resolveUserId(tx, payload.received_by || payload.sender_id) : null;
             const receivedByName = isDirect ? (payload.received_by_name || payload.sender_name || null) : null;
             await tx.query(
-              `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-              [invId, fromBranch, toBranch, qty, isDirect ? 'completed' : 'pending', sizesJson, createdBy, payload.created_by_name || payload.sender_name || null, senderId, payload.sender_name || null, receivedBy, receivedByName]
+              `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)`,
+              [invId, fromBranch, toBranch, qty, isDirect ? 'completed' : 'pending', sizesJson, createdBy, payload.created_by_name || payload.sender_name || null, senderId, payload.sender_name || null, receivedBy, receivedByName, transferUuid]
             );
           } catch (err) {
             console.warn('[Sync] Non-critical warning inserting stock_transfers:', err.message);
           }
         } else if (isReceive && toBranch) {
+          let pendingTargetId = null;
+          if (transferUuid) {
+            const byUuid = await tx.query("SELECT id, status FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1 FOR UPDATE", [transferUuid]);
+            if (byUuid.rows.length) {
+              if (byUuid.rows[0].status === 'received') {
+                return { success: true, id: byUuid.rows[0].id, deduplicated: true };
+              }
+              if (byUuid.rows[0].status === 'pending') {
+                pendingTargetId = byUuid.rows[0].id;
+              }
+            }
+          }
           await tx.query(
             `INSERT INTO inventory_branches (inventory_id, branch_id, stock_level)
              VALUES ($1, $2, $3)
@@ -3488,7 +3531,7 @@ async function applyOperation(operation) {
 
           try {
             const receivedBy = await resolveUserId(tx, payload.received_by);
-            const transferId = payload.id || operation.entity_id;
+            const transferId = pendingTargetId || payload.id || operation.entity_id;
             let updatedTransfer = { rowCount: 0 };
             if (transferId) {
               updatedTransfer = await tx.query(
@@ -3526,16 +3569,34 @@ async function applyOperation(operation) {
     }
 
     if (operation.entity_type === 'alteration') {
+      const altUuid = payload.offline_uuid ? String(payload.offline_uuid) : null;
       if (operation.action === 'delete') {
+        if (altUuid) {
+          const delByUuid = await tx.query('DELETE FROM alterations WHERE offline_uuid = $1', [altUuid]);
+          if (delByUuid.rowCount > 0) return { success: true };
+        }
         await tx.query('DELETE FROM alterations WHERE id = $1', [payload.id]);
         return { success: true };
       }
       if (operation.action === 'update') {
+        if (altUuid) {
+          const updByUuid = await tx.query(
+            'UPDATE alterations SET status = COALESCE($1, status), description = COALESCE($2, description), due_date = COALESCE($3, due_date) WHERE offline_uuid = $4',
+            [payload.status, payload.description, payload.due_date, altUuid]
+          );
+          if (updByUuid.rowCount > 0) return { success: true };
+        }
         await tx.query(
           'UPDATE alterations SET status = COALESCE($1, status), description = COALESCE($2, description), due_date = COALESCE($3, due_date) WHERE id = $4',
           [payload.status, payload.description, payload.due_date, payload.id]
         );
         return { success: true };
+      }
+      if (altUuid) {
+        const byUuid = await tx.query('SELECT id FROM alterations WHERE offline_uuid = $1 LIMIT 1', [altUuid]);
+        if (byUuid.rows.length) {
+          return { success: true, id: byUuid.rows[0].id, deduplicated: true };
+        }
       }
       const targetBranchId = payload.branch_id || operation.branch_id || 1;
       const exists = payload.id ? await tx.query('SELECT id, branch_id, description FROM alterations WHERE id = $1', [payload.id]) : { rows: [] };
@@ -3582,18 +3643,27 @@ async function applyOperation(operation) {
         }
       }
 
+      let orderItemId = payload.order_item_id || null;
+      if (orderItemId && orderId) {
+        const oiCheck = await tx.query('SELECT id FROM order_items WHERE id = $1 AND order_id = $2 LIMIT 1', [orderItemId, orderId]);
+        if (!oiCheck.rows.length && inventoryId) {
+          const oiFallback = await tx.query('SELECT id FROM order_items WHERE order_id = $1 AND inventory_id = $2 ORDER BY id LIMIT 1', [orderId, inventoryId]);
+          orderItemId = oiFallback.rows[0]?.id || null;
+        }
+      }
+
       if (payload.id && exists.rows.length === 0) {
         await tx.query(
-          'INSERT INTO alterations (id, order_id, customer_id, branch_id, description, status, due_date, inventory_id) VALUES ($1, $2, $3, $4, $5, COALESCE($6, \'pending\'), $7, $8)',
-          [payload.id, orderId, customerId, targetBranchId, payload.description, payload.status, payload.due_date, inventoryId]
+          'INSERT INTO alterations (id, order_id, customer_id, branch_id, description, status, due_date, inventory_id, offline_uuid, order_item_id, product_size) VALUES ($1, $2, $3, $4, $5, COALESCE($6, \'pending\'), $7, $8, $9, $10, $11)',
+          [payload.id, orderId, customerId, targetBranchId, payload.description, payload.status, payload.due_date, inventoryId, altUuid, orderItemId, payload.product_size || null]
         );
         try {
           await tx.query("SELECT setval('alterations_id_seq', (SELECT GREATEST(MAX(id), 1) FROM alterations), true)");
         } catch {}
       } else {
         await tx.query(
-          'INSERT INTO alterations (order_id, customer_id, branch_id, description, status, due_date, inventory_id) VALUES ($1, $2, $3, $4, COALESCE($5, \'pending\'), $6, $7)',
-          [orderId, customerId, targetBranchId, payload.description, payload.status, payload.due_date, inventoryId]
+          'INSERT INTO alterations (order_id, customer_id, branch_id, description, status, due_date, inventory_id, offline_uuid, order_item_id, product_size) VALUES ($1, $2, $3, $4, COALESCE($5, \'pending\'), $6, $7, $8, $9, $10)',
+          [orderId, customerId, targetBranchId, payload.description, payload.status, payload.due_date, inventoryId, altUuid, orderItemId, payload.product_size || null]
         );
       }
       return { success: true };
@@ -3626,7 +3696,7 @@ async function getCachedOrFreshConnectivity(maxAgeMs = 15000) {
   return cachedCentralConnectivity;
 }
 
-async function getSyncStatus() {
+async function getSyncStatus({ cachedOnly = false } = {}) {
   const local = (config.IS_BRANCH_MODE && !config.IS_SYNC_TARGET) ? offlineStore.status() : { pending: 0, failed: 0, last_synced_at: null };
 
   let counts = {};
@@ -3664,7 +3734,9 @@ async function getSyncStatus() {
 
   let connectivity = { online: true, reason: 'master', message: '' };
   if (config.IS_BRANCH_MODE) {
-    connectivity = await getCachedOrFreshConnectivity(15000);
+    connectivity = cachedOnly && cachedCentralConnectivity.checked_at > 0
+      ? cachedCentralConnectivity
+      : await getCachedOrFreshConnectivity(15000);
   } else if (dbConnectivityOverride) {
     connectivity = dbConnectivityOverride;
   }
@@ -3716,6 +3788,8 @@ async function runSync(requestedLimit = 50) {
     : [];
 
   for (const op of rows) {
+    if (inFlightSyncOpIds.has(op.id)) continue;
+    inFlightSyncOpIds.add(op.id);
     try {
       let opPayload = op.payload;
       if (typeof opPayload === 'string') {
@@ -3817,6 +3891,8 @@ async function runSync(requestedLimit = 50) {
         });
       }
       result.failed += 1;
+    } finally {
+      inFlightSyncOpIds.delete(op.id);
     }
   }
 
@@ -3885,7 +3961,12 @@ async function runSync(requestedLimit = 50) {
 }
 
 async function exportCatalogForBranch(branchId = null) {
-  await uploadSyncHelpers.repairLegacyImagePaths(db);
+  if (!hasRepairedLegacyImages) {
+    try {
+      await uploadSyncHelpers.repairLegacyImagePaths(db);
+    } catch {}
+    hasRepairedLegacyImages = true;
+  }
 
   const usersPromise = db.query(
     'SELECT id, username, password_hash, role, branch_id, permissions, employee_id, full_name, branch_scope, branch_ids, token_version FROM users'
@@ -4011,7 +4092,8 @@ async function exportCatalogForBranch(branchId = null) {
     `),
     db.query(`
       SELECT id, order_id, customer_id, branch_id, description, COALESCE(status, 'pending') AS status,
-             TO_CHAR(due_date, 'YYYY-MM-DD') AS due_date, created_at, inventory_id
+             TO_CHAR(due_date, 'YYYY-MM-DD') AS due_date, created_at, inventory_id,
+             offline_uuid, order_item_id, product_size
       FROM alterations
     `),
     db.query(`
@@ -4090,7 +4172,7 @@ async function exportCatalogForBranch(branchId = null) {
     db.query(`
       SELECT id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
              sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
-             notes, COALESCE(priority, 'normal') AS priority
+             notes, COALESCE(priority, 'normal') AS priority, offline_uuid
       FROM stock_transfers
     `),
   ]);
@@ -4211,11 +4293,18 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       return { ids, uuids };
     };
 
+    const ensuredColsCache = new Map();
     const ensureCol = (table, column, typeDef) => {
       try {
-        const cols = sqlite.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name.toLowerCase());
-        if (!cols.includes(column.toLowerCase())) {
+        let colsSet = ensuredColsCache.get(table);
+        if (!colsSet) {
+          colsSet = new Set(sqlite.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name.toLowerCase()));
+          ensuredColsCache.set(table, colsSet);
+        }
+        const colLower = column.toLowerCase();
+        if (!colsSet.has(colLower)) {
           sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
+          colsSet.add(colLower);
         }
       } catch {}
     };
@@ -5438,10 +5527,14 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
 
     // 16. Alterations
     if (Array.isArray(catalog.alterations)) {
+      ensureCol('alterations', 'offline_uuid', 'TEXT');
+      ensureCol('alterations', 'order_item_id', 'INTEGER');
+      ensureCol('alterations', 'product_size', 'TEXT');
       const pendingAlts = getPendingSyncTracker('alteration');
+      const cleanStaleAltUuidStmt = sqlite.prepare('DELETE FROM alterations WHERE offline_uuid = ? AND id != ?');
       const altStmt = sqlite.prepare(`
-        INSERT INTO alterations (id, order_id, customer_id, branch_id, description, status, due_date, created_at, inventory_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?)
+        INSERT INTO alterations (id, order_id, customer_id, branch_id, description, status, due_date, created_at, inventory_id, offline_uuid, order_item_id, product_size)
+        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           order_id = excluded.order_id,
           customer_id = excluded.customer_id,
@@ -5449,12 +5542,16 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           description = excluded.description,
           status = excluded.status,
           due_date = excluded.due_date,
-          inventory_id = excluded.inventory_id
+          inventory_id = excluded.inventory_id,
+          offline_uuid = COALESCE(excluded.offline_uuid, alterations.offline_uuid),
+          order_item_id = COALESCE(excluded.order_item_id, alterations.order_item_id),
+          product_size = COALESCE(excluded.product_size, alterations.product_size)
       `);
       const incomingAltIds = new Set();
       for (const alt of catalog.alterations) {
         incomingAltIds.add(Number(alt.id));
-        if (pendingAlts.ids.has(Number(alt.id))) continue;
+        if (pendingAlts.ids.has(Number(alt.id)) || (alt.offline_uuid && pendingAlts.uuids.has(String(alt.offline_uuid)))) continue;
+        if (alt.offline_uuid) cleanStaleAltUuidStmt.run(alt.offline_uuid, alt.id);
         altStmt.run(
           alt.id,
           alt.order_id || null,
@@ -5464,14 +5561,18 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           alt.status || 'pending',
           toSqliteDate(alt.due_date),
           toSqliteTimestamp(alt.created_at),
-          alt.inventory_id || null
+          alt.inventory_id || null,
+          alt.offline_uuid || null,
+          alt.order_item_id || null,
+          alt.product_size || null
         );
       }
       try {
-        const localAlts = sqlite.prepare('SELECT id FROM alterations').all();
+        const localAlts = sqlite.prepare('SELECT id, offline_uuid FROM alterations').all();
         const delAltStmt = sqlite.prepare('DELETE FROM alterations WHERE id = ?');
         for (const la of localAlts) {
-          if (!pendingAlts.ids.has(Number(la.id)) && !incomingAltIds.has(Number(la.id))) {
+          const isPending = pendingAlts.ids.has(Number(la.id)) || (la.offline_uuid && pendingAlts.uuids.has(String(la.offline_uuid)));
+          if (!isPending && !incomingAltIds.has(Number(la.id))) {
             delAltStmt.run(la.id);
           }
         }
@@ -6099,15 +6200,17 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       ensureCol('stock_transfers', 'created_by_name', 'TEXT');
       ensureCol('stock_transfers', 'notes', 'TEXT');
       ensureCol('stock_transfers', 'priority', "TEXT DEFAULT 'normal'");
+      ensureCol('stock_transfers', 'offline_uuid', 'TEXT');
 
       const pendingTransfers = getPendingSyncTracker('stock_transfer');
+      const cleanStaleTrUuidStmt = sqlite.prepare('DELETE FROM stock_transfers WHERE offline_uuid = ? AND id != ?');
       const trStmt = sqlite.prepare(`
         INSERT INTO stock_transfers (
           id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date,
           status, updated_at, sizes_data, created_by, sender_id, received_by,
-          sender_name, received_by_name, created_by_name, notes, priority
+          sender_name, received_by_name, created_by_name, notes, priority, offline_uuid
         )
-        VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           inventory_id = excluded.inventory_id,
           from_branch_id = excluded.from_branch_id,
@@ -6124,12 +6227,14 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           received_by_name = excluded.received_by_name,
           created_by_name = excluded.created_by_name,
           notes = excluded.notes,
-          priority = excluded.priority
+          priority = excluded.priority,
+          offline_uuid = COALESCE(excluded.offline_uuid, stock_transfers.offline_uuid)
       `);
       const incomingTrIds = new Set();
       for (const tr of catalog.stock_transfers) {
         incomingTrIds.add(Number(tr.id));
-        if (pendingTransfers.ids.has(Number(tr.id))) continue;
+        if (pendingTransfers.ids.has(Number(tr.id)) || (tr.offline_uuid && pendingTransfers.uuids.has(String(tr.offline_uuid)))) continue;
+        if (tr.offline_uuid) cleanStaleTrUuidStmt.run(tr.offline_uuid, tr.id);
         trStmt.run(
           tr.id,
           tr.inventory_id || null,
@@ -6147,14 +6252,16 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           tr.received_by_name || null,
           tr.created_by_name || null,
           tr.notes || null,
-          tr.priority || 'normal'
+          tr.priority || 'normal',
+          tr.offline_uuid || null
         );
       }
       try {
-        const localTrs = sqlite.prepare('SELECT id FROM stock_transfers').all();
+        const localTrs = sqlite.prepare('SELECT id, offline_uuid FROM stock_transfers').all();
         const delTrStmt = sqlite.prepare('DELETE FROM stock_transfers WHERE id = ?');
         for (const ltr of localTrs) {
-          if (!pendingTransfers.ids.has(Number(ltr.id)) && !incomingTrIds.has(Number(ltr.id))) {
+          const isPending = pendingTransfers.ids.has(Number(ltr.id)) || (ltr.offline_uuid && pendingTransfers.uuids.has(String(ltr.offline_uuid)));
+          if (!isPending && !incomingTrIds.has(Number(ltr.id))) {
             delTrStmt.run(ltr.id);
           }
         }
@@ -6221,25 +6328,314 @@ async function pullCatalogFromCentral() {
 
   const catalog = await response.json();
   const importResult = await importCatalogIntoBranch(catalog);
+  if (catalog?.timestamp) {
+    lastTransfersDeltaAt = catalog.timestamp;
+  }
   console.log(`[Sync] Successfully imported catalog at ${importResult.imported_at}:`, importResult.counts);
 
-  let imageSync = null;
-  try {
-    imageSync = await uploadSyncHelpers.syncImagesWithCentral({
-      db,
-      fetchFn: (u, o) => fetchWithTimeout(u, o, Math.max(config.SYNC_FETCH_TIMEOUT_MS, 30000)),
-      serverUrl: config.SYNC_SERVER_URL,
-      apiKey: config.SYNC_API_KEY,
-      pullOnly: true,
-    });
-  } catch (imgErr) {
-    console.warn('[Sync] Image pull after catalog import failed:', imgErr.message);
+  return importResult;
+}
+
+async function exportTransfersDelta(since = null) {
+  const serverTime = new Date().toISOString();
+  let transfersRes;
+  if (since && !Number.isNaN(Date.parse(since))) {
+    // 30s safety window for clock skew / uncommitted inflight transactions
+    const safeSince = new Date(Date.parse(since) - 30000).toISOString();
+    transfersRes = await db.query(
+      `SELECT id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
+              sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
+              notes, COALESCE(priority, 'normal') AS priority, offline_uuid
+       FROM stock_transfers
+       WHERE COALESCE(updated_at, transfer_date) >= $1::timestamptz
+       ORDER BY COALESCE(updated_at, transfer_date) DESC, id DESC
+       LIMIT 200`,
+      [safeSince]
+    );
+  } else {
+    transfersRes = await db.query(
+      `SELECT id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
+              sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
+              notes, COALESCE(priority, 'normal') AS priority, offline_uuid
+       FROM stock_transfers
+       ORDER BY COALESCE(updated_at, transfer_date) DESC, id DESC
+       LIMIT 100`
+    );
   }
 
-  return { ...importResult, images: imageSync };
+  const transfers = transfersRes.rows || [];
+  const invIds = Array.from(new Set(transfers.map((t) => Number(t.inventory_id)).filter((id) => Number.isInteger(id) && id > 0)));
+  let inventoryBranches = [];
+  let inventorySizes = [];
+  if (invIds.length > 0) {
+    const [ibRes, isRes] = await Promise.all([
+      db.query(
+        'SELECT inventory_id, branch_id, stock_level FROM inventory_branches WHERE inventory_id = ANY($1::int[])',
+        [invIds]
+      ),
+      db.query(
+        'SELECT id, inventory_id, size_id, size_name, color_name, barcode, stock_level, branch_id FROM inventory_sizes WHERE inventory_id = ANY($1::int[])',
+        [invIds]
+      ),
+    ]);
+    inventoryBranches = ibRes.rows || [];
+    inventorySizes = isRes.rows || [];
+  }
+
+  return {
+    server_time: serverTime,
+    stock_transfers: transfers,
+    inventory_branches: inventoryBranches,
+    inventory_sizes: inventorySizes,
+  };
+}
+
+async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
+  const baseSqlite = targetSqlite || db.sqlite;
+  if (!baseSqlite || !delta) return { ok: false, updated: 0 };
+
+  const transfers = Array.isArray(delta.stock_transfers) ? delta.stock_transfers : [];
+  const invBranches = Array.isArray(delta.inventory_branches) ? delta.inventory_branches : [];
+  const invSizes = Array.isArray(delta.inventory_sizes) ? delta.inventory_sizes : [];
+
+  if (transfers.length === 0 && invBranches.length === 0 && invSizes.length === 0) {
+    return { ok: true, updated: 0 };
+  }
+
+  const toTs = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    if (val instanceof Date) return val.toISOString();
+    return String(val);
+  };
+  const toJson = (val) => {
+    if (val === null || val === undefined) return null;
+    if (typeof val === 'string') return val;
+    try { return JSON.stringify(val); } catch { return null; }
+  };
+
+  const applyDelta = (sqlite) => {
+    const pendingTransferIds = new Set();
+    const pendingTransferUuids = new Set();
+    try {
+      const pendingRows = sqlite.prepare(
+        "SELECT entity_id, payload FROM sync_queue WHERE entity_type = 'stock_transfer' AND status IN ('pending', 'processing', 'retry', 'failed')"
+      ).all();
+      for (const r of pendingRows) {
+        if (r.entity_id) pendingTransferIds.add(Number(r.entity_id));
+        try {
+          const p = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+          if (p?.id) pendingTransferIds.add(Number(p.id));
+          if (p?.offline_uuid) pendingTransferUuids.add(String(p.offline_uuid));
+        } catch {}
+      }
+    } catch {}
+
+    const cleanUuidStmt = sqlite.prepare('DELETE FROM stock_transfers WHERE offline_uuid = ? AND id != ?');
+    const trStmt = sqlite.prepare(`
+      INSERT INTO stock_transfers (
+        id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date,
+        status, updated_at, sizes_data, created_by, sender_id, received_by,
+        sender_name, received_by_name, created_by_name, notes, priority, offline_uuid
+      )
+      VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        inventory_id = excluded.inventory_id,
+        from_branch_id = excluded.from_branch_id,
+        to_branch_id = excluded.to_branch_id,
+        quantity = excluded.quantity,
+        transfer_date = COALESCE(excluded.transfer_date, stock_transfers.transfer_date),
+        status = excluded.status,
+        updated_at = excluded.updated_at,
+        sizes_data = excluded.sizes_data,
+        created_by = excluded.created_by,
+        sender_id = excluded.sender_id,
+        received_by = excluded.received_by,
+        sender_name = excluded.sender_name,
+        received_by_name = excluded.received_by_name,
+        created_by_name = excluded.created_by_name,
+        notes = excluded.notes,
+        priority = excluded.priority,
+        offline_uuid = COALESCE(excluded.offline_uuid, stock_transfers.offline_uuid)
+    `);
+
+    for (const tr of transfers) {
+      if (pendingTransferIds.has(Number(tr.id)) || (tr.offline_uuid && pendingTransferUuids.has(String(tr.offline_uuid)))) {
+        continue;
+      }
+      if (tr.offline_uuid) cleanUuidStmt.run(tr.offline_uuid, tr.id);
+      trStmt.run(
+        tr.id,
+        tr.inventory_id || null,
+        tr.from_branch_id || null,
+        tr.to_branch_id || null,
+        Number(tr.quantity || 0),
+        toTs(tr.transfer_date),
+        tr.status || 'completed',
+        toTs(tr.updated_at),
+        toJson(tr.sizes_data),
+        tr.created_by || null,
+        tr.sender_id || null,
+        tr.received_by || null,
+        tr.sender_name || null,
+        tr.received_by_name || null,
+        tr.created_by_name || null,
+        tr.notes || null,
+        tr.priority || 'normal',
+        tr.offline_uuid || null
+      );
+    }
+
+    const ibStmt = sqlite.prepare(`
+      INSERT INTO inventory_branches (inventory_id, branch_id, stock_level)
+      VALUES (?, ?, ?)
+      ON CONFLICT(inventory_id, branch_id) DO UPDATE SET stock_level = excluded.stock_level
+    `);
+    const affectedInvIds = new Set();
+    for (const ib of invBranches) {
+      ibStmt.run(ib.inventory_id, ib.branch_id, Number(ib.stock_level || 0));
+      if (ib.inventory_id) affectedInvIds.add(Number(ib.inventory_id));
+    }
+
+    const isStmt = sqlite.prepare(`
+      INSERT INTO inventory_sizes (id, inventory_id, size_id, size_name, color_name, barcode, stock_level, branch_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        size_id = excluded.size_id,
+        size_name = excluded.size_name,
+        color_name = excluded.color_name,
+        barcode = excluded.barcode,
+        stock_level = excluded.stock_level,
+        branch_id = excluded.branch_id
+    `);
+    for (const sz of invSizes) {
+      isStmt.run(
+        sz.id,
+        sz.inventory_id,
+        sz.size_id || null,
+        sz.size_name || '',
+        sz.color_name || '',
+        sz.barcode || null,
+        Number(sz.stock_level || 0),
+        sz.branch_id || 1
+      );
+      if (sz.inventory_id) affectedInvIds.add(Number(sz.inventory_id));
+    }
+
+    const updInvStmt = sqlite.prepare(
+      'UPDATE inventory SET stock_level = COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = ?), 0) WHERE id = ?'
+    );
+    for (const invId of affectedInvIds) {
+      updInvStmt.run(invId, invId);
+    }
+
+    if (transfers.length > 0 || affectedInvIds.size > 0) {
+      lastCatalogImportedAt = new Date().toISOString();
+    }
+    return { ok: true, updated: transfers.length };
+  };
+
+  if ((!targetSqlite || targetSqlite === db.sqlite) && typeof db.transaction === 'function') {
+    return await db.transaction(async (tx) => applyDelta(tx.sqlite || baseSqlite));
+  }
+  baseSqlite.exec('BEGIN IMMEDIATE;');
+  try {
+    const res = applyDelta(baseSqlite);
+    baseSqlite.exec('COMMIT;');
+    return res;
+  } catch (err) {
+    try { baseSqlite.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
+}
+
+async function pullTransfersDeltaFromCentral() {
+  if (!config.IS_BRANCH_MODE || !config.SYNC_SERVER_URL) {
+    return { ok: false, updated: 0 };
+  }
+  const sinceParam = lastTransfersDeltaAt ? `&since=${encodeURIComponent(lastTransfersDeltaAt)}` : '';
+  const url = `${config.SYNC_SERVER_URL}/api/sync/transfers-delta?branch_id=${encodeURIComponent(config.BRANCH_ID || '')}${sinceParam}`;
+  const response = await fetchWithTimeout(url, {
+    method: 'GET',
+    headers: {
+      'Accept': 'application/json',
+      ...(config.SYNC_API_KEY ? { 'x-sync-key': config.SYNC_API_KEY } : {}),
+    },
+  }, 8000);
+  if (!response.ok) return { ok: false, updated: 0 };
+  const delta = await response.json();
+  if (delta?.server_time) {
+    lastTransfersDeltaAt = delta.server_time;
+  }
+  if (!Array.isArray(delta?.stock_transfers) || delta.stock_transfers.length === 0) {
+    return { ok: true, updated: 0 };
+  }
+  return await importTransfersDeltaIntoBranch(delta);
+}
+
+async function pushUrgentTransferQueue() {
+  if (!config.IS_BRANCH_MODE || !config.SYNC_SERVER_URL) {
+    return { synced: 0, failed: 0 };
+  }
+  if (isUrgentTransferPushActive) {
+    return { synced: 0, failed: 0, skipped: true };
+  }
+  isUrgentTransferPushActive = true;
+  try {
+    const { rows } = await db.query(
+      `SELECT * FROM sync_queue
+       WHERE entity_type = 'stock_transfer' AND (status = 'pending' OR (status = 'failed' AND attempts < $1))
+       ORDER BY created_at ASC
+       LIMIT 30`,
+      [MAX_SYNC_ATTEMPTS]
+    );
+    let synced = 0;
+    let failed = 0;
+    for (const op of rows) {
+      if (inFlightSyncOpIds.has(op.id)) continue;
+      inFlightSyncOpIds.add(op.id);
+      try {
+        let opPayload = op.payload;
+        if (typeof opPayload === 'string') {
+          try { opPayload = JSON.parse(opPayload); } catch {}
+        }
+        const response = await fetchWithTimeout(`${config.SYNC_SERVER_URL}/api/sync/apply`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(config.SYNC_API_KEY ? { 'x-sync-key': config.SYNC_API_KEY } : {}),
+          },
+          body: JSON.stringify({
+            operation_uuid: op.operation_uuid,
+            entity_type: op.entity_type,
+            action: op.action,
+            entity_id: op.entity_id,
+            branch_id: op.branch_id,
+            payload: opPayload,
+          }),
+        }, 10000);
+        if (!response.ok) {
+          failed += 1;
+          continue;
+        }
+        await db.query("UPDATE sync_queue SET status = 'synced', synced_at = CURRENT_TIMESTAMP, last_error = NULL WHERE id = $1", [op.id]);
+        synced += 1;
+      } catch {
+        failed += 1;
+      } finally {
+        inFlightSyncOpIds.delete(op.id);
+      }
+    }
+    if (synced > 0) {
+      await pullTransfersDeltaFromCentral().catch(() => {});
+    }
+    return { synced, failed };
+  } finally {
+    isUrgentTransferPushActive = false;
+  }
 }
 
 let syncIntervalHandle = null;
+let transfersDeltaIntervalHandle = null;
 let isSyncCycleActive = false;
 let pendingFollowUpSync = false;
 let lastCatalogPull = 0;
@@ -6486,7 +6882,7 @@ async function runSyncCycle({ isManual = false, limit = 50 } = {}) {
     // 3. Pull catalog from central
     let pullResult = null;
     let pullError = null;
-    const shouldPull = isManual || pushResult.synced > 0 || (Date.now() - lastCatalogPull > 10 * 1000);
+    const shouldPull = isManual || pushResult.synced > 0 || (Date.now() - lastCatalogPull > 5 * 1000);
 
     if (shouldPull) {
       try {
@@ -6497,9 +6893,9 @@ async function runSyncCycle({ isManual = false, limit = 50 } = {}) {
       }
     }
 
-    // 3.5. Bidirectional image sync (push local branch images + pull any missing server images)
+    // 3.5. Bidirectional image sync (throttled to every 60s unless manual)
     let imageSyncResult = null;
-    const shouldSyncImages = isManual || pushResult.synced > 0 || (Date.now() - lastImageSync > 30 * 1000);
+    const shouldSyncImages = isManual || (Date.now() - lastImageSync > 60 * 1000);
     if (shouldSyncImages) {
       try {
         imageSyncResult = await uploadSyncHelpers.syncImagesWithCentral({
@@ -6598,8 +6994,11 @@ function startBackgroundSyncWorker(intervalMs = 12000) {
   if (syncIntervalHandle) {
     clearInterval(syncIntervalHandle);
   }
+  if (transfersDeltaIntervalHandle) {
+    clearInterval(transfersDeltaIntervalHandle);
+  }
 
-  console.log(`📡 [Sync Worker] Background auto-sync worker started (Interval: ${Math.round(intervalMs / 1000)}s, Central: ${config.SYNC_SERVER_URL})`);
+  console.log(`📡 [Sync Worker] Background auto-sync worker started (Interval: ${Math.round(intervalMs / 1000)}s, Transfer-Delta: 4s, Central: ${config.SYNC_SERVER_URL})`);
 
   const runCycle = async () => {
     try {
@@ -6616,6 +7015,13 @@ function startBackgroundSyncWorker(intervalMs = 12000) {
   setTimeout(runCycle, 2000);
 
   syncIntervalHandle = setInterval(runCycle, intervalMs);
+  transfersDeltaIntervalHandle = setInterval(() => {
+    if (isSyncCycleActive) return;
+    pullTransfersDeltaFromCentral().catch(() => {});
+  }, 4000);
+  if (typeof transfersDeltaIntervalHandle.unref === 'function') {
+    transfersDeltaIntervalHandle.unref();
+  }
 }
 
 function saveEnvKeyValue(envFilePath, updates) {
@@ -6867,6 +7273,11 @@ module.exports = {
   exportCatalogForBranch,
   importCatalogIntoBranch,
   pullCatalogFromCentral,
+  exportTransfersDelta,
+  importTransfersDeltaIntoBranch,
+  pullTransfersDeltaFromCentral,
+  pushUrgentTransferQueue,
+  touchServerMutation,
   checkCentralConnectivity,
   runSyncCycle,
   wipeBranchLocalData,

@@ -62,6 +62,7 @@ function requireSyncKeyOnly(req, res, next) {
 router.get('/sync/ping', syncController.ping);
 router.post('/sync/apply', syncController.apply);
 router.get('/sync/catalog', syncController.getCatalog);
+router.get('/sync/transfers-delta', requireSyncKeyOnly, syncController.getTransfersDelta);
 router.get('/sync/uploads/manifest', requireSyncKeyOnly, syncController.getUploadManifest);
 router.get('/sync/uploads/file', requireSyncKeyOnly, syncController.getUploadFile);
 router.post('/sync/uploads/push', requireSyncKeyOnly, syncController.pushUploadFile);

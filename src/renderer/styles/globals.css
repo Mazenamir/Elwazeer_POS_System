@@ -215,7 +215,8 @@
   #printable-return-receipt,
   #printable-rental-receipt,
   #printable-sale-receipt,
-  #tailoring-receipt-ticket {
+  #tailoring-receipt-ticket,
+  #alteration-ticket {
     max-width: 70mm !important;
     width: 70mm !important;
     margin: 0 auto !important;
@@ -223,5 +224,7 @@
     border: none !important;
     box-shadow: none !important;
     box-sizing: border-box !important;
+    color: #000000 !important;
+    -webkit-font-smoothing: none !important;
   }
 }

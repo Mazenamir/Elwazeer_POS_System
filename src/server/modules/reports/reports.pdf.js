@@ -1355,9 +1355,12 @@ function generateExpensesPdfHtml(expensesData, options = {}) {
   const categories = Array.isArray(expensesData.categories) ? expensesData.categories : [];
 
   let totalAmount = 0;
+  let computedCash = 0;
   const rowsHtml = expenses.map((e) => {
     const amount = Number(e.amount || 0);
     totalAmount += amount;
+    const pm = String(e.payment_method || 'cash').toLowerCase().trim();
+    if (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(pm)) computedCash += amount;
 
     return `
       <tr>
@@ -1366,10 +1369,15 @@ function generateExpensesPdfHtml(expensesData, options = {}) {
         <td class="font-bold">${e.category || 'عام'}</td>
         <td>${e.notes || '-'}</td>
         <td class="center">${e.branch_name || '-'}</td>
+        <td class="center">${formatPdfPaymentMethod(e)}</td>
         <td class="num font-bold text-rose-600">${formatMoney(amount)}</td>
       </tr>
     `;
   }).join('');
+
+  const cashAmt = summary.cash_amount !== undefined ? Number(summary.cash_amount || 0) : computedCash;
+  const totalSummaryAmt = Number(summary.total_amount ?? totalAmount);
+  const elecAmt = summary.electronic_amount !== undefined ? Number(summary.electronic_amount || 0) : Math.max(0, totalSummaryAmt - cashAmt);
 
   const catRowsHtml = categories.map((c) => {
     const catAmt = Number(c.total_amount || 0);
@@ -1403,9 +1411,17 @@ function generateExpensesPdfHtml(expensesData, options = {}) {
         <div class="kpi-title">عدد سندات الصرف</div>
         <div class="kpi-value">${Number(summary.total_count || expenses.length).toLocaleString('en-US')}</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-title">مصروفات كاش (من الدرج)</div>
+        <div class="kpi-value text-amber-700">${formatMoney(cashAmt)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-title">مصروفات إلكترونية</div>
+        <div class="kpi-value text-blue-700">${formatMoney(elecAmt)}</div>
+      </div>
       <div class="kpi-card highlight" style="background: #fff1f2; border-color: #fecdd3;">
         <div class="kpi-title">إجمالي المصروفات</div>
-        <div class="kpi-value text-rose-600">${formatMoney(summary.total_amount || totalAmount)}</div>
+        <div class="kpi-value text-rose-600">${formatMoney(totalSummaryAmt)}</div>
       </div>
     </div>
 
@@ -1430,20 +1446,21 @@ function generateExpensesPdfHtml(expensesData, options = {}) {
     <table>
       <thead>
         <tr>
-          <th class="center" style="width: 10%;">رقم السند</th>
-          <th class="center" style="width: 14%;">التاريخ</th>
-          <th style="width: 18%;">التصنيف</th>
-          <th style="width: 32%;">البيان / الملاحظات</th>
-          <th class="center" style="width: 12%;">الفرع</th>
-          <th class="num" style="width: 14%;">المبلغ</th>
+          <th class="center" style="width: 9%;">رقم السند</th>
+          <th class="center" style="width: 13%;">التاريخ</th>
+          <th style="width: 16%;">التصنيف</th>
+          <th style="width: 27%;">البيان / الملاحظات</th>
+          <th class="center" style="width: 11%;">الفرع</th>
+          <th class="center" style="width: 11%;">طريقة الدفع</th>
+          <th class="num" style="width: 13%;">المبلغ</th>
         </tr>
       </thead>
       <tbody>
-        ${rowsHtml || '<tr><td colspan="6" class="center">لا تتوفر مصروفات في هذه الفترة</td></tr>'}
+        ${rowsHtml || '<tr><td colspan="7" class="center">لا تتوفر مصروفات في هذه الفترة</td></tr>'}
       </tbody>
       <tfoot>
         <tr>
-          <td colspan="5" class="font-bold">إجمالي المصروفات</td>
+          <td colspan="6" class="font-bold">إجمالي المصروفات</td>
           <td class="num text-rose-600">${formatMoney(totalAmount)}</td>
         </tr>
       </tfoot>
@@ -1589,18 +1606,22 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
   const summary = inventoryData.summary || {};
 
   let totalQty = 0;
+  let totalInTransit = 0;
   let totalRetail = 0;
   let totalCost = 0;
   const canSeeCost = summary.total_cost_value !== null && summary.total_cost_value !== undefined;
+  const colCount = canSeeCost ? 11 : 10;
 
   const rowsHtml = items.map((item) => {
     const qty = Number(item.stock_level || 0);
+    const inTransit = Number(item.in_transit_qty || 0);
     const price = Number(item.price || 0);
-    const cost = item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
+    const cost = canSeeCost && item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
     const retailVal = qty * price;
     const costVal = cost !== null ? qty * cost : null;
 
     totalQty += qty;
+    totalInTransit += inTransit;
     totalRetail += retailVal;
     if (costVal !== null) totalCost += costVal;
 
@@ -1610,7 +1631,9 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
         <td class="font-bold">${item.name}</td>
         <td class="center">${item.barcode ? `#${item.barcode}` : '-'}</td>
         <td class="center">${item.category || 'عام'}</td>
+        <td class="center" style="font-size: 9pt;">${item.sizes_summary || '-'}</td>
         <td class="center font-bold">${qty}</td>
+        <td class="center font-bold text-amber-700">${inTransit > 0 ? inTransit : '-'}</td>
         <td class="num">${formatMoney(price)}</td>
         ${canSeeCost ? `<td class="num">${cost !== null ? formatMoney(cost) : '-'}</td>` : ''}
         <td class="num font-bold">${formatMoney(retailVal)}</td>
@@ -1640,6 +1663,10 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
         <div class="kpi-title">إجمالي كميات القطع</div>
         <div class="kpi-value">${Number(summary.total_quantity || totalQty).toLocaleString('en-US')} قطعة</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-title">بضاعة بالطريق</div>
+        <div class="kpi-value text-amber-700">${Number(summary.total_in_transit ?? totalInTransit).toLocaleString('en-US')} قطعة</div>
+      </div>
       <div class="kpi-card highlight">
         <div class="kpi-title">القيمة بسعر البيع</div>
         <div class="kpi-value text-emerald-600">${formatMoney(summary.total_retail_value || totalRetail)}</div>
@@ -1647,7 +1674,7 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
       ${canSeeCost ? `
         <div class="kpi-card">
           <div class="kpi-title">القيمة بسعر التكلفة</div>
-          <div class="kpi-value text-indigo-700">${formatMoney(summary.total_cost_value || totalCost)}</div>
+          <div class="kpi-value text-indigo-700">${formatMoney(summary.total_cost_value ?? totalCost)}</div>
         </div>
       ` : `
         <div class="kpi-card" style="${summary.low_stock_count > 0 ? 'background: #fff1f2; border-color: #fecdd3;' : ''}">
@@ -1660,26 +1687,29 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
     <table>
       <thead>
         <tr>
-          <th class="center" style="width: 8%;">الكود</th>
-          <th style="width: 25%;">اسم المنتج</th>
-          <th class="center" style="width: 12%;">الباركود</th>
-          <th class="center" style="width: 12%;">القسم</th>
-          <th class="center" style="width: 9%;">الرصيد</th>
-          <th class="num" style="width: 12%;">سعر البيع</th>
-          ${canSeeCost ? '<th class="num" style="width: 11%;">سعر التكلفة</th>' : ''}
-          <th class="num" style="width: 14%;">إجمالي البيع</th>
-          <th class="center" style="width: 8%;">الحالة</th>
+          <th class="center" style="width: 7%;">الكود</th>
+          <th style="width: 21%;">اسم المنتج</th>
+          <th class="center" style="width: 11%;">الباركود</th>
+          <th class="center" style="width: 10%;">القسم</th>
+          <th class="center" style="width: 13%;">تفصيل المقاسات</th>
+          <th class="center" style="width: 7%;">الرصيد</th>
+          <th class="center" style="width: 7%;">بالطريق</th>
+          <th class="num" style="width: 9%;">سعر البيع</th>
+          ${canSeeCost ? '<th class="num" style="width: 9%;">سعر التكلفة</th>' : ''}
+          <th class="num" style="width: 11%;">إجمالي البيع</th>
+          <th class="center" style="width: 7%;">الحالة</th>
         </tr>
       </thead>
       <tbody>
-        ${rowsHtml || '<tr><td colspan="9" class="center">لا تتوفر منتجات مسجلة بالمخزون</td></tr>'}
+        ${rowsHtml || `<tr><td colspan="${colCount}" class="center">لا تتوفر منتجات مسجلة بالمخزون</td></tr>`}
       </tbody>
       <tfoot>
         <tr>
-          <td colspan="4" class="font-bold">الإجمالي العام</td>
+          <td colspan="5" class="font-bold">الإجمالي العام</td>
           <td class="center font-bold">${totalQty}</td>
+          <td class="center font-bold text-amber-700">${totalInTransit}</td>
           <td></td>
-          ${canSeeCost ? `<td></td>` : ''}
+          ${canSeeCost ? `<td class="num font-bold text-indigo-700">${formatMoney(summary.total_cost_value ?? totalCost)}</td>` : ''}
           <td class="num font-bold text-emerald-700">${formatMoney(totalRetail)}</td>
           <td></td>
         </tr>
@@ -1723,7 +1753,7 @@ function generateOhdaPdfHtml(ohdaData, options = {}) {
       <td class="num text-rose-600">${formatMoney(emp.advances_21_to_31 || 0)}</td>
       <td class="num font-black text-rose-700 bg-rose-50">${formatMoney(emp.total_advances || 0)}</td>
       <td class="num font-bold">${formatMoney(emp.daily_rate || 0)}</td>
-      <td class="num font-black text-emerald-800 bg-emerald-50">${formatMoney(emp.basic_salary || 0)}</td>
+      <td class="num font-black text-emerald-800 bg-emerald-50">${formatMoney(emp.month_entitlement ?? emp.basic_salary ?? 0)}</td>
     </tr>
   `).join('');
 
@@ -1785,7 +1815,7 @@ function generateOhdaPdfHtml(ohdaData, options = {}) {
           <td class="num text-rose-600">${formatMoney(summary.total_advances_21_31 || 0)}</td>
           <td class="num font-black text-rose-800 bg-rose-100">${formatMoney(summary.total_advances || 0)}</td>
           <td>-</td>
-          <td class="num font-black text-emerald-900 bg-emerald-100">${formatMoney(employees.reduce((sum, e) => sum + Number(e.basic_salary || 0), 0))}</td>
+          <td class="num font-black text-emerald-900 bg-emerald-100">${formatMoney(employees.reduce((sum, e) => sum + Number(e.month_entitlement ?? e.basic_salary ?? 0), 0))}</td>
         </tr>
       </tfoot>
     </table>
@@ -1823,7 +1853,7 @@ function generateSalaryPdfHtml(salaryData, options = {}) {
       <td class="center font-mono">${idx + 1}</td>
       <td class="font-bold text-right" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${emp.employee_name || '-'}</td>
       <td class="center font-mono">${Number(emp.actual_hours || 0).toFixed(1)}</td>
-      <td class="center font-mono">${emp.required_hours || 268}</td>
+      <td class="center font-mono">${emp.required_hours ?? 268}</td>
       <td class="center text-rose-600 font-mono">${emp.delay_hours > 0 ? emp.delay_hours.toFixed(1) : '-'}</td>
       <td class="center text-emerald-600 font-mono">${emp.overtime_hours > 0 ? emp.overtime_hours.toFixed(1) : '-'}</td>
       <td class="num">${formatCompactNumber(emp.basic_salary)}</td>
@@ -1862,7 +1892,15 @@ function generateSalaryPdfHtml(salaryData, options = {}) {
       </div>
       <div class="kpi-card">
         <div class="kpi-title">إجمالي الخصومات والجزاءات</div>
-        <div class="kpi-value text-rose-600">${formatMoney((summary.total_absent_deductions || 0) + (summary.total_delay_deductions || 0))}</div>
+        <div class="kpi-value text-rose-600">${formatMoney(
+          (summary.total_absent_deductions || 0)
+          + (summary.total_leave_deductions || 0)
+          + (summary.total_delay_deductions || 0)
+          + (summary.total_half_day_deductions ?? employees.reduce((s, e) => s + Number(e.half_day_deduction || 0), 0))
+          + (summary.total_penalty_deductions ?? employees.reduce((s, e) => s + Number(e.penalty_days_amount || 0), 0))
+          + (summary.total_other_deductions ?? employees.reduce((s, e) => s + Number(e.other_deductions || 0), 0))
+          + (summary.total_old_advances ?? employees.reduce((s, e) => s + Number(e.old_advances || 0), 0))
+        )}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-title">عدد الموظفين بالمسير</div>
@@ -2359,18 +2397,25 @@ function generateSupplierStatementPdfHtml(statementData, options = {}) {
   const totalReturns = Number(summary.total_returns || 0);
   const closingBalance = Number(summary.closing_balance ?? summary.balance ?? 0);
 
-  const txRows = transactions.map((t, idx) => `
+  const txRows = transactions.map((t, idx) => {
+    const debitVal = Number(t.debit ?? t.purchases ?? 0);
+    const creditVal = Number(t.credit ?? (Number(t.payments || 0) + Number(t.returns || 0)));
+    const balVal = t.cumulative_balance ?? t.running_balance ?? t.balance ?? 0;
+    const txRef = t.reference_no || t.reference_number || t.invoice_number || '-';
+    const txType = t.transaction_type_label || t.transaction_type || t.type || '-';
+    return `
     <tr>
       <td class="center font-mono">${idx + 1}</td>
       <td class="center font-mono">${t.date ? String(t.date).slice(0, 10) : '-'}</td>
-      <td class="center font-mono">${t.reference_number || t.invoice_number || '-'}</td>
-      <td class="font-bold">${t.transaction_type_label || t.type || '-'}</td>
+      <td class="center font-mono">${txRef}</td>
+      <td class="font-bold">${txType}</td>
       <td class="text-right">${t.notes || t.description || '-'}</td>
-      <td class="num">${Number(t.debit || 0) > 0 ? formatMoney(t.debit) : '-'}</td>
-      <td class="num text-blue-700">${Number(t.credit || 0) > 0 ? formatMoney(t.credit) : '-'}</td>
-      <td class="num font-black">${formatMoney(t.running_balance ?? t.balance ?? 0)}</td>
+      <td class="num">${debitVal > 0 ? formatMoney(debitVal) : '-'}</td>
+      <td class="num text-blue-700">${creditVal > 0 ? formatMoney(creditVal) : '-'}</td>
+      <td class="num font-black">${formatMoney(balVal)}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const bodyContent = `
     <div class="header">
@@ -2445,21 +2490,52 @@ function generateSupplierStatementPdfHtml(statementData, options = {}) {
 function generateBranchMatrixPdfHtml(matrixData, options = {}) {
   const branchName = options.branchName || 'كافة الفروع والمخزن';
   const cairoTime = formatCairoDateTime();
-  const rows = matrixData?.rows || matrixData?.items || (Array.isArray(matrixData) ? matrixData : []);
+  const rows = matrixData?.items || matrixData?.rows || (Array.isArray(matrixData) ? matrixData : []);
+  const branches = Array.isArray(matrixData?.branches) && matrixData.branches.length > 0
+    ? matrixData.branches
+    : (Array.isArray(matrixData?.allBranches) ? matrixData.allBranches : []);
 
-  const tableRows = rows.map((r, idx) => `
+  const genderLabel = (g) => {
+    const val = String(g || '').toLowerCase().trim();
+    if (val === 'women' || val === 'حريمي') return 'حريمي';
+    if (val === 'both' || val === 'مشترك' || val === 'كلاهما') return 'مشترك';
+    if (val === 'men' || val === 'رجالي') return 'رجالي';
+    return g || '-';
+  };
+
+  const branchHeadersHtml = branches.length > 0
+    ? branches.map((b) => `<th class="center">${b.name || `فرع #${b.id}`}</th>`).join('')
+    : `<th class="center">المخزن الرئيسي</th><th class="center">الفروع</th>`;
+
+  const totalColSpan = 7 + (branches.length > 0 ? branches.length : 2);
+
+  const tableRows = rows.map((r, idx) => {
+    const branchCells = branches.length > 0
+      ? branches.map((b) => {
+          const qty = Number(r.branch_stocks?.[b.id] ?? r.branch_stocks?.[String(b.id)] ?? 0);
+          const colorCls = b.is_main_warehouse || b.id === 1 ? 'text-indigo-700' : 'text-emerald-700';
+          return `<td class="center font-bold ${colorCls}">${qty}</td>`;
+        }).join('')
+      : `<td class="center font-bold text-indigo-700">${r.main_stock ?? r.warehouse_stock ?? 0}</td>
+         <td class="center font-bold text-emerald-700">${r.branch_stock ?? r.raml_stock ?? 0}</td>`;
+
+    const computedTotal = r.total_stock ?? (branches.length > 0
+      ? branches.reduce((s, b) => s + Number(r.branch_stocks?.[b.id] ?? r.branch_stocks?.[String(b.id)] ?? 0), 0)
+      : (Number(r.main_stock ?? 0) + Number(r.branch_stock ?? 0)));
+
+    return `
     <tr>
       <td class="center font-mono">${idx + 1}</td>
       <td class="font-bold text-right">${r.name || '-'}</td>
       <td class="center font-mono">${r.barcode || '-'}</td>
       <td class="center">${r.category || '-'}</td>
-      <td class="center font-mono">${r.gender_category || '-'}</td>
-      <td class="center font-bold text-indigo-700">${r.main_stock ?? r.warehouse_stock ?? 0}</td>
-      <td class="center font-bold text-emerald-700">${r.branch_stock ?? r.raml_stock ?? 0}</td>
-      <td class="center font-black bg-slate-100">${r.total_stock ?? 0}</td>
+      <td class="center font-mono">${genderLabel(r.gender_category || r.gender)}</td>
+      ${branchCells}
+      <td class="center font-black bg-slate-100">${computedTotal}</td>
       <td class="num">${formatMoney(r.price ?? r.sale_price ?? 0)}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const bodyContent = `
     <div class="header">
@@ -2477,18 +2553,17 @@ function generateBranchMatrixPdfHtml(matrixData, options = {}) {
       <thead>
         <tr>
           <th class="center" style="width: 4%;">#</th>
-          <th style="width: 25%;">اسم الصنف</th>
-          <th class="center" style="width: 14%;">الباركود</th>
-          <th class="center" style="width: 12%;">القسم</th>
-          <th class="center" style="width: 9%;">النوع</th>
-          <th class="center" style="width: 10%;">المخزن الرئيسي</th>
-          <th class="center" style="width: 10%;">فرع الرمل</th>
+          <th style="width: 22%;">اسم الصنف</th>
+          <th class="center" style="width: 12%;">الباركود</th>
+          <th class="center" style="width: 11%;">القسم</th>
+          <th class="center" style="width: 8%;">النوع</th>
+          ${branchHeadersHtml}
           <th class="center" style="width: 8%;">إجمالي الرصيد</th>
-          <th class="center" style="width: 8%;">سعر البيع</th>
+          <th class="center" style="width: 9%;">سعر البيع</th>
         </tr>
       </thead>
       <tbody>
-        ${tableRows || '<tr><td colspan="9" class="center">لا تتوفر أصناف مسجلة</td></tr>'}
+        ${tableRows || `<tr><td colspan="${totalColSpan}" class="center">لا تتوفر أصناف مسجلة</td></tr>`}
       </tbody>
     </table>
 
@@ -2508,22 +2583,25 @@ function generateTransferLogsPdfHtml(transferData, options = {}) {
   const branchName = options.branchName || 'كل الفروع';
   const period = options.period || 'كافة الفترات';
   const cairoTime = formatCairoDateTime();
-  const logs = transferData?.logs || transferData?.rows || (Array.isArray(transferData) ? transferData : []);
+  const logs = transferData?.items || transferData?.logs || transferData?.rows || (Array.isArray(transferData) ? transferData : []);
 
-  const tableRows = logs.map((log, idx) => `
+  const tableRows = logs.map((log, idx) => {
+    const dt = log.transfer_date || log.created_at;
+    return `
     <tr>
       <td class="center font-mono">${idx + 1}</td>
-      <td class="center font-mono">${log.created_at ? String(log.created_at).slice(0, 16).replace('T', ' ') : '-'}</td>
+      <td class="center font-mono">${dt ? String(dt).slice(0, 16).replace('T', ' ') : '-'}</td>
       <td class="center font-mono font-bold">${log.transfer_code || `#${log.id}`}</td>
       <td class="center font-bold text-amber-800">${log.from_branch_name || 'المخزن الرئيسي'}</td>
       <td class="center font-bold text-emerald-800">${log.to_branch_name || 'فرع الرمل'}</td>
-      <td class="font-bold text-right">${log.product_name || '-'}</td>
-      <td class="center font-mono">${log.barcode || '-'}</td>
+      <td class="font-bold text-right">${log.inventory_name || log.product_name || '-'}</td>
+      <td class="center font-mono">${log.inventory_barcode || log.barcode || '-'}</td>
       <td class="center font-black">${log.quantity || 0}</td>
       <td class="center">${log.created_by_name || log.user_name || '-'}</td>
       <td class="text-right">${log.notes || '-'}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const bodyContent = `
     <div class="header">

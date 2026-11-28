@@ -154,7 +154,7 @@ async function getNotifications(user = null) {
 
       let isConnected = true;
       try {
-        const status = await syncService.getSyncStatus();
+        const status = await syncService.getSyncStatus({ cachedOnly: true });
         if (status && status.online === false) {
           isConnected = false;
         }
@@ -206,6 +206,7 @@ async function getNotifications(user = null) {
         }
       } catch (_) {}
 
+      const onlineDisconnectIds = [];
       for (const branch of branches) {
         // Skip central main warehouse itself
         if (branch.is_main_warehouse || branch.id === 1) continue;
@@ -232,11 +233,14 @@ async function getNotifications(user = null) {
             },
           });
         } else {
-          // Branch is healthy and online: purge past disconnect read record
-          try {
-            await db.query('DELETE FROM notification_reads WHERE notification_id = $1', [`branch-disconnect-${branch.id}`]);
-          } catch (_) {}
+          onlineDisconnectIds.push(`branch-disconnect-${branch.id}`);
         }
+      }
+      if (onlineDisconnectIds.length > 0) {
+        try {
+          const placeholders = onlineDisconnectIds.map((_, i) => `$${i + 1}`).join(', ');
+          await db.query(`DELETE FROM notification_reads WHERE notification_id IN (${placeholders})`, onlineDisconnectIds);
+        } catch (_) {}
       }
     }
   } catch (branchErr) {

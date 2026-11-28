@@ -3033,6 +3033,8 @@ export function Rentals() {
             walletAmount={Number(selectedReceiptRental.wallet_amount || 0)}
             bankTransferAmount={Number(selectedReceiptRental.bank_transfer_amount || 0)}
             branchName={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.name || 'الفرع الرئيسي'}
+            storePhone={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.phone || ''}
+            storeAddress={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.location || ''}
             items={
               Array.isArray(selectedReceiptRental.items) && selectedReceiptRental.items.length > 0
                 ? selectedReceiptRental.items.map((it) => ({
@@ -3249,6 +3251,8 @@ export function Rentals() {
             sellerName={saleInvoiceData.seller_name || employees?.find((e) => e.id?.toString() === (saleInvoiceData.seller_id || saleInvoiceData.sellerId)?.toString())?.name || 'مسؤول التأجير'}
             paymentMethod={saleInvoiceData.payment_method || 'كاش'}
             branchName={branches.find((b) => b.id?.toString() === (saleInvoiceData.branch_id || activeBranchId)?.toString())?.name || 'الفرع الرئيسي'}
+            storePhone={branches.find((b) => b.id?.toString() === (saleInvoiceData.branch_id || activeBranchId)?.toString())?.phone || ''}
+            storeAddress={branches.find((b) => b.id?.toString() === (saleInvoiceData.branch_id || activeBranchId)?.toString())?.location || ''}
             items={[
               {
                 name: saleInvoiceData.inventory_name || 'قطعة تأجير محولة لبيع',

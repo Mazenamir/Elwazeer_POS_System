@@ -2,6 +2,7 @@ const db = require('../../database/connection');
 const config = require('../../config/env');
 const { CAIRO_DATE_SQL } = require('../../../shared/constants/system');
 const { getDatabaseCairoNow, getMonthRange, addDays } = require('../../../shared/utils/date');
+const { likePattern } = require('../../../shared/utils/string');
 const {
   getReportBranchId,
   canViewReportProfit,
@@ -102,7 +103,7 @@ async function getDashboard(query = {}, user = null) {
   ] = await Promise.all([
     db.query(`SELECT COALESCE(SUM(total_amount), 0) as total FROM orders ${whereAnd} status <> 'cancelled' AND order_date >= ${startSql} AND order_date < ${endSql}`, params),
     db.query(`SELECT COALESCE(SUM(total_return_amount), 0) as total FROM returns ${whereAnd} return_date >= ${startSql} AND return_date < ${endSql}`, params),
-    db.query(`SELECT COALESCE(SUM(total_price), 0) as total FROM rentals ${whereAnd} status <> 'cancelled' AND booking_date >= ${startSql} AND booking_date < ${endSql}`, params),
+    db.query(`SELECT COALESCE(SUM(total_price), 0) as total FROM rentals ${whereAnd} status NOT IN ('cancelled', 'sold') AND booking_date >= ${startSql} AND booking_date < ${endSql}`, params),
     db.query(`SELECT COALESCE(SUM(fine_amount), 0) as total FROM rentals ${whereAnd} actual_return_date >= ${startSql} AND actual_return_date < ${endSql} AND status = 'returned'`, params),
     db.query(`SELECT COALESCE(SUM(amount), 0) as total FROM tailoring_payments ${whereAnd} payment_date >= ${startSql} AND payment_date < ${endSql}`, params),
     db.query(`SELECT COALESCE(SUM(oi.quantity * COALESCE(i.cost_price, 0)), 0) as total FROM order_items oi JOIN orders o ON oi.order_id = o.id LEFT JOIN inventory i ON oi.inventory_id = i.id WHERE o.status <> 'cancelled' ${branchId ? 'AND o.branch_id = $1' : ''} AND o.order_date >= ${startSql} AND o.order_date < ${endSql}`, params),
@@ -401,20 +402,41 @@ async function getTopProductsByBranch(query = {}, user = null) {
 
   const reportBranchId = getReportBranchId(user, query);
   const params = [config.TOP_PRODUCTS_LOOKBACK_DAYS];
-  const where = [`o.order_date >= ${CAIRO_DATE_SQL} - ($1::int * INTERVAL '1 day')`];
+  const where = [
+    `o.status <> 'cancelled'`,
+    `o.order_date >= ${CAIRO_DATE_SQL} - ($1::int * INTERVAL '1 day')`,
+  ];
+  const retWhere = [
+    `r.return_date >= ${CAIRO_DATE_SQL} - ($1::int * INTERVAL '1 day')`,
+  ];
 
   if (reportBranchId) {
     params.push(reportBranchId);
     where.push(`o.branch_id = $${params.length}`);
+    retWhere.push(`r.branch_id = $${params.length}`);
   }
 
   const topProductsRes = await db.query(`
-    SELECT i.name, i.category, i.image_url as image, i.price, SUM(oi.quantity) as sales
-    FROM order_items oi
-    JOIN orders o ON oi.order_id = o.id
-    JOIN inventory i ON oi.inventory_id = i.id
-    WHERE ${where.join(' AND ')}
-    GROUP BY i.id, i.name, i.category, i.image_url, i.price
+    WITH sold AS (
+      SELECT oi.inventory_id, SUM(oi.quantity) as sold_qty
+      FROM order_items oi
+      JOIN orders o ON oi.order_id = o.id
+      WHERE ${where.join(' AND ')}
+      GROUP BY oi.inventory_id
+    ),
+    ret AS (
+      SELECT ri.inventory_id, SUM(ri.quantity) as ret_qty
+      FROM return_items ri
+      JOIN returns r ON ri.return_id = r.id
+      WHERE ${retWhere.join(' AND ')}
+      GROUP BY ri.inventory_id
+    )
+    SELECT i.name, i.category, i.image_url as image, i.price,
+           GREATEST(0, s.sold_qty - COALESCE(rt.ret_qty, 0)) as sales
+    FROM sold s
+    JOIN inventory i ON s.inventory_id = i.id
+    LEFT JOIN ret rt ON rt.inventory_id = s.inventory_id
+    WHERE GREATEST(0, s.sold_qty - COALESCE(rt.ret_qty, 0)) > 0
     ORDER BY sales DESC
     LIMIT 20
   `, params);
@@ -560,7 +582,7 @@ async function getProfitReport(query = {}, user = null) {
     db.query(
       `SELECT branch_id, COALESCE(SUM(total_price), 0) as total
        FROM rentals
-       WHERE branch_id = ANY($1::int[]) AND status <> 'cancelled' AND booking_date >= $2::date AND booking_date < $3::date
+       WHERE branch_id = ANY($1::int[]) AND status NOT IN ('cancelled', 'sold') AND booking_date >= $2::date AND booking_date < $3::date
        GROUP BY branch_id`,
       reportParams
     ),
@@ -844,60 +866,101 @@ async function getProfitReport(query = {}, user = null) {
       `SELECT payment_method, SUM(total) as total
        FROM (
          SELECT ${normalizedPaymentMethodSql('payment_method')} as payment_method,
-                CASE
-                  WHEN ${normalizedPaymentMethodSql('payment_method')} = 'cash' THEN
-                    COALESCE(NULLIF(cash_amount, 0), GREATEST(0, paid_amount - COALESCE(change_amount, 0)))
-                  ELSE paid_amount
-                END as total
+                GREATEST(0, (
+                  CASE
+                    WHEN ${normalizedPaymentMethodSql('payment_method')} = 'cash' THEN
+                      COALESCE(NULLIF(cash_amount, 0), GREATEST(0, paid_amount - COALESCE(change_amount, 0)))
+                    ELSE paid_amount
+                  END
+                ) - COALESCE((
+                  SELECT SUM(op_sub.amount)
+                  FROM order_payments op_sub
+                  WHERE op_sub.order_id = orders.id
+                ), 0)) as total
          FROM orders
          WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} <> 'split'
            AND paid_amount > 0
          UNION ALL
          SELECT 'cash' as payment_method,
-                cash_amount as total
+                GREATEST(0, COALESCE(cash_amount, 0) - COALESCE((
+                  SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                  WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} = 'cash'
+                ), 0)) as total
          FROM orders
          WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(cash_amount, 0) > 0
          UNION ALL
-         SELECT 'visa' as payment_method, card_amount as total
+         SELECT 'visa' as payment_method,
+                GREATEST(0, COALESCE(card_amount, 0) - COALESCE((
+                  SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                  WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} IN ('card', 'visa')
+                ), 0)) as total
          FROM orders
          WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(card_amount, 0) > 0
          UNION ALL
-         SELECT 'bank_transfer' as payment_method, bank_transfer_amount as total
+         SELECT 'bank_transfer' as payment_method,
+                GREATEST(0, COALESCE(bank_transfer_amount, 0) - COALESCE((
+                  SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                  WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} IN ('bank_transfer', 'instapay')
+                ), 0)) as total
          FROM orders
          WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(bank_transfer_amount, 0) > 0
          UNION ALL
-         SELECT 'wallet' as payment_method, wallet_amount as total
+         SELECT 'wallet' as payment_method,
+                GREATEST(0, COALESCE(wallet_amount, 0) - COALESCE((
+                  SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                  WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} = 'wallet'
+                ), 0)) as total
          FROM orders
          WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(wallet_amount, 0) > 0
          UNION ALL
          SELECT ${normalizedPaymentMethodSql('payment_method')} as payment_method,
-                COALESCE(NULLIF(paid_amount, 0), deposit, 0) as total
+                GREATEST(0, COALESCE(NULLIF(paid_amount, 0), deposit, 0) - COALESCE((
+                  SELECT SUM(rp_sub.amount)
+                  FROM rental_payments rp_sub
+                  WHERE rp_sub.rental_id = rentals.id
+                ), 0)) as total
          FROM rentals
          WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} <> 'split'
            AND COALESCE(NULLIF(paid_amount, 0), deposit, 0) > 0
          UNION ALL
-         SELECT 'cash' as payment_method, cash_amount as total
+         SELECT 'cash' as payment_method,
+                GREATEST(0, COALESCE(cash_amount, 0) - COALESCE((
+                  SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                  WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'cash'
+                ), 0)) as total
          FROM rentals
          WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(cash_amount, 0) > 0
          UNION ALL
-         SELECT 'visa' as payment_method, card_amount as total
+         SELECT 'visa' as payment_method,
+                GREATEST(0, COALESCE(card_amount, 0) - COALESCE((
+                  SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                  WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('card', 'visa')
+                ), 0)) as total
          FROM rentals
          WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(card_amount, 0) > 0
          UNION ALL
-         SELECT 'bank_transfer' as payment_method, bank_transfer_amount as total
+         SELECT 'bank_transfer' as payment_method,
+                GREATEST(0, COALESCE(bank_transfer_amount, 0) - COALESCE((
+                  SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                  WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('bank_transfer', 'instapay')
+                ), 0)) as total
          FROM rentals
          WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(bank_transfer_amount, 0) > 0
          UNION ALL
-         SELECT 'wallet' as payment_method, wallet_amount as total
+         SELECT 'wallet' as payment_method,
+                GREATEST(0, COALESCE(wallet_amount, 0) - COALESCE((
+                  SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                  WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'wallet'
+                ), 0)) as total
          FROM rentals
          WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date${paymentBranchFilter}
            AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(wallet_amount, 0) > 0
@@ -913,6 +976,16 @@ async function getProfitReport(query = {}, user = null) {
          WHERE status = 'returned' AND actual_return_date >= $1::date AND actual_return_date < $2::date${paymentBranchFilter}
            AND COALESCE(fine_amount, 0) > 0
            AND NOT (COALESCE(notes, '') LIKE '%خصم%من التأمين%')
+         UNION ALL
+         SELECT ${normalizedPaymentMethodSql('op.payment_method')} as payment_method, op.amount as total
+         FROM order_payments op
+         WHERE op.payment_date >= $1::date AND op.payment_date < $2::date${paymentBranchFilter.replace('branch_id', 'op.branch_id')}
+           AND COALESCE(op.amount, 0) > 0
+         UNION ALL
+         SELECT ${normalizedPaymentMethodSql('rp.payment_method')} as payment_method, rp.amount as total
+         FROM rental_payments rp
+         WHERE rp.payment_date >= $1::date AND rp.payment_date < $2::date${paymentBranchFilter.replace('branch_id', 'rp.branch_id')}
+           AND COALESCE(rp.amount, 0) > 0
          UNION ALL
          SELECT ${normalizedPaymentMethodSql('COALESCE(p.payment_method, t.payment_method)')} as payment_method, p.amount as total
          FROM tailoring_payments p
@@ -1089,22 +1162,39 @@ async function getProfitReport(query = {}, user = null) {
   const mStart = `${cairoNow.month}-01`;
   const mEnd = addDays(`${cairoNow.month}-${new Date(parseInt(cairoNow.month.slice(0, 4), 10), parseInt(cairoNow.month.slice(5, 7), 10), 0).getDate()}`, 1);
 
-  const [tOrders, tExpenses, tSalaries, mOrders, mExpenses, mSalaries] = await Promise.all([
-    db.query(`SELECT COALESCE(SUM(total_amount), 0) as rev, COALESCE(SUM(total_cost_price), 0) as cogs FROM orders WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0, cogs: 0 }] })),
+  const [
+    tOrders, tReturns, tRentals, tFines, tTailoring, tCogs, tRetCogs, tExpenses, tSalaries,
+    mOrders, mReturns, mRentals, mFines, mTailoring, mCogs, mRetCogs, mExpenses, mSalaries
+  ] = await Promise.all([
+    db.query(`SELECT COALESCE(SUM(total_amount), 0) as rev FROM orders WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(total_return_amount), 0) as ret FROM returns WHERE return_date >= $1::date AND return_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ ret: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(total_price), 0) as rev FROM rentals WHERE status NOT IN ('cancelled', 'sold') AND booking_date >= $1::date AND booking_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(fine_amount), 0) as rev FROM rentals WHERE status = 'returned' AND actual_return_date >= $1::date AND actual_return_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(amount), 0) as rev FROM tailoring_payments WHERE payment_date >= $1::date AND payment_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(oi.quantity * COALESCE(i.cost_price, 0)), 0) as cogs FROM order_items oi JOIN orders o ON oi.order_id = o.id LEFT JOIN inventory i ON i.id = oi.inventory_id WHERE o.status <> 'cancelled' AND o.order_date >= $1::date AND o.order_date < $2::date ${reportBranchId ? 'AND o.branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ cogs: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(ri.quantity * COALESCE(i.cost_price, 0)), 0) as cogs FROM return_items ri JOIN returns r ON ri.return_id = r.id LEFT JOIN inventory i ON i.id = ri.inventory_id WHERE r.return_date >= $1::date AND r.return_date < $2::date ${reportBranchId ? 'AND r.branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ cogs: 0 }] })),
     db.query(`SELECT COALESCE(SUM(amount), 0) as t FROM expenses WHERE is_deleted IS NOT TRUE AND COALESCE(category, '') <> 'bonus' AND expense_date >= $1::date AND expense_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
-    db.query(`SELECT COALESCE(SUM(amount), 0) as t FROM employee_transactions et JOIN employees e ON e.id = et.employee_id WHERE et.type IN ('salary_payment', 'advance') AND et.transaction_date >= $1::date AND et.transaction_date < $2::date ${reportBranchId ? 'AND COALESCE(et.branch_id, e.branch_id) = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
-    db.query(`SELECT COALESCE(SUM(total_amount), 0) as rev, COALESCE(SUM(total_cost_price), 0) as cogs FROM orders WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0, cogs: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(${employeeTransactionReportAmountSql('et')}), 0) as t FROM employee_transactions et JOIN employees e ON e.id = et.employee_id WHERE et.type IN ('salary_payment', 'advance', 'deduction', 'bonus') AND et.transaction_date >= $1::date AND et.transaction_date < $2::date ${reportBranchId ? 'AND COALESCE(et.branch_id, e.branch_id) = $3' : ''}`, [todayStart, todayEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(total_amount), 0) as rev FROM orders WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(total_return_amount), 0) as ret FROM returns WHERE return_date >= $1::date AND return_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ ret: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(total_price), 0) as rev FROM rentals WHERE status NOT IN ('cancelled', 'sold') AND booking_date >= $1::date AND booking_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(fine_amount), 0) as rev FROM rentals WHERE status = 'returned' AND actual_return_date >= $1::date AND actual_return_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(amount), 0) as rev FROM tailoring_payments WHERE payment_date >= $1::date AND payment_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ rev: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(oi.quantity * COALESCE(i.cost_price, 0)), 0) as cogs FROM order_items oi JOIN orders o ON oi.order_id = o.id LEFT JOIN inventory i ON i.id = oi.inventory_id WHERE o.status <> 'cancelled' AND o.order_date >= $1::date AND o.order_date < $2::date ${reportBranchId ? 'AND o.branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ cogs: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(ri.quantity * COALESCE(i.cost_price, 0)), 0) as cogs FROM return_items ri JOIN returns r ON ri.return_id = r.id LEFT JOIN inventory i ON i.id = ri.inventory_id WHERE r.return_date >= $1::date AND r.return_date < $2::date ${reportBranchId ? 'AND r.branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ cogs: 0 }] })),
     db.query(`SELECT COALESCE(SUM(amount), 0) as t FROM expenses WHERE is_deleted IS NOT TRUE AND COALESCE(category, '') <> 'bonus' AND expense_date >= $1::date AND expense_date < $2::date ${reportBranchId ? 'AND branch_id = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
-    db.query(`SELECT COALESCE(SUM(amount), 0) as t FROM employee_transactions et JOIN employees e ON e.id = et.employee_id WHERE et.type IN ('salary_payment', 'advance') AND et.transaction_date >= $1::date AND et.transaction_date < $2::date ${reportBranchId ? 'AND COALESCE(et.branch_id, e.branch_id) = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
+    db.query(`SELECT COALESCE(SUM(${employeeTransactionReportAmountSql('et')}), 0) as t FROM employee_transactions et JOIN employees e ON e.id = et.employee_id WHERE et.type IN ('salary_payment', 'advance', 'deduction', 'bonus') AND et.transaction_date >= $1::date AND et.transaction_date < $2::date ${reportBranchId ? 'AND COALESCE(et.branch_id, e.branch_id) = $3' : ''}`, [mStart, mEnd, ...(reportBranchId ? [reportBranchId] : [])]).catch(() => ({ rows: [{ t: 0 }] })),
   ]);
 
-  const todayRev = Number(tOrders.rows[0]?.rev || 0);
-  const todayCogs = Number(tOrders.rows[0]?.cogs || 0);
+  const todayRev = (Number(tOrders.rows[0]?.rev || 0) - Number(tReturns.rows[0]?.ret || 0))
+    + Number(tRentals.rows[0]?.rev || 0) + Number(tFines.rows[0]?.rev || 0) + Number(tTailoring.rows[0]?.rev || 0);
+  const todayCogs = Math.max(0, Number(tCogs.rows[0]?.cogs || 0) - Number(tRetCogs.rows[0]?.cogs || 0));
   const todayExp = Number(tExpenses.rows[0]?.t || 0);
   const todaySal = Number(tSalaries.rows[0]?.t || 0);
 
-  const monthRev = Number(mOrders.rows[0]?.rev || 0);
-  const monthCogs = Number(mOrders.rows[0]?.cogs || 0);
+  const monthRev = (Number(mOrders.rows[0]?.rev || 0) - Number(mReturns.rows[0]?.ret || 0))
+    + Number(mRentals.rows[0]?.rev || 0) + Number(mFines.rows[0]?.rev || 0) + Number(mTailoring.rows[0]?.rev || 0);
+  const monthCogs = Math.max(0, Number(mCogs.rows[0]?.cogs || 0) - Number(mRetCogs.rows[0]?.cogs || 0));
   const monthExp = Number(mExpenses.rows[0]?.t || 0);
   const monthSal = Number(mSalaries.rows[0]?.t || 0);
 
@@ -1298,7 +1388,7 @@ async function getMonthlyHistory(query = {}, user = null) {
     rentals_m AS (
       SELECT DATE_TRUNC('month', booking_date)::date as month_start, SUM(total_price) as total
       FROM rentals, bounds
-      WHERE status <> 'cancelled' AND booking_date >= bounds.start_month AND booking_date < bounds.end_month ${branchFilter}
+      WHERE status NOT IN ('cancelled', 'sold') AND booking_date >= bounds.start_month AND booking_date < bounds.end_month ${branchFilter}
       GROUP BY 1
     ),
     tailoring_m AS (
@@ -1487,7 +1577,7 @@ async function getDailyHistory(query = {}, user = null) {
     rentals_d AS (
       SELECT booking_date::date as report_date, SUM(total_price) as total
       FROM rentals, bounds
-      WHERE status <> 'cancelled' AND booking_date >= bounds.start_day AND booking_date < bounds.end_day ${branchFilter}
+      WHERE status NOT IN ('cancelled', 'sold') AND booking_date >= bounds.start_day AND booking_date < bounds.end_day ${branchFilter}
       GROUP BY 1
     ),
     tailoring_d AS (
@@ -1609,9 +1699,11 @@ async function getTopProductsReport(query = {}, user = null) {
   }
 
   const dateConditionSales = 'o.status <> \'cancelled\' AND o.order_date >= $1::date AND o.order_date < $2::date';
+  const dateConditionReturns = 'ret.return_date >= $1::date AND ret.return_date < $2::date';
   const dateConditionRentals = 'r.status <> \'cancelled\' AND r.booking_date >= $1::date AND r.booking_date < $2::date';
 
   const topParams = reportBranchId ? [range.start, range.end, reportBranchId] : [range.start, range.end];
+  const branchSelectSql = reportBranchId ? 'MAX(b.name) as branch_name' : "'كل الفروع' as branch_name";
 
   const [topSalesRes, topRentalsRes] = await Promise.all([
     db.query(
@@ -1644,47 +1736,58 @@ async function getTopProductsReport(query = {}, user = null) {
        allocated AS (
          SELECT lines.*, SUM(line_net) OVER (PARTITION BY order_id) as order_net
          FROM lines
+       ),
+       sold_agg AS (
+         SELECT inventory_id, name, barcode, category, color, size, ${branchSelectSql},
+                SUM(quantity)::int as gross_sold,
+                SUM(GREATEST(
+                  line_net -
+                  CASE
+                    WHEN order_net > 0 THEN
+                      (
+                        CASE
+                          WHEN invoice_discount_type = 'percent' THEN order_net * (COALESCE(invoice_discount, 0) / 100)
+                          ELSE LEAST(COALESCE(invoice_discount, 0), order_net)
+                        END
+                      ) * (line_net / order_net)
+                    ELSE 0
+                  END,
+                  0
+                )) as gross_revenue
+         FROM allocated
+         GROUP BY inventory_id, name, barcode, category, color, size${reportBranchId ? ', branch_name' : ''}
+       ),
+       ret_agg AS (
+         SELECT ri.inventory_id,
+                SUM(ri.quantity)::int as ret_qty,
+                SUM(GREATEST(
+                  (ri.quantity * ri.price_at_time) -
+                  CASE
+                    WHEN ri.discount_type = 'percent' THEN (ri.quantity * ri.price_at_time) * (COALESCE(ri.discount, 0) / 100)
+                    ELSE COALESCE(ri.discount, 0)
+                  END,
+                  0
+                )) as ret_revenue
+         FROM return_items ri
+         JOIN returns ret ON ri.return_id = ret.id
+         WHERE ${dateConditionReturns} ${reportBranchId ? 'AND ret.branch_id = $3' : ''}
+         GROUP BY ri.inventory_id
        )
-       SELECT inventory_id as id, inventory_id, name, barcode, category, color, size, branch_name,
-              SUM(quantity)::int as total_sold,
-              SUM(quantity)::int as quantity_sold,
-              SUM(quantity)::int as total_quantity,
-              ROUND(SUM(GREATEST(
-                line_net -
-                CASE
-                  WHEN order_net > 0 THEN
-                    (
-                      CASE
-                        WHEN invoice_discount_type = 'percent' THEN order_net * (COALESCE(invoice_discount, 0) / 100)
-                        ELSE LEAST(COALESCE(invoice_discount, 0), order_net)
-                      END
-                    ) * (line_net / order_net)
-                  ELSE 0
-                END,
-                0
-              )), 2) as revenue,
-              ROUND(SUM(GREATEST(
-                line_net -
-                CASE
-                  WHEN order_net > 0 THEN
-                    (
-                      CASE
-                        WHEN invoice_discount_type = 'percent' THEN order_net * (COALESCE(invoice_discount, 0) / 100)
-                        ELSE LEAST(COALESCE(invoice_discount, 0), order_net)
-                      END
-                    ) * (line_net / order_net)
-                  ELSE 0
-                END,
-                0
-              )), 2) as total_revenue
-       FROM allocated
-       GROUP BY inventory_id, name, barcode, category, color, size, branch_name
+       SELECT s.inventory_id as id, s.inventory_id, s.name, s.barcode, s.category, s.color, s.size, s.branch_name,
+              GREATEST(0, s.gross_sold - COALESCE(rt.ret_qty, 0))::int as total_sold,
+              GREATEST(0, s.gross_sold - COALESCE(rt.ret_qty, 0))::int as quantity_sold,
+              GREATEST(0, s.gross_sold - COALESCE(rt.ret_qty, 0))::int as total_quantity,
+              ROUND(GREATEST(0, s.gross_revenue - COALESCE(rt.ret_revenue, 0)), 2) as revenue,
+              ROUND(GREATEST(0, s.gross_revenue - COALESCE(rt.ret_revenue, 0)), 2) as total_revenue
+       FROM sold_agg s
+       LEFT JOIN ret_agg rt ON rt.inventory_id = s.inventory_id
+       WHERE GREATEST(0, s.gross_sold - COALESCE(rt.ret_qty, 0)) > 0
        ORDER BY total_sold DESC
        LIMIT ${limit}`,
       topParams
     ),
     db.query(
-      `SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut as size, b.name as branch_name,
+      `SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut as size, ${branchSelectSql},
               COUNT(r.id)::int as times_rented,
               ROUND(COALESCE(SUM(r.total_price), 0), 2) as rental_revenue,
               ROUND(COALESCE(SUM(r.total_price), 0), 2) as total_revenue
@@ -1692,7 +1795,7 @@ async function getTopProductsReport(query = {}, user = null) {
        JOIN rental_inventory i ON r.rental_inventory_id = i.id
        LEFT JOIN branches b ON r.branch_id = b.id
        WHERE ${dateConditionRentals} ${branchFilterRentals}
-       GROUP BY i.id, i.name, i.barcode, i.category, i.color, i.size_cut, b.name
+       GROUP BY i.id, i.name, i.barcode, i.category, i.color, i.size_cut${reportBranchId ? ', b.name' : ''}
        ORDER BY times_rented DESC
        LIMIT ${limit}`,
       topParams
@@ -1830,7 +1933,7 @@ async function getDailyReport(query = {}, user = null) {
       db.query(
         `SELECT branch_id, COALESCE(SUM(total_price), 0) as total, COUNT(id)::int as count
          FROM rentals
-         WHERE branch_id = ANY($1::int[]) AND status <> 'cancelled' AND booking_date >= $2::date AND booking_date < $3::date
+         WHERE branch_id = ANY($1::int[]) AND status NOT IN ('cancelled', 'sold') AND booking_date >= $2::date AND booking_date < $3::date
          GROUP BY branch_id`,
         reportParams
       ),
@@ -2074,60 +2177,101 @@ async function getDailyReport(query = {}, user = null) {
     `SELECT payment_method, SUM(total) as total
      FROM (
        SELECT ${normalizedPaymentMethodSql('payment_method')} as payment_method,
-              CASE
-                WHEN ${normalizedPaymentMethodSql('payment_method')} = 'cash' THEN
-                  COALESCE(NULLIF(cash_amount, 0), GREATEST(0, paid_amount - COALESCE(change_amount, 0)))
-                ELSE paid_amount
-              END as total
+              GREATEST(0, (
+                CASE
+                  WHEN ${normalizedPaymentMethodSql('payment_method')} = 'cash' THEN
+                    COALESCE(NULLIF(cash_amount, 0), GREATEST(0, paid_amount - COALESCE(change_amount, 0)))
+                  ELSE paid_amount
+                END
+              ) - COALESCE((
+                SELECT SUM(op_sub.amount)
+                FROM order_payments op_sub
+                WHERE op_sub.order_id = orders.id
+              ), 0)) as total
        FROM orders
        WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} <> 'split'
          AND paid_amount > 0
        UNION ALL
        SELECT 'cash' as payment_method,
-              cash_amount as total
+              GREATEST(0, COALESCE(cash_amount, 0) - COALESCE((
+                SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} = 'cash'
+              ), 0)) as total
        FROM orders
        WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(cash_amount, 0) > 0
        UNION ALL
-       SELECT 'visa' as payment_method, card_amount as total
+       SELECT 'visa' as payment_method,
+              GREATEST(0, COALESCE(card_amount, 0) - COALESCE((
+                SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} IN ('card', 'visa')
+              ), 0)) as total
        FROM orders
        WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(card_amount, 0) > 0
        UNION ALL
-       SELECT 'bank_transfer' as payment_method, bank_transfer_amount as total
+       SELECT 'bank_transfer' as payment_method,
+              GREATEST(0, COALESCE(bank_transfer_amount, 0) - COALESCE((
+                SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} IN ('bank_transfer', 'instapay')
+              ), 0)) as total
        FROM orders
        WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(bank_transfer_amount, 0) > 0
        UNION ALL
-       SELECT 'wallet' as payment_method, wallet_amount as total
+       SELECT 'wallet' as payment_method,
+              GREATEST(0, COALESCE(wallet_amount, 0) - COALESCE((
+                SELECT SUM(op_sub.amount) FROM order_payments op_sub
+                WHERE op_sub.order_id = orders.id AND ${normalizedPaymentMethodSql('op_sub.payment_method')} = 'wallet'
+              ), 0)) as total
        FROM orders
        WHERE status <> 'cancelled' AND order_date >= $1::date AND order_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(wallet_amount, 0) > 0
        UNION ALL
        SELECT ${normalizedPaymentMethodSql('payment_method')} as payment_method,
-              COALESCE(NULLIF(paid_amount, 0), deposit, 0) as total
+              GREATEST(0, COALESCE(NULLIF(paid_amount, 0), deposit, 0) - COALESCE((
+                SELECT SUM(rp_sub.amount)
+                FROM rental_payments rp_sub
+                WHERE rp_sub.rental_id = rentals.id
+              ), 0)) as total
        FROM rentals
        WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} <> 'split'
          AND COALESCE(NULLIF(paid_amount, 0), deposit, 0) > 0
        UNION ALL
-       SELECT 'cash' as payment_method, cash_amount as total
+       SELECT 'cash' as payment_method,
+              GREATEST(0, COALESCE(cash_amount, 0) - COALESCE((
+                SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'cash'
+              ), 0)) as total
        FROM rentals
        WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(cash_amount, 0) > 0
        UNION ALL
-       SELECT 'visa' as payment_method, card_amount as total
+       SELECT 'visa' as payment_method,
+              GREATEST(0, COALESCE(card_amount, 0) - COALESCE((
+                SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('card', 'visa')
+              ), 0)) as total
        FROM rentals
        WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(card_amount, 0) > 0
        UNION ALL
-       SELECT 'bank_transfer' as payment_method, bank_transfer_amount as total
+       SELECT 'bank_transfer' as payment_method,
+              GREATEST(0, COALESCE(bank_transfer_amount, 0) - COALESCE((
+                SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('bank_transfer', 'instapay')
+              ), 0)) as total
        FROM rentals
        WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(bank_transfer_amount, 0) > 0
        UNION ALL
-       SELECT 'wallet' as payment_method, wallet_amount as total
+       SELECT 'wallet' as payment_method,
+              GREATEST(0, COALESCE(wallet_amount, 0) - COALESCE((
+                SELECT SUM(rp_sub.amount) FROM rental_payments rp_sub
+                WHERE rp_sub.rental_id = rentals.id AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'wallet'
+              ), 0)) as total
        FROM rentals
        WHERE status <> 'cancelled' AND booking_date >= $1::date AND booking_date < $2::date ${pFilter}
          AND ${normalizedPaymentMethodSql('payment_method')} = 'split' AND COALESCE(wallet_amount, 0) > 0
@@ -2143,6 +2287,16 @@ async function getDailyReport(query = {}, user = null) {
        WHERE status = 'returned' AND actual_return_date >= $1::date AND actual_return_date < $2::date ${pFilter}
          AND COALESCE(fine_amount, 0) > 0
          AND NOT (COALESCE(notes, '') LIKE '%خصم%من التأمين%')
+       UNION ALL
+       SELECT ${normalizedPaymentMethodSql('op.payment_method')} as payment_method, op.amount as total
+       FROM order_payments op
+       WHERE op.payment_date >= $1::date AND op.payment_date < $2::date ${pFilter.replace('branch_id', 'op.branch_id')}
+         AND COALESCE(op.amount, 0) > 0
+       UNION ALL
+       SELECT ${normalizedPaymentMethodSql('rp.payment_method')} as payment_method, rp.amount as total
+       FROM rental_payments rp
+       WHERE rp.payment_date >= $1::date AND rp.payment_date < $2::date ${pFilter.replace('branch_id', 'rp.branch_id')}
+         AND COALESCE(rp.amount, 0) > 0
        UNION ALL
        SELECT ${normalizedPaymentMethodSql('COALESCE(p.payment_method, t.payment_method)')} as payment_method, p.amount as total
        FROM tailoring_payments p
@@ -2590,7 +2744,10 @@ async function getSalesReport(query = {}, user = null) {
   params.push(limit);
   const limitParam = `$${params.length}`;
 
-  const [ordersRes, summaryRes] = await Promise.all([
+  const summaryBaseParams = params.slice(0, reportBranchId ? 3 : 2);
+  const returnsBranchFilter = reportBranchId ? `AND branch_id = $3` : '';
+
+  const [ordersRes, summaryRes, returnsSummaryRes] = await Promise.all([
     db.query(`
       SELECT o.id, COALESCE(o.branch_invoice_number, o.id) as invoice_number,
              o.order_date, TO_CHAR(o.order_date, 'YYYY-MM-DD HH12:MI AM') as created_at_formatted,
@@ -2636,7 +2793,16 @@ async function getSalesReport(query = {}, user = null) {
              END), 0) as wallet_paid
       FROM orders o
       WHERE o.status <> 'cancelled' AND o.order_date >= $1::date AND o.order_date < $2::date ${branchFilter}
-    `, params.slice(0, reportBranchId ? 3 : 2))
+    `, summaryBaseParams),
+    db.query(`
+      SELECT COALESCE(SUM(total_return_amount), 0) as total_returned,
+             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_refunded,
+             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('card', 'visa') THEN total_return_amount ELSE 0 END), 0) as visa_refunded,
+             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('bank_transfer', 'instapay') THEN total_return_amount ELSE 0 END), 0) as bank_refunded,
+             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('wallet', 'vodafone') THEN total_return_amount ELSE 0 END), 0) as wallet_refunded
+      FROM returns
+      WHERE return_date >= $1::date AND return_date < $2::date ${returnsBranchFilter}
+    `, summaryBaseParams),
   ]);
 
   if (ordersRes.rows.length > 0) {
@@ -2713,17 +2879,27 @@ async function getSalesReport(query = {}, user = null) {
     }
   }
 
+  const grossTotal = Number(summaryRes.rows[0]?.total_amount || 0);
+  const grossPaid = Number(summaryRes.rows[0]?.total_paid || 0);
+  const totalReturned = Number(returnsSummaryRes.rows[0]?.total_returned || 0);
+  const cashRefunded = Number(returnsSummaryRes.rows[0]?.cash_refunded || 0);
+  const visaRefunded = Number(returnsSummaryRes.rows[0]?.visa_refunded || 0);
+  const bankRefunded = Number(returnsSummaryRes.rows[0]?.bank_refunded || 0);
+  const walletRefunded = Number(returnsSummaryRes.rows[0]?.wallet_refunded || 0);
+
   return {
     date_from: range.dateFrom,
     date_to: range.dateTo,
     summary: {
       total_orders: summaryRes.rows[0]?.count || 0,
-      total_amount: Number(summaryRes.rows[0]?.total_amount || 0),
-      total_paid: Number(summaryRes.rows[0]?.total_paid || 0),
-      cash_paid: Number(summaryRes.rows[0]?.cash_paid || 0),
-      visa_paid: Number(summaryRes.rows[0]?.visa_paid || 0),
-      bank_transfer_paid: Number(summaryRes.rows[0]?.bank_transfer_paid || 0),
-      wallet_paid: Number(summaryRes.rows[0]?.wallet_paid || 0),
+      gross_total: grossTotal,
+      total_returned: totalReturned,
+      total_amount: Math.max(0, Math.round((grossTotal - totalReturned) * 100) / 100),
+      total_paid: Math.max(0, Math.round((grossPaid - totalReturned) * 100) / 100),
+      cash_paid: Math.round((Number(summaryRes.rows[0]?.cash_paid || 0) - cashRefunded) * 100) / 100,
+      visa_paid: Math.round((Number(summaryRes.rows[0]?.visa_paid || 0) - visaRefunded) * 100) / 100,
+      bank_transfer_paid: Math.round((Number(summaryRes.rows[0]?.bank_transfer_paid || 0) - bankRefunded) * 100) / 100,
+      wallet_paid: Math.round((Number(summaryRes.rows[0]?.wallet_paid || 0) - walletRefunded) * 100) / 100,
     },
     orders: ordersRes.rows,
   };
@@ -2743,68 +2919,84 @@ async function getRentalsReport(query = {}, user = null) {
   params.push(limit);
   const limitParam = `$${params.length}`;
 
-  const [rentalsRes, summaryRes] = await Promise.all([
-    db.query(`
-      SELECT r.id, r.total_price, r.deposit, r.remaining, r.fine_amount,
-             r.status, r.booking_date, r.pickup_date, r.pickup_date as delivery_date, r.return_date, r.actual_return_date,
-             TO_CHAR(r.booking_date, 'YYYY-MM-DD HH12:MI AM') as booking_date_formatted,
-             r.payment_method, r.cash_amount, r.card_amount, r.wallet_amount, r.bank_transfer_amount, r.payment_splits,
-             c.name as customer_name, c.phone as customer_phone,
-             b.name as branch_name, ri.name as item_name
-      FROM rentals r
-      LEFT JOIN customers c ON r.customer_id = c.id
-      LEFT JOIN branches b ON r.branch_id = b.id
-      LEFT JOIN rental_inventory ri ON r.rental_inventory_id = ri.id
-      WHERE r.status <> 'cancelled' AND r.booking_date >= $1::date AND r.booking_date < $2::date ${branchFilter}
-      ORDER BY r.booking_date DESC
-      LIMIT ${limitParam}
-    `, params),
-    db.query(`
-      SELECT COUNT(*)::int as count,
-             COALESCE(SUM(total_price), 0) as total_price,
-             COALESCE(SUM(deposit), 0) as total_deposit,
-             COALESCE(SUM(remaining), 0) as total_remaining,
-             COALESCE(SUM(fine_amount), 0) as total_fines,
-             COUNT(CASE WHEN status = 'rented' THEN 1 END)::int as active_count,
-             COUNT(CASE WHEN status = 'returned' THEN 1 END)::int as returned_count,
-             COUNT(CASE WHEN status = 'late' THEN 1 END)::int as late_count
-      FROM rentals r
-      WHERE r.status <> 'cancelled' AND r.booking_date >= $1::date AND r.booking_date < $2::date ${branchFilter}
-    `, params.slice(0, reportBranchId ? 3 : 2))
-  ]);
+  const rentalsRes = await db.query(`
+    SELECT r.id, r.rental_group_uuid, r.total_price, r.deposit,
+           COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) as paid_amount,
+           r.remaining, r.fine_amount,
+           r.status, r.sale_order_id, r.booking_date, r.pickup_date, r.pickup_date as delivery_date, r.return_date, r.actual_return_date,
+           TO_CHAR(r.booking_date, 'YYYY-MM-DD HH12:MI AM') as booking_date_formatted,
+           r.payment_method, r.cash_amount, r.card_amount, r.wallet_amount, r.bank_transfer_amount, r.payment_splits,
+           c.name as customer_name, c.phone as customer_phone,
+           b.name as branch_name, ri.name as item_name
+    FROM rentals r
+    LEFT JOIN customers c ON r.customer_id = c.id
+    LEFT JOIN branches b ON r.branch_id = b.id
+    LEFT JOIN rental_inventory ri ON r.rental_inventory_id = ri.id
+    WHERE r.status <> 'cancelled' AND r.booking_date >= $1::date AND r.booking_date < $2::date ${branchFilter}
+    ORDER BY r.booking_date DESC, r.id ASC
+    LIMIT ${limitParam}
+  `, params);
+
+  const groupedMap = new Map();
+  for (const r of (rentalsRes.rows || [])) {
+    const groupKey = r.rental_group_uuid ? String(r.rental_group_uuid) : `single_${r.id}`;
+    let splits = Array.isArray(r.payment_splits)
+      ? r.payment_splits
+      : (typeof r.payment_splits === 'string'
+          ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })()
+          : null);
+    if ((!splits || splits.length === 0) && (r.payment_method === 'split' || (Number(r.cash_amount || 0) > 0 && (Number(r.card_amount || 0) > 0 || Number(r.bank_transfer_amount || 0) > 0 || Number(r.wallet_amount || 0) > 0)))) {
+      splits = [];
+      if (Number(r.cash_amount) > 0) splits.push({ method: 'cash', amount: Number(r.cash_amount) });
+      if (Number(r.card_amount) > 0) splits.push({ method: 'visa', amount: Number(r.card_amount) });
+      if (Number(r.bank_transfer_amount) > 0) splits.push({ method: 'bank_transfer', amount: Number(r.bank_transfer_amount) });
+      if (Number(r.wallet_amount) > 0) splits.push({ method: 'wallet', amount: Number(r.wallet_amount) });
+    }
+    const existing = groupedMap.get(groupKey);
+    if (!existing) {
+      groupedMap.set(groupKey, {
+        ...r,
+        payment_splits: splits,
+        item_names: r.item_name ? [r.item_name] : [],
+      });
+    } else {
+      if (r.item_name) existing.item_names.push(r.item_name);
+      existing.total_price = Number(existing.total_price || 0) + Number(r.total_price || 0);
+      existing.deposit = Number(existing.deposit || 0) + Number(r.deposit || 0);
+      existing.paid_amount = Number(existing.paid_amount || 0) + Number(r.paid_amount || 0);
+      existing.remaining = Number(existing.remaining || 0) + Number(r.remaining || 0);
+      existing.fine_amount = Number(existing.fine_amount || 0) + Number(r.fine_amount || 0);
+      if (Number(r.total_price || 0) > 0 && !existing.payment_splits && splits) {
+        existing.payment_splits = splits;
+      }
+      existing.item_name = existing.item_names.join(' + ') || existing.item_name;
+    }
+  }
+
+  const groupedRentals = Array.from(groupedMap.values());
+  const summary = groupedRentals.reduce(
+    (acc, r) => {
+      acc.total_rentals += 1;
+      if (!(r.status === 'sold' && r.sale_order_id)) {
+        acc.total_price += Number(r.total_price || 0);
+      }
+      acc.total_deposit += Number(r.deposit || 0);
+      acc.total_paid += Number(r.paid_amount || 0);
+      acc.total_remaining += Number(r.remaining || 0);
+      acc.total_fines += Number(r.fine_amount || 0);
+      if (r.status === 'rented' || r.status === 'active') acc.active_count += 1;
+      else if (r.status === 'returned') acc.returned_count += 1;
+      else if (r.status === 'late') acc.late_count += 1;
+      return acc;
+    },
+    { total_rentals: 0, total_price: 0, total_deposit: 0, total_paid: 0, total_remaining: 0, total_fines: 0, active_count: 0, returned_count: 0, late_count: 0 }
+  );
 
   return {
     date_from: range.dateFrom,
     date_to: range.dateTo,
-    summary: {
-      total_rentals: summaryRes.rows[0]?.count || 0,
-      total_price: Number(summaryRes.rows[0]?.total_price || 0),
-      total_deposit: Number(summaryRes.rows[0]?.total_deposit || 0),
-      total_remaining: Number(summaryRes.rows[0]?.total_remaining || 0),
-      total_fines: Number(summaryRes.rows[0]?.total_fines || 0),
-      active_count: summaryRes.rows[0]?.active_count || 0,
-      returned_count: summaryRes.rows[0]?.returned_count || 0,
-      late_count: summaryRes.rows[0]?.late_count || 0,
-    },
-    rentals: (rentalsRes.rows || []).map(r => {
-      let splits = Array.isArray(r.payment_splits)
-        ? r.payment_splits
-        : (typeof r.payment_splits === 'string'
-            ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })()
-            : null);
-
-      if ((!splits || splits.length === 0) && (r.payment_method === 'split' || (Number(r.cash_amount || 0) > 0 && (Number(r.card_amount || 0) > 0 || Number(r.bank_transfer_amount || 0) > 0 || Number(r.wallet_amount || 0) > 0)))) {
-        splits = [];
-        if (Number(r.cash_amount) > 0) splits.push({ method: 'cash', amount: Number(r.cash_amount) });
-        if (Number(r.card_amount) > 0) splits.push({ method: 'visa', amount: Number(r.card_amount) });
-        if (Number(r.bank_transfer_amount) > 0) splits.push({ method: 'bank_transfer', amount: Number(r.bank_transfer_amount) });
-        if (Number(r.wallet_amount) > 0) splits.push({ method: 'wallet', amount: Number(r.wallet_amount) });
-      }
-      return {
-        ...r,
-        payment_splits: splits,
-      };
-    }),
+    summary,
+    rentals: groupedRentals,
   };
 }
 
@@ -2838,7 +3030,9 @@ async function getExpensesReport(query = {}, user = null) {
     `, params),
     db.query(`
       SELECT COUNT(*)::int as count,
-             COALESCE(SUM(amount), 0) as total_amount
+             COALESCE(SUM(amount), 0) as total_amount,
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql('payment_method')} = 'cash' THEN amount ELSE 0 END), 0) as cash_amount,
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql('payment_method')} <> 'cash' THEN amount ELSE 0 END), 0) as electronic_amount
       FROM expenses e
       WHERE COALESCE(e.category, '') <> 'bonus' AND e.expense_date >= $1::date AND e.expense_date < $2::date AND e.is_deleted IS NOT TRUE ${branchFilter}
     `, params.slice(0, reportBranchId ? 3 : 2)),
@@ -2859,6 +3053,8 @@ async function getExpensesReport(query = {}, user = null) {
     summary: {
       total_count: summaryRes.rows[0]?.count || 0,
       total_amount: Number(summaryRes.rows[0]?.total_amount || 0),
+      cash_amount: Number(summaryRes.rows[0]?.cash_amount || 0),
+      electronic_amount: Number(summaryRes.rows[0]?.electronic_amount || 0),
     },
     categories: categoryRes.rows.map(r => ({
       category: r.category,
@@ -2871,25 +3067,35 @@ async function getExpensesReport(query = {}, user = null) {
 
 async function getInventoryReport(query = {}, user = null) {
   const reportBranchId = getReportBranchId(user, query);
+  const includeZero = String(query.include_zero || '').toLowerCase() === 'true';
 
+  const where = ['COALESCE(i.is_deleted, FALSE) = FALSE'];
   const params = [];
-  let branchJoin = '';
-  if (reportBranchId) {
-    params.push(reportBranchId);
-    branchJoin = `AND ib.branch_id = $${params.length}`;
+
+  // Respect branch allowed_gender specialization when filtering by a specific branch and gender='all'/omitted
+  let effectiveGender = query.gender && query.gender !== 'all' ? String(query.gender).toLowerCase().trim() : null;
+  if (reportBranchId && !effectiveGender) {
+    try {
+      const brRes = await db.query('SELECT allowed_gender FROM branches WHERE id = $1', [reportBranchId]);
+      const ag = String(brRes.rows[0]?.allowed_gender || '').toLowerCase().trim();
+      if (ag === 'men' || ag === 'women') {
+        effectiveGender = `branch_${ag}`;
+      }
+    } catch {}
   }
 
-  const where = ['i.is_deleted = false'];
-  if (query.gender && query.gender !== 'all') {
-    const gVal = String(query.gender).toLowerCase().trim();
-    if (gVal === 'men' || gVal === 'رجالي') {
-      where.push(`(i.gender = 'men' OR i.gender = 'رجالي')`);
-    } else if (gVal === 'women' || gVal === 'حريمي') {
-      where.push(`(i.gender = 'women' OR i.gender = 'حريمي')`);
-    } else if (gVal === 'both' || gVal === 'مشترك' || gVal === 'كلاهما') {
-      where.push(`(i.gender = 'both' OR i.gender = 'مشترك' OR i.gender = 'كلاهما')`);
-    }
+  if (effectiveGender === 'men' || effectiveGender === 'رجالي') {
+    where.push(`(i.gender = 'men' OR i.gender = 'رجالي')`);
+  } else if (effectiveGender === 'women' || effectiveGender === 'حريمي') {
+    where.push(`(i.gender = 'women' OR i.gender = 'حريمي')`);
+  } else if (effectiveGender === 'both' || effectiveGender === 'مشترك' || effectiveGender === 'كلاهما') {
+    where.push(`(i.gender = 'both' OR i.gender = 'مشترك' OR i.gender = 'كلاهما' OR i.gender IS NULL OR TRIM(i.gender) = '')`);
+  } else if (effectiveGender === 'branch_men') {
+    where.push(`(i.gender IN ('men', 'رجالي', 'both', 'مشترك', 'كلاهما') OR i.gender IS NULL OR TRIM(i.gender) = '')`);
+  } else if (effectiveGender === 'branch_women') {
+    where.push(`(i.gender IN ('women', 'حريمي', 'both', 'مشترك', 'كلاهما') OR i.gender IS NULL OR TRIM(i.gender) = '')`);
   }
+
   const catQuery = resolveCategoryQuery(query.category);
   if (catQuery) {
     if (catQuery.type === 'suits') {
@@ -2907,63 +3113,166 @@ async function getInventoryReport(query = {}, user = null) {
       where.push(`LOWER(TRIM(i.category)) = LOWER($${params.length})`);
     }
   }
-  const whereSql = `WHERE ${where.join(' AND ')}`;
 
+  if (query.search && String(query.search).trim()) {
+    params.push(likePattern(String(query.search).trim()));
+    const pIdx = params.length;
+    where.push(`(
+      i.name ILIKE $${pIdx}
+      OR COALESCE(i.barcode, '') ILIKE $${pIdx}
+      OR COALESCE(i.category, '') ILIKE $${pIdx}
+      OR COALESCE(i.color, '') ILIKE $${pIdx}
+      OR COALESCE(i.size_cut, '') ILIKE $${pIdx}
+      OR EXISTS (SELECT 1 FROM inventory_sizes sz WHERE sz.inventory_id = i.id AND (sz.size_name ILIKE $${pIdx} OR COALESCE(sz.barcode, '') ILIKE $${pIdx}))
+    )`);
+  }
+
+  const whereSql = `WHERE ${where.join(' AND ')}`;
   const canSeeProfit = canViewReportProfit(user);
 
-  const [itemsRes, summaryRes] = await Promise.all([
+  let branchParamIndex = null;
+  const queryParams = [...params];
+  if (reportBranchId) {
+    queryParams.push(reportBranchId);
+    branchParamIndex = queryParams.length;
+  }
+
+  const stockExpr = reportBranchId
+    ? `COALESCE((SELECT ib.stock_level FROM inventory_branches ib WHERE ib.inventory_id = i.id AND ib.branch_id = $${branchParamIndex}), 0)`
+    : `COALESCE((SELECT SUM(ib.stock_level) FROM inventory_branches ib WHERE ib.inventory_id = i.id), i.stock_level, 0)`;
+
+  const hasBranchRowExpr = reportBranchId
+    ? `EXISTS (SELECT 1 FROM inventory_branches ib WHERE ib.inventory_id = i.id AND ib.branch_id = $${branchParamIndex})`
+    : `TRUE`;
+
+  const [itemsRes, transitRes, sizesRes] = await Promise.all([
     db.query(`
       SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut, i.gender,
-             COALESCE(SUM(ib.stock_level), 0)::int as stock_level,
+             ${stockExpr}::int as stock_level,
+             ${hasBranchRowExpr} as has_branch_row,
              COALESCE(i.min_stock_level, 5)::int as min_stock_level,
              COALESCE(i.price, 0) as price,
-             ${canSeeProfit ? 'COALESCE(i.cost_price, 0)' : '0'} as cost_price,
-             (COALESCE(SUM(ib.stock_level), 0) * COALESCE(i.price, 0)) as total_retail_value,
-             ${canSeeProfit ? '(COALESCE(SUM(ib.stock_level), 0) * COALESCE(i.cost_price, 0))' : '0'} as total_cost_value,
-             CASE WHEN COALESCE(SUM(ib.stock_level), 0) <= COALESCE(i.min_stock_level, 5) THEN true ELSE false END as is_low_stock
+             ${canSeeProfit ? 'COALESCE(i.cost_price, 0)' : '0'} as cost_price
       FROM inventory i
-      LEFT JOIN inventory_branches ib ON i.id = ib.inventory_id ${branchJoin}
       ${whereSql}
-      GROUP BY i.id, i.name, i.barcode, i.category, i.color, i.size_cut, i.gender, i.min_stock_level, i.price, i.cost_price
       ORDER BY i.name ASC
-    `, params),
-    db.query(`
-      SELECT COUNT(*)::int as total_items,
-             COALESCE(SUM(stock_level), 0)::int as total_quantity,
-             COALESCE(SUM(stock_level * price), 0) as total_retail_value,
-             ${canSeeProfit ? 'COALESCE(SUM(stock_level * cost_price), 0)' : '0'} as total_cost_value,
-             COUNT(CASE WHEN stock_level <= min_stock_level THEN 1 END)::int as low_stock_count
-      FROM (
-        SELECT i.id,
-               COALESCE(SUM(ib.stock_level), 0) as stock_level,
-               COALESCE(i.min_stock_level, 5) as min_stock_level,
-               COALESCE(i.price, 0) as price,
-               COALESCE(i.cost_price, 0) as cost_price
-        FROM inventory i
-        LEFT JOIN inventory_branches ib ON i.id = ib.inventory_id ${branchJoin}
-        ${whereSql}
-        GROUP BY i.id, i.min_stock_level, i.price, i.cost_price
-      ) sub
-    `, params),
+    `, queryParams),
+    db.query(
+      reportBranchId
+        ? `SELECT inventory_id,
+                  COALESCE(SUM(CASE WHEN to_branch_id = $1 THEN quantity ELSE 0 END), 0)::int as incoming_qty,
+                  COALESCE(SUM(CASE WHEN from_branch_id = $1 THEN quantity ELSE 0 END), 0)::int as outgoing_qty
+           FROM stock_transfers
+           WHERE status = 'pending' AND (to_branch_id = $1 OR from_branch_id = $1)
+           GROUP BY inventory_id`
+        : `SELECT inventory_id,
+                  COALESCE(SUM(quantity), 0)::int as incoming_qty,
+                  0::int as outgoing_qty
+           FROM stock_transfers
+           WHERE status = 'pending'
+           GROUP BY inventory_id`,
+      reportBranchId ? [reportBranchId] : []
+    ),
+    db.query(
+      reportBranchId
+        ? `SELECT inventory_id, size_name, COALESCE(color_name, '') as color_name, MAX(barcode) as barcode,
+                  COALESCE(SUM(stock_level), 0)::int as stock_level
+           FROM inventory_sizes
+           WHERE COALESCE(branch_id, 1) = $1
+           GROUP BY inventory_id, size_name, COALESCE(color_name, '')
+           ORDER BY size_name ASC, color_name ASC`
+        : `SELECT inventory_id, size_name, COALESCE(color_name, '') as color_name, MAX(barcode) as barcode,
+                  COALESCE(SUM(stock_level), 0)::int as stock_level
+           FROM inventory_sizes
+           GROUP BY inventory_id, size_name, COALESCE(color_name, '')
+           ORDER BY size_name ASC, color_name ASC`,
+      reportBranchId ? [reportBranchId] : []
+    ),
   ]);
+
+  const transitMap = new Map();
+  for (const t of (transitRes.rows || [])) {
+    transitMap.set(Number(t.inventory_id), {
+      incoming: Number(t.incoming_qty || 0),
+      outgoing: Number(t.outgoing_qty || 0),
+    });
+  }
+
+  const sizesMap = new Map();
+  for (const sz of (sizesRes.rows || [])) {
+    const invId = Number(sz.inventory_id);
+    const qty = Number(sz.stock_level || 0);
+    if (!includeZero && qty <= 0) continue;
+    if (!sizesMap.has(invId)) sizesMap.set(invId, []);
+    sizesMap.get(invId).push({
+      size_name: sz.size_name,
+      color_name: sz.color_name || '',
+      barcode: sz.barcode || null,
+      stock_level: qty,
+    });
+  }
+
+  const mappedItems = [];
+  let totalQuantity = 0;
+  let totalInTransit = 0;
+  let totalRetailValue = 0;
+  let totalCostValue = 0;
+  let lowStockCount = 0;
+
+  for (const row of (itemsRes.rows || [])) {
+    const stockLevel = Number(row.stock_level || 0);
+    const transit = transitMap.get(Number(row.id)) || { incoming: 0, outgoing: 0 };
+    const inTransitQty = transit.incoming;
+    if (!includeZero && stockLevel <= 0 && inTransitQty <= 0) {
+      continue;
+    }
+
+    const price = Number(row.price || 0);
+    const costPrice = canSeeProfit ? Number(row.cost_price || 0) : null;
+    const minStock = Number(row.min_stock_level ?? 5);
+    const totalRetail = Math.round(stockLevel * price * 100) / 100;
+    const totalCost = canSeeProfit ? Math.round(stockLevel * costPrice * 100) / 100 : null;
+    const hasBranchRow = row.has_branch_row === true || row.has_branch_row === 1 || !reportBranchId;
+    const isLowStock = hasBranchRow && stockLevel <= minStock;
+
+    const sizesList = sizesMap.get(Number(row.id)) || [];
+    const sizesSummary = sizesList
+      .map((s) => `${s.size_name}${s.color_name ? ` (${s.color_name})` : ''}: ${s.stock_level}`)
+      .join(' | ');
+
+    totalQuantity += stockLevel;
+    totalInTransit += inTransitQty;
+    totalRetailValue += totalRetail;
+    if (canSeeProfit) totalCostValue += totalCost;
+    if (isLowStock) lowStockCount += 1;
+
+    mappedItems.push({
+      ...row,
+      stock_level: stockLevel,
+      in_transit_qty: inTransitQty,
+      in_transit_out_qty: transit.outgoing,
+      sizes_breakdown: sizesList,
+      sizes_summary: sizesSummary || null,
+      price,
+      cost_price: costPrice,
+      total_retail_value: totalRetail,
+      total_cost_value: totalCost,
+      is_low_stock: isLowStock,
+    });
+  }
 
   return {
     branch_id: reportBranchId,
+    include_zero: includeZero,
     summary: {
-      total_items: summaryRes.rows[0]?.total_items || 0,
-      total_quantity: summaryRes.rows[0]?.total_quantity || 0,
-      total_retail_value: Number(summaryRes.rows[0]?.total_retail_value || 0),
-      total_cost_value: canSeeProfit ? Number(summaryRes.rows[0]?.total_cost_value || 0) : null,
-      low_stock_count: summaryRes.rows[0]?.low_stock_count || 0,
+      total_items: mappedItems.length,
+      total_quantity: totalQuantity,
+      total_in_transit: totalInTransit,
+      total_retail_value: Math.round(totalRetailValue * 100) / 100,
+      total_cost_value: canSeeProfit ? Math.round(totalCostValue * 100) / 100 : null,
+      low_stock_count: lowStockCount,
     },
-    items: itemsRes.rows.map(item => ({
-      ...item,
-      stock_level: Number(item.stock_level),
-      price: Number(item.price),
-      cost_price: canSeeProfit ? Number(item.cost_price) : null,
-      total_retail_value: Number(item.total_retail_value),
-      total_cost_value: canSeeProfit ? Number(item.total_cost_value) : null,
-    })),
+    items: mappedItems,
   };
 }
 
@@ -3071,17 +3380,17 @@ async function getExtendedDailyReport(query = {}, user = null) {
         TO_CHAR(r.booking_date, 'YYYY-MM-DD') as invoice_date,
         '12:00 PM' as invoice_time,
         ('إيجار: ' || COALESCE(i.name, 'صنف مؤجر')) as description,
-        r.total_price as total_amount,
+        CASE WHEN r.status = 'sold' AND r.sale_order_id IS NOT NULL THEN 0 ELSE r.total_price END as total_amount,
         GREATEST(0, COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
         ), 0)) as paid_amount,
-        GREATEST(r.total_price - GREATEST(0, COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) - COALESCE((
+        CASE WHEN r.status = 'sold' AND r.sale_order_id IS NOT NULL THEN 0 ELSE GREATEST(r.total_price - GREATEST(0, COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
-        ), 0)), 0) as remaining_amount,
+        ), 0)), 0) END as remaining_amount,
         COALESCE(e.name, 'غير محدد') as seller_name,
         TO_CHAR(COALESCE(r.pickup_date, r.booking_date), 'YYYY-MM-DD') as delivery_date,
         ${normalizedPaymentMethodSql('r.payment_method')} as payment_method,
@@ -3137,7 +3446,7 @@ async function getExtendedDailyReport(query = {}, user = null) {
         '12:00 PM' as invoice_time,
         ('غرامة تأخير إيجار #' || r.id::text || COALESCE(' (' || i.name || ')', '')) as description,
         r.fine_amount as total_amount,
-        r.fine_amount as paid_amount,
+        CASE WHEN r.notes LIKE '%خصم%من التأمين%' THEN 0 ELSE r.fine_amount END as paid_amount,
         0 as remaining_amount,
         COALESCE(e.name, 'غير محدد') as seller_name,
         TO_CHAR(r.actual_return_date, 'YYYY-MM-DD') as delivery_date,
@@ -3567,7 +3876,10 @@ async function getExtendedDailyReport(query = {}, user = null) {
   const totalExpenses = Math.round(expenses.reduce((sum, exp) => sum + exp.amount, 0) * 100) / 100;
   const totalSupplierPayments = Math.round(supplierPayments.reduce((sum, sp) => sum + sp.amount, 0) * 100) / 100;
   const totalSalaryCashPayments = Math.round(salaryDrawerPayments.reduce((sum, sp) => sum + sp.amount, 0) * 100) / 100;
-  const totalDeductions = Math.round((totalAdvances + totalExpenses + totalSupplierPayments + totalSalaryCashPayments) * 100) / 100;
+  const cashExpenses = Math.round(expenses.reduce((sum, exp) => {
+    return exp.payment_method === 'cash' ? sum + exp.amount : sum;
+  }, 0) * 100) / 100;
+  const totalDeductions = Math.round((totalAdvances + cashExpenses + totalSupplierPayments + totalSalaryCashPayments) * 100) / 100;
 
   let cashCollected = 0;
   let cardCollected = 0;
@@ -3603,17 +3915,14 @@ async function getExtendedDailyReport(query = {}, user = null) {
     }
   });
 
-  const cashExpenses = Math.round(expenses.reduce((sum, exp) => {
-    return exp.payment_method === 'cash' ? sum + exp.amount : sum;
-  }, 0) * 100) / 100;
-
   cashCollected = Math.round(cashCollected * 100) / 100;
   cardCollected = Math.round(cardCollected * 100) / 100;
   bankCollected = Math.round(bankCollected * 100) / 100;
   walletCollected = Math.round(walletCollected * 100) / 100;
 
   const physicalCashInDrawer = Math.round((cashCollected - cashExpenses - totalAdvances - totalSupplierPayments - totalSalaryCashPayments) * 100) / 100;
-  const cashDrawerExcel = Math.round((totalPaid - totalDeductions) * 100) / 100;
+  const electronicCollectedTotal = Math.round((cardCollected + bankCollected + walletCollected) * 100) / 100;
+  const cashDrawerExcel = Math.round((totalPaid - totalDeductions - electronicCollectedTotal) * 100) / 100;
 
   const paymentMethods = [
     { method: 'cash', total_amount: cashCollected, total: cashCollected },
@@ -3936,8 +4245,22 @@ async function getMonthlySalarySheet(query = {}, user = null) {
   const monthStart = `${month}-01`;
   const monthEnd = addDays(`${month}-${String(daysInMonth).padStart(2, '0')}`, 1);
 
-  const empWhere = reportBranchId ? 'WHERE e.branch_id = $1' : '';
-  const empParams = reportBranchId ? [reportBranchId] : [];
+  const empWhere = reportBranchId
+    ? `WHERE (
+         e.branch_id = $1
+         OR EXISTS (
+           SELECT 1 FROM employee_transactions et2
+           WHERE et2.employee_id = e.id AND COALESCE(et2.branch_id, e.branch_id) = $1
+             AND et2.transaction_date >= $2::date AND et2.transaction_date < $3::date
+         )
+         OR EXISTS (
+           SELECT 1 FROM attendance a2
+           WHERE a2.employee_id = e.id AND COALESCE(a2.branch_id, e.branch_id) = $1
+             AND a2.date >= $2::date AND a2.date < $3::date
+         )
+       )`
+    : '';
+  const empParams = reportBranchId ? [reportBranchId, monthStart, monthEnd] : [];
 
   const [employeesRes, attendanceRes, transactionsRes, adjustmentsRes, salesRes] = await Promise.all([
     db.query(`
@@ -3959,7 +4282,7 @@ async function getMonthlySalarySheet(query = {}, user = null) {
       FROM attendance a
       JOIN employees e ON a.employee_id = e.id
       WHERE a.date >= $1::date AND a.date < $2::date
-        ${reportBranchId ? 'AND e.branch_id = $3' : ''}
+        ${reportBranchId ? 'AND COALESCE(a.branch_id, e.branch_id) = $3' : ''}
     `, [monthStart, monthEnd, ...(reportBranchId ? [reportBranchId] : [])]),
 
     db.query(`
@@ -3971,7 +4294,7 @@ async function getMonthlySalarySheet(query = {}, user = null) {
       FROM employee_transactions et
       JOIN employees e ON et.employee_id = e.id
       WHERE et.transaction_date >= $1::date AND et.transaction_date < $2::date
-        ${reportBranchId ? 'AND e.branch_id = $3' : ''}
+        ${reportBranchId ? 'AND COALESCE(et.branch_id, e.branch_id) = $3' : ''}
     `, [monthStart, monthEnd, ...(reportBranchId ? [reportBranchId] : [])]),
 
     db.query(`
@@ -3979,16 +4302,23 @@ async function getMonthlySalarySheet(query = {}, user = null) {
       FROM employee_payroll_adjustments adj
       JOIN employees e ON adj.employee_id = e.id
       WHERE adj.month = $1
-        ${reportBranchId ? 'AND e.branch_id = $2' : ''}
-    `, [month, ...(reportBranchId ? [reportBranchId] : [])]),
+        ${reportBranchId ? `AND (
+          e.branch_id = $2
+          OR EXISTS (SELECT 1 FROM employee_transactions et2 WHERE et2.employee_id = e.id AND COALESCE(et2.branch_id, e.branch_id) = $2 AND et2.transaction_date >= $3::date AND et2.transaction_date < $4::date)
+          OR EXISTS (SELECT 1 FROM attendance a2 WHERE a2.employee_id = e.id AND COALESCE(a2.branch_id, e.branch_id) = $2 AND a2.date >= $3::date AND a2.date < $4::date)
+        )` : ''}
+    `, [month, ...(reportBranchId ? [reportBranchId, monthStart, monthEnd] : [])]),
 
     db.query(`
-      SELECT o.seller_id AS employee_id, COALESCE(SUM(o.total_amount), 0) AS total_sales
+      SELECT o.seller_id AS employee_id,
+             COALESCE(SUM(GREATEST(0, o.total_amount - COALESCE((
+               SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+             ), 0))), 0) AS total_sales
       FROM orders o
       JOIN employees e ON o.seller_id = e.id
       WHERE o.order_date >= $1::date AND o.order_date < $2::date
         AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')
-        ${reportBranchId ? 'AND e.branch_id = $3' : ''}
+        ${reportBranchId ? 'AND o.branch_id = $3' : ''}
       GROUP BY o.seller_id
     `, [monthStart, monthEnd, ...(reportBranchId ? [reportBranchId] : [])]),
   ]);

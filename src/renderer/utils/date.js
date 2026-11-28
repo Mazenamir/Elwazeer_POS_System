@@ -19,12 +19,27 @@ export function formatDateTime(dateStr) {
   return formatDate(dateStr, true);
 }
 
+export function getCairoDateString(dateVal = new Date()) {
+  try {
+    const d = dateVal instanceof Date ? dateVal : new Date(dateVal);
+    if (Number.isNaN(d.getTime())) return getTodayDateString();
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    return getTodayDateString();
+  }
+}
+
+export function getCairoMonthString(dateVal = new Date()) {
+  return getCairoDateString(dateVal).slice(0, 7);
+}
+
 export function getTodayDateString() {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getCairoDateString(new Date());
 }
 
 export function toLocalDateInput(dateVal) {
@@ -127,6 +142,8 @@ export function formatHoursHHMM(hoursVal) {
 export default {
   formatDate,
   formatDateTime,
+  getCairoDateString,
+  getCairoMonthString,
   getTodayDateString,
   toLocalDateInput,
   formatRelativeTime,

@@ -56,6 +56,10 @@ export function Alterations() {
     return d.toISOString().split('T')[0];
   });
   const [orderId, setOrderId] = useState('');
+  const [matchedInvoice, setMatchedInvoice] = useState(null);
+  const [invoiceLookupLoading, setInvoiceLookupLoading] = useState(false);
+  const [invoiceLookupError, setInvoiceLookupError] = useState('');
+  const [selectedOrderItemId, setSelectedOrderItemId] = useState('');
 
   // Update Status Modal
   const [showStatusModal, setShowStatusModal] = useState(false);
@@ -93,6 +97,49 @@ export function Alterations() {
     return () => window.removeEventListener('elwazeer:sync-completed', handleSyncCompleted);
   }, [fetchAlterations]);
 
+  // Live branch invoice lookup for Alteration modal
+  const effectiveModalBranchId = (activeBranchId && activeBranchId !== 'all')
+    ? Number(activeBranchId)
+    : (Number(user?.branch_id) || branches[0]?.id || 1);
+
+  useEffect(() => {
+    if (!showCreateModal) return;
+    const cleanInv = String(orderId || '').trim().replace(/^#/, '');
+    if (!cleanInv) {
+      setMatchedInvoice(null);
+      setInvoiceLookupError('');
+      setInvoiceLookupLoading(false);
+      setSelectedOrderItemId('');
+      return;
+    }
+
+    let cancelled = false;
+    setInvoiceLookupLoading(true);
+    setInvoiceLookupError('');
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.get(`/orders/by-invoice/${encodeURIComponent(cleanInv)}?branch_id=${effectiveModalBranchId}`);
+        if (cancelled) return;
+        setMatchedInvoice(res || null);
+        const items = Array.isArray(res?.items) ? res.items : [];
+        setSelectedOrderItemId(items.length > 0 ? String(items[0].id) : '');
+        setInvoiceLookupError('');
+      } catch (err) {
+        if (cancelled) return;
+        setMatchedInvoice(null);
+        setSelectedOrderItemId('');
+        setInvoiceLookupError(err?.data?.error || err?.message || `لا توجد فاتورة برقم #${cleanInv} في هذا الفرع`);
+      } finally {
+        if (!cancelled) setInvoiceLookupLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [orderId, showCreateModal, effectiveModalBranchId]);
+
   // Create Alteration
   const handleCreateSubmit = async (e) => {
     e.preventDefault();
@@ -101,13 +148,32 @@ export function Alterations() {
       return;
     }
 
+    const cleanInv = String(orderId || '').trim().replace(/^#/, '');
+    if (cleanInv && invoiceLookupLoading) {
+      toast.info('جاري التحقق من الفاتورة...');
+      return;
+    }
+    if (cleanInv && invoiceLookupError) {
+      toast.error(invoiceLookupError);
+      return;
+    }
+
+    const selectedItem = matchedInvoice?.items?.find((it) => String(it.id) === String(selectedOrderItemId))
+      || matchedInvoice?.items?.[0]
+      || null;
+
     setSubmitting(true);
     try {
       const payload = {
-        branch_id: (activeBranchId && activeBranchId !== 'all') ? Number(activeBranchId) : (branches[0]?.id || 1),
+        branch_id: effectiveModalBranchId,
         description: description.trim(),
         due_date: dueDate,
-        order_id: orderId ? Number(orderId) : null,
+        invoice_number: cleanInv || null,
+        order_id: matchedInvoice?.id || (cleanInv ? cleanInv : null),
+        order_item_id: selectedItem?.id || null,
+        inventory_id: selectedItem?.inventory_id || null,
+        product_size: selectedItem?.size || selectedItem?.size_cut || null,
+        customer_id: matchedInvoice?.customer_id || null,
       };
 
       await api.post('/alterations', payload);
@@ -116,9 +182,12 @@ export function Alterations() {
 
       setDescription('');
       setOrderId('');
+      setMatchedInvoice(null);
+      setSelectedOrderItemId('');
+      setInvoiceLookupError('');
       fetchAlterations();
     } catch (err) {
-      toast.error(err.message || 'فشل تسجيل التعديل');
+      toast.error(err?.data?.error || err?.message || 'فشل تسجيل التعديل');
     } finally {
       setSubmitting(false);
     }
@@ -252,9 +321,9 @@ export function Alterations() {
                         <div className="font-bold text-slate-900">
                           {alt.customer_name || 'عميل نقدي'}
                         </div>
-                        {alt.order_id && (
-                          <div className="text-xs text-slate-400 font-mono">
-                            فاتورة: #{alt.order_id}
+                        {(alt.branch_invoice_number || alt.order_id) && (
+                          <div className="text-xs text-slate-500 font-mono">
+                            فاتورة: #{alt.branch_invoice_number || alt.order_id}
                           </div>
                         )}
                       </td>
@@ -340,13 +409,70 @@ export function Alterations() {
         maxWidth="max-w-xl"
       >
         <form onSubmit={handleCreateSubmit} className="space-y-4">
-          <Input
-            label="رقم الفاتورة المرتبطة (اختياري)"
-            type="number"
-            value={orderId}
-            onChange={(e) => setOrderId(e.target.value)}
-            placeholder="مثال: 1042"
-          />
+          <div className="space-y-2">
+            <Input
+              label="رقم فاتورة الفرع المرتبطة (اختياري)"
+              type="text"
+              inputMode="numeric"
+              value={orderId}
+              onChange={(e) => setOrderId(e.target.value)}
+              placeholder="مثال: 10"
+            />
+            {invoiceLookupLoading && (
+              <div className="text-xs font-bold text-slate-500 px-1">جاري البحث عن الفاتورة بالفرع...</div>
+            )}
+            {!invoiceLookupLoading && invoiceLookupError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                {invoiceLookupError}
+              </div>
+            )}
+            {!invoiceLookupLoading && matchedInvoice && (
+              <div className="p-3 rounded-xl bg-[#FAF6ED] border border-[#E6DECD] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-900">
+                  <span>
+                    فاتورة #{matchedInvoice.branch_invoice_number || matchedInvoice.id} — العميل: {matchedInvoice.customer_name || 'عميل نقدي'}
+                  </span>
+                  {matchedInvoice.customer_phone && (
+                    <span dir="ltr" className="font-mono text-slate-700">{matchedInvoice.customer_phone}</span>
+                  )}
+                </div>
+                {Array.isArray(matchedInvoice.items) && matchedInvoice.items.length > 0 && (
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-black text-slate-700">
+                      اختر القطعة المطلوب تعديلها من الفاتورة:
+                    </label>
+                    <div className="space-y-1 max-h-40 overflow-y-auto">
+                      {matchedInvoice.items.map((item) => {
+                        const isSelected = String(selectedOrderItemId) === String(item.id);
+                        return (
+                          <label
+                            key={item.id}
+                            className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-xs font-bold cursor-pointer transition-colors ${
+                              isSelected ? 'bg-white border-[#151515] text-black' : 'bg-white/60 border-[#E6DECD] text-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="radio"
+                                name="alteration_order_item"
+                                value={item.id}
+                                checked={isSelected}
+                                onChange={() => setSelectedOrderItemId(String(item.id))}
+                              />
+                              <span>{item.name || item.product_name || `صنف #${item.inventory_id}`}</span>
+                            </div>
+                            <span className="text-[11px] text-slate-600 font-mono">
+                              {[item.color, item.size || item.size_cut].filter(Boolean).join(' / ') || ''} × {item.quantity}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-slate-700">تفاصيل التعديل المطلوب *</label>
@@ -447,25 +573,35 @@ export function Alterations() {
           <div className="space-y-4">
             <div
               id="alteration-ticket"
-              className="bg-white p-5 rounded-2xl border-2 border-slate-900 text-black text-xs leading-relaxed space-y-3 font-mono shadow-sm mx-auto"
-              style={{ direction: 'rtl', maxWidth: '80mm' }}
+              className="bg-white p-5 rounded-2xl border-2 border-black text-black text-xs leading-relaxed space-y-3 font-mono shadow-sm mx-auto"
+              style={{ direction: 'rtl', maxWidth: '80mm', color: '#000000' }}
             >
-              <div className="text-center pb-2 border-b-2 border-slate-900 space-y-1">
-                <h1 className="text-base font-black">
+              <div className="text-center pb-2 border-b-2 border-black space-y-1">
+                <h1 className="text-base font-black text-black">
                   {branches.find((b) => b.id?.toString() === selectedTicketAlt.branch_id?.toString())?.name ||
                    branches.find((b) => b.id?.toString() === activeBranchId?.toString())?.name ||
                    'Bebyoon Center'}
                 </h1>
-                <p className="text-xs font-black">تيكت طلب تعديل</p>
-                <div className="text-[11px] font-bold text-slate-600">
+                {(() => {
+                  const ticketBranch = branches.find((b) => b.id?.toString() === selectedTicketAlt.branch_id?.toString())
+                    || branches.find((b) => b.id?.toString() === activeBranchId?.toString());
+                  return ticketBranch?.phone ? (
+                    <p className="text-xs font-black text-black" style={{ color: '#000000', fontWeight: 900 }}>
+                      <span>للتواصل: </span>
+                      <span dir="ltr" className="inline-block font-mono font-black">{ticketBranch.phone}</span>
+                    </p>
+                  ) : null;
+                })()}
+                <p className="text-xs font-black text-black">تيكت طلب تعديل</p>
+                <div className="text-xs font-black text-black">
                   كود التعديل: #{selectedTicketAlt.id}
                 </div>
               </div>
 
-              <div className="space-y-1 text-xs font-bold border-b border-slate-300 pb-2">
-                {selectedTicketAlt.order_id && (
+              <div className="space-y-1 text-xs font-bold text-black border-b border-black pb-2">
+                {(selectedTicketAlt.branch_invoice_number || selectedTicketAlt.order_id) && (
                   <p>
-                    <span className="font-black">رقم الفاتورة:</span> #{selectedTicketAlt.order_id}
+                    <span className="font-black">رقم الفاتورة:</span> #{selectedTicketAlt.branch_invoice_number || selectedTicketAlt.order_id}
                   </p>
                 )}
                 <p>
@@ -473,7 +609,8 @@ export function Alterations() {
                 </p>
                 {selectedTicketAlt.customer_phone && (
                   <p>
-                    <span className="font-black">هاتف العميل:</span> {selectedTicketAlt.customer_phone}
+                    <span className="font-black">هاتف العميل:</span>{' '}
+                    <span dir="ltr" className="inline-block font-mono font-black">{selectedTicketAlt.customer_phone}</span>
                   </p>
                 )}
                 <p>
@@ -484,15 +621,15 @@ export function Alterations() {
               </div>
 
               <div className="pt-1 text-right">
-                <p className="text-sm font-black underline mb-1">المطلوب:</p>
-                <p className="text-xs font-bold whitespace-pre-wrap leading-relaxed p-2 bg-slate-50 rounded-lg border border-slate-200">
+                <p className="text-sm font-black underline mb-1 text-black">المطلوب:</p>
+                <p className="text-xs font-black text-black whitespace-pre-wrap leading-relaxed p-2 bg-white rounded-lg border border-black">
                   {selectedTicketAlt.description}
                 </p>
               </div>
 
-              <div className="pt-2 border-t border-dashed border-slate-400 text-center">
-                <p className="text-[10px] font-bold text-slate-500">تاريخ الاستلام (المتوقع):</p>
-                <p className="text-sm font-black mt-0.5">
+              <div className="pt-2 border-t border-dashed border-black text-center">
+                <p className="text-[11px] font-black text-black">تاريخ الاستلام (المتوقع):</p>
+                <p className="text-sm font-black text-black mt-0.5">
                   {selectedTicketAlt.due_date ? new Date(selectedTicketAlt.due_date).toLocaleDateString('ar-EG') : 'غير محدد'}
                 </p>
               </div>

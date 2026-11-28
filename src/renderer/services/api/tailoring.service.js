@@ -18,7 +18,7 @@ export const tailoringService = {
     return api.get(`/alterations${qs ? `?${qs}` : ''}`);
   },
   createAlteration: (data) => api.post('/alterations', data),
-  updateAlteration: (id, data) => api.put(`/alterations/${id}`, data),
+  updateAlteration: (id, data) => api.patch(`/alterations/${id}`, data),
   deleteAlteration: (id) => api.delete(`/alterations/${id}`),
 };
 

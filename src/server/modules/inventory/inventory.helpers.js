@@ -154,7 +154,7 @@ async function resolveSizeId(tx, sizeName) {
   return refetch.rows[0]?.id || null;
 }
 
-async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, size = null, color = null }) {
+async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, size = null, color = null, skipSizeUpdate = false }) {
   const invId = Number(inventoryId);
   const bId = Number(branchId) || 1;
   const delta = Number(quantityDelta) || 0;
@@ -176,8 +176,9 @@ async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, 
       WHERE inventory_id = ? AND branch_id = ?
     `).run(delta, invId, bId);
 
-    // 2. Adjust inventory_sizes
-    if (delta < 0) {
+    // 2. Adjust inventory_sizes (skipped when caller already adjusted explicit size rows)
+    if (!skipSizeUpdate) {
+      if (delta < 0) {
       let remaining = Math.abs(delta);
       if (targetSize) {
         let sizeRows;
@@ -275,6 +276,7 @@ async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, 
         }
       }
     }
+    }
 
     // 3. Update overall inventory.stock_level from inventory_branches
     const totalRow = db.sqlite.prepare('SELECT COALESCE(SUM(stock_level), 0) as total FROM inventory_branches WHERE inventory_id = ?').get(invId);
@@ -300,7 +302,8 @@ async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, 
     [delta, invId, bId]
   );
 
-  // 3. Update inventory_sizes
+  // 3. Update inventory_sizes (skipped when caller already adjusted explicit size rows)
+  if (!skipSizeUpdate) {
   if (delta < 0) {
     let remaining = Math.abs(delta);
     if (targetSize) {
@@ -444,6 +447,7 @@ async function adjustInventoryStock(tx, { inventoryId, branchId, quantityDelta, 
         `, [invId, inv?.size_id || null, sName, cName, delta, bId]);
       }
     }
+  }
   }
 
   // 4. Update overall inventory.stock_level
