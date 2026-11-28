@@ -1703,7 +1703,8 @@ async function getTopProductsReport(query = {}, user = null) {
   const dateConditionRentals = 'r.status <> \'cancelled\' AND r.booking_date >= $1::date AND r.booking_date < $2::date';
 
   const topParams = reportBranchId ? [range.start, range.end, reportBranchId] : [range.start, range.end];
-  const branchSelectSql = reportBranchId ? 'MAX(b.name) as branch_name' : "'كل الفروع' as branch_name";
+  const branchSelectSalesSql = reportBranchId ? 'MAX(branch_name) as branch_name' : "'كل الفروع' as branch_name";
+  const branchSelectRentalsSql = reportBranchId ? 'MAX(b.name) as branch_name' : "'كل الفروع' as branch_name";
 
   const [topSalesRes, topRentalsRes] = await Promise.all([
     db.query(
@@ -1738,7 +1739,7 @@ async function getTopProductsReport(query = {}, user = null) {
          FROM lines
        ),
        sold_agg AS (
-         SELECT inventory_id, name, barcode, category, color, size, ${branchSelectSql},
+         SELECT inventory_id, name, barcode, category, color, size, ${branchSelectSalesSql},
                 SUM(quantity)::int as gross_sold,
                 SUM(GREATEST(
                   line_net -
@@ -1787,7 +1788,7 @@ async function getTopProductsReport(query = {}, user = null) {
       topParams
     ),
     db.query(
-      `SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut as size, ${branchSelectSql},
+      `SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut as size, ${branchSelectRentalsSql},
               COUNT(r.id)::int as times_rented,
               ROUND(COALESCE(SUM(r.total_price), 0), 2) as rental_revenue,
               ROUND(COALESCE(SUM(r.total_price), 0), 2) as total_revenue

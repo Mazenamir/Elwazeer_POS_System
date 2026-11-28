@@ -1,6 +1,6 @@
 {
   "name": "bebyoon-system",
-  "version": "1.2.34",
+  "version": "1.2.35",
   "description": "Bebyoon / El-Wazeer POS & Management System",
   "main": "src/main/index.js",
   "scripts": {
