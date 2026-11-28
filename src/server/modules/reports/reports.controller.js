@@ -4,6 +4,69 @@ const reportsPdf = require('./reports.pdf');
 const { getBranchBranding, getReportBranchId } = require('./reports.helpers');
 const db = require('../../database/connection');
 
+function maskInventoryCostForNonAdmin(data, isAdmin) {
+  if (isAdmin || !data) return data;
+  return {
+    ...data,
+    summary: { ...(data.summary || {}), total_cost_value: null },
+    category_breakdown: (data.category_breakdown || []).map((c) => ({
+      ...c,
+      total_cost_value: null,
+    })),
+    items: (data.items || []).map((it) => ({
+      ...it,
+      cost_price: null,
+      total_cost_value: null,
+    })),
+  };
+}
+
+function maskMatrixCostForNonAdmin(matrixData, isAdmin) {
+  if (isAdmin || !matrixData) return matrixData;
+  return {
+    ...matrixData,
+    summary: {
+      ...(matrixData.summary || {}),
+      total_cost_value: null,
+      selected_branch_cost_value: null,
+    },
+    branchSummaries: (matrixData.branchSummaries || []).map((b) => ({
+      ...b,
+      cost_value: null,
+    })),
+    items: (matrixData.items || []).map((it) => ({
+      ...it,
+      cost_price: null,
+    })),
+  };
+}
+
+function buildInventoryFilterSubtitle(query = {}) {
+  const parts = [];
+  if (query.gender && query.gender !== 'all') {
+    const g = String(query.gender).toLowerCase();
+    parts.push(`القسم: ${g === 'women' || g === 'حريمي' ? 'حريمي' : g === 'men' || g === 'رجالي' ? 'رجالي' : query.gender}`);
+  }
+  if (query.category && query.category !== 'all' && query.category !== 'الكل') {
+    parts.push(`التصنيف: ${query.category}`);
+  }
+  if (query.stock_status && query.stock_status !== 'all') {
+    const statusMap = {
+      in_stock: 'المتوفر فقط',
+      in_stock_safe: 'متوفر بوفرة',
+      all_low: 'النواقص والمنتهي',
+      low_stock: 'نواقص وشيكة',
+      out_of_stock: 'المنتهي (0)',
+      broken_sizes: 'مقاسات نافدة',
+    };
+    parts.push(`الحالة: ${statusMap[query.stock_status] || query.stock_status}`);
+  }
+  if (query.search && String(query.search).trim()) {
+    parts.push(`بحث: "${String(query.search).trim()}"`);
+  }
+  return parts.length ? parts.join(' | ') : 'جرد شامل لكافة الأصناف المطابقة';
+}
+
 async function getDashboard(req, res, next) {
   try {
     const data = await reportsService.getDashboard(req.query, req.user);
@@ -373,7 +436,13 @@ async function exportExcel(req, res, next) {
       }
       case 'inventory': {
         const data = await reportsService.getInventoryReport(req.query, req.user);
-        buffer = await reportsExcel.generateInventoryReportExcel(data, { branchName, period: 'جرد المخزون الحالي' });
+        const isInvAdmin = req.user?.role === 'admin';
+        const filteredData = maskInventoryCostForNonAdmin(data, isInvAdmin);
+        buffer = await reportsExcel.generateInventoryReportExcel(filteredData, {
+          branchName,
+          period: buildInventoryFilterSubtitle(req.query),
+          isAdmin: isInvAdmin,
+        });
         fileName = `inventory-report-${new Date().toISOString().split('T')[0]}.xlsx`;
         break;
       }
@@ -423,7 +492,8 @@ async function exportExcel(req, res, next) {
       }
       case 'branch_matrix': {
         const inventoryService = require('../inventory/inventory.service');
-        const matrixData = await inventoryService.getBranchMatrix({ ...req.query, limit: 10000 }, req.user);
+        const rawMatrixData = await inventoryService.getBranchMatrix({ ...req.query, limit: 'all' }, req.user);
+        const matrixData = maskMatrixCostForNonAdmin(rawMatrixData, req.user?.role === 'admin');
         buffer = await reportsExcel.generateBranchMatrixExcel(matrixData, {
           title: 'تقرير أرصدة البضائع الموزعة بالفروع والمخزن الرئيسي',
           isAdmin: req.user?.role === 'admin',
@@ -602,7 +672,18 @@ async function exportPdfHtml(req, res, next) {
       }
       case 'inventory': {
         const data = await reportsService.getInventoryReport(req.query, req.user);
-        html = reportsPdf.generateInventoryPdfHtml(data, { branchName, period: 'جرد المخزون الحالي' });
+        const isInvPdfAdmin = req.user?.role === 'admin';
+        const filteredPdfData = maskInventoryCostForNonAdmin(data, isInvPdfAdmin);
+        const disableGrouping = Boolean(
+          req.query.sort && !['category', 'name_asc', 'name_desc'].includes(String(req.query.sort).toLowerCase())
+        );
+        html = reportsPdf.generateInventoryPdfHtml(filteredPdfData, {
+          branchName,
+          period: buildInventoryFilterSubtitle(req.query),
+          subtitle: buildInventoryFilterSubtitle(req.query),
+          isAdmin: isInvPdfAdmin,
+          disableGrouping,
+        });
         break;
       }
       case 'suppliers':
@@ -634,8 +715,10 @@ async function exportPdfHtml(req, res, next) {
       }
       case 'branch_matrix': {
         const inventoryService = require('../inventory/inventory.service');
-        const matrixData = await inventoryService.getBranchMatrix({ ...req.query, limit: 10000 }, req.user);
+        const rawMatrixData = await inventoryService.getBranchMatrix({ ...req.query, limit: 'all' }, req.user);
+        const matrixData = maskMatrixCostForNonAdmin(rawMatrixData, req.user?.role === 'admin');
         html = reportsPdf.generateBranchMatrixPdfHtml(matrixData, {
+          subtitle: buildInventoryFilterSubtitle(req.query),
           branchName,
           title: 'تقرير أرصدة البضائع الموزعة بالفروع والمخزن الرئيسي',
           isAdmin: req.user?.role === 'admin',

@@ -37,7 +37,8 @@ import Button from '../../components/ui/Button';
 import Badge from '../../components/ui/Badge';
 import Modal from '../../components/ui/Modal';
 import { Card } from '../../components/ui/Card';
-import { printElement, printHtml } from '../../utils/print';
+import { printHtml } from '../../utils/print';
+import PdfActionModal from '../../components/modals/PdfActionModal';
 
 const STATUS_CONFIG = {
   requested: {
@@ -140,6 +141,8 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
   const [actionLoadingId, setActionLoadingId] = useState(null);
   const [selectedTransferForModal, setSelectedTransferForModal] = useState(null);
   const [exportingExcel, setExportingExcel] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfActionData, setPdfActionData] = useState(null);
 
   // Debounce search input
   useEffect(() => {
@@ -277,24 +280,34 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
   };
 
   // Export to Excel
+  const buildTransferExportParams = () => {
+    const params = new URLSearchParams();
+    params.append('type', 'transfer_logs');
+    if (isBranchScoped) {
+      params.append('branch_id', user.branch_id);
+    } else if (selectedBranchFilter && selectedBranchFilter !== 'all') {
+      params.append('branch_id', selectedBranchFilter);
+    }
+    if (direction !== 'all') params.append('direction', direction);
+    if (statusFilter !== 'all') params.append('status', statusFilter);
+    if (debouncedSearch) params.append('search', debouncedSearch);
+    if (startDate) {
+      params.append('start_date', startDate);
+      params.append('date_from', startDate);
+    }
+    if (endDate) {
+      params.append('end_date', endDate);
+      params.append('date_to', endDate);
+    }
+    return params;
+  };
+
   const handleExportExcel = async () => {
     try {
       setExportingExcel(true);
       toast.info('جاري تجهيز وتصدير سجل التحويلات بصيغة Excel... ⏳');
 
-      const params = new URLSearchParams();
-      params.append('type', 'transfer_logs');
-      if (isBranchScoped) {
-        params.append('branch_id', user.branch_id);
-      } else if (selectedBranchFilter && selectedBranchFilter !== 'all') {
-        params.append('branch_id', selectedBranchFilter);
-      }
-      if (direction !== 'all') params.append('direction', direction);
-      if (statusFilter !== 'all') params.append('status', statusFilter);
-      if (debouncedSearch) params.append('search', debouncedSearch);
-      if (startDate) params.append('start_date', startDate);
-      if (endDate) params.append('end_date', endDate);
-
+      const params = buildTransferExportParams();
       const res = await api.get(`/reports/export/excel?${params.toString()}`, {
         responseType: 'blob',
       });
@@ -323,6 +336,30 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
       toast.error('فشل تصدير ملف Excel');
     } finally {
       setExportingExcel(false);
+    }
+  };
+
+  const handleExportPdf = async () => {
+    try {
+      setExportingPdf(true);
+      const params = buildTransferExportParams();
+      const res = await api.get(`/reports/export/pdf-html?${params.toString()}`);
+      const html = typeof res === 'string' ? res : (res?.data || res);
+      if (!html || typeof html !== 'string' || !html.trim()) {
+        throw new Error('لم يتم استلام محتوى التقرير من الخادم');
+      }
+      setPdfActionData({
+        html,
+        title: 'سجل تحويلات البضائع بين الفروع',
+        subtitle: 'جميع حركات التحويل المطابقة للفلتر بصيغة A4 جاهزة للطباعة والحفظ',
+        defaultFileName: `سجل_تحويلات_الفروع_${getCairoDateString(new Date())}.pdf`,
+        orientation: 'landscape',
+      });
+    } catch (err) {
+      console.error('Failed to export transfer logs PDF:', err);
+      toast.error(err?.message || 'فشل تجهيز كشف PDF');
+    } finally {
+      setExportingPdf(false);
     }
   };
 
@@ -499,10 +536,11 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
             variant="outline"
             size="sm"
             icon={Printer}
-            onClick={() => printElement('transfer-logs-print-area', 'سجل تحويلات الفروع')}
+            isLoading={exportingPdf}
+            onClick={handleExportPdf}
             className="!bg-white/10 !text-white !border-white/20 hover:!bg-white/20 text-xs font-bold"
           >
-            طباعة الكشف
+            طباعة / PDF
           </Button>
         </div>
       </div>
@@ -1249,6 +1287,12 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
           </div>
         </Modal>
       )}
+
+      <PdfActionModal
+        isOpen={Boolean(pdfActionData)}
+        onClose={() => setPdfActionData(null)}
+        pdfData={pdfActionData}
+      />
     </div>
   );
 }

@@ -3067,7 +3067,9 @@ async function getExpensesReport(query = {}, user = null) {
 
 async function getInventoryReport(query = {}, user = null) {
   const reportBranchId = getReportBranchId(user, query);
-  const includeZero = String(query.include_zero || '').toLowerCase() === 'true';
+  const stockStatus = String(query.stock_status || 'all').toLowerCase().trim();
+  const includeZero = String(query.include_zero || '').toLowerCase() === 'true'
+    || ['out_of_stock', 'all_low', 'low_stock_all'].includes(stockStatus);
 
   const where = ['COALESCE(i.is_deleted, FALSE) = FALSE'];
   const params = [];
@@ -3114,12 +3116,25 @@ async function getInventoryReport(query = {}, user = null) {
     }
   }
 
+  if (query.supplier_id && query.supplier_id !== 'all') {
+    if (query.supplier_id === 'none' || query.supplier_id === 'null') {
+      where.push('i.preferred_supplier_id IS NULL');
+    } else {
+      const sId = parseInt(query.supplier_id, 10);
+      if (!Number.isNaN(sId) && sId > 0) {
+        params.push(sId);
+        where.push(`i.preferred_supplier_id = $${params.length}`);
+      }
+    }
+  }
+
   if (query.search && String(query.search).trim()) {
     params.push(likePattern(String(query.search).trim()));
     const pIdx = params.length;
     where.push(`(
       i.name ILIKE $${pIdx}
       OR COALESCE(i.barcode, '') ILIKE $${pIdx}
+      OR CAST(i.id AS text) ILIKE $${pIdx}
       OR COALESCE(i.category, '') ILIKE $${pIdx}
       OR COALESCE(i.color, '') ILIKE $${pIdx}
       OR COALESCE(i.size_cut, '') ILIKE $${pIdx}
@@ -3148,14 +3163,16 @@ async function getInventoryReport(query = {}, user = null) {
   const [itemsRes, transitRes, sizesRes] = await Promise.all([
     db.query(`
       SELECT i.id, i.name, i.barcode, i.category, i.color, i.size_cut, i.gender,
+             COALESCE(s.name, '') as supplier_name,
              ${stockExpr}::int as stock_level,
              ${hasBranchRowExpr} as has_branch_row,
              COALESCE(i.min_stock_level, 5)::int as min_stock_level,
              COALESCE(i.price, 0) as price,
              ${canSeeProfit ? 'COALESCE(i.cost_price, 0)' : '0'} as cost_price
       FROM inventory i
+      LEFT JOIN suppliers s ON i.preferred_supplier_id = s.id
       ${whereSql}
-      ORDER BY i.name ASC
+      ORDER BY i.name ASC, i.id ASC
     `, queryParams),
     db.query(
       reportBranchId
@@ -3198,13 +3215,12 @@ async function getInventoryReport(query = {}, user = null) {
     });
   }
 
-  const sizesMap = new Map();
+  const allSizesMap = new Map();
   for (const sz of (sizesRes.rows || [])) {
     const invId = Number(sz.inventory_id);
     const qty = Number(sz.stock_level || 0);
-    if (!includeZero && qty <= 0) continue;
-    if (!sizesMap.has(invId)) sizesMap.set(invId, []);
-    sizesMap.get(invId).push({
+    if (!allSizesMap.has(invId)) allSizesMap.set(invId, []);
+    allSizesMap.get(invId).push({
       size_name: sz.size_name,
       color_name: sz.color_name || '',
       barcode: sz.barcode || null,
@@ -3213,29 +3229,40 @@ async function getInventoryReport(query = {}, user = null) {
   }
 
   const mappedItems = [];
+  const categoryMap = new Map();
   let totalQuantity = 0;
   let totalInTransit = 0;
   let totalRetailValue = 0;
   let totalCostValue = 0;
   let lowStockCount = 0;
 
+  const showZeroSizes = includeZero || stockStatus === 'broken_sizes' || stockStatus === 'missing_sizes' || stockStatus === 'out_of_stock';
+
   for (const row of (itemsRes.rows || [])) {
     const stockLevel = Number(row.stock_level || 0);
+    const minStock = Number(row.min_stock_level ?? 5);
     const transit = transitMap.get(Number(row.id)) || { incoming: 0, outgoing: 0 };
     const inTransitQty = transit.incoming;
-    if (!includeZero && stockLevel <= 0 && inTransitQty <= 0) {
+    const allSizes = allSizesMap.get(Number(row.id)) || [];
+
+    if (stockStatus === 'in_stock' && stockLevel <= 0) continue;
+    if (stockStatus === 'in_stock_safe' && stockLevel <= minStock) continue;
+    if ((stockStatus === 'all_low' || stockStatus === 'low_stock_all') && stockLevel > minStock) continue;
+    if ((stockStatus === 'low_stock' || stockStatus === 'low_stock_near') && (stockLevel <= 0 || stockLevel > minStock)) continue;
+    if (stockStatus === 'out_of_stock' && stockLevel > 0) continue;
+    if ((stockStatus === 'broken_sizes' || stockStatus === 'missing_sizes') && (stockLevel <= 0 || !allSizes.some((s) => s.stock_level <= 0))) continue;
+
+    if (!includeZero && stockStatus === 'all' && stockLevel <= 0 && inTransitQty <= 0) {
       continue;
     }
 
     const price = Number(row.price || 0);
     const costPrice = canSeeProfit ? Number(row.cost_price || 0) : null;
-    const minStock = Number(row.min_stock_level ?? 5);
     const totalRetail = Math.round(stockLevel * price * 100) / 100;
     const totalCost = canSeeProfit ? Math.round(stockLevel * costPrice * 100) / 100 : null;
-    const hasBranchRow = row.has_branch_row === true || row.has_branch_row === 1 || !reportBranchId;
-    const isLowStock = hasBranchRow && stockLevel <= minStock;
+    const isLowStock = stockLevel <= minStock;
 
-    const sizesList = sizesMap.get(Number(row.id)) || [];
+    const sizesList = showZeroSizes ? allSizes : allSizes.filter((s) => s.stock_level > 0);
     const sizesSummary = sizesList
       .map((s) => `${s.size_name}${s.color_name ? ` (${s.color_name})` : ''}: ${s.stock_level}`)
       .join(' | ');
@@ -3245,6 +3272,26 @@ async function getInventoryReport(query = {}, user = null) {
     totalRetailValue += totalRetail;
     if (canSeeProfit) totalCostValue += totalCost;
     if (isLowStock) lowStockCount += 1;
+
+    const catKey = String(row.category || '').trim() || 'عام';
+    if (!categoryMap.has(catKey)) {
+      categoryMap.set(catKey, {
+        category: catKey,
+        items_count: 0,
+        total_quantity: 0,
+        total_in_transit: 0,
+        total_retail_value: 0,
+        total_cost_value: canSeeProfit ? 0 : null,
+      });
+    }
+    const catStats = categoryMap.get(catKey);
+    catStats.items_count += 1;
+    catStats.total_quantity += stockLevel;
+    catStats.total_in_transit += inTransitQty;
+    catStats.total_retail_value = Math.round((catStats.total_retail_value + totalRetail) * 100) / 100;
+    if (canSeeProfit) {
+      catStats.total_cost_value = Math.round((catStats.total_cost_value + totalCost) * 100) / 100;
+    }
 
     mappedItems.push({
       ...row,
@@ -3261,9 +3308,37 @@ async function getInventoryReport(query = {}, user = null) {
     });
   }
 
+  const sortKey = String(query.sort || '').toLowerCase().trim();
+  if (sortKey === 'latest') {
+    mappedItems.sort((a, b) => Number(b.id) - Number(a.id));
+  } else if (sortKey === 'oldest') {
+    mappedItems.sort((a, b) => Number(a.id) - Number(b.id));
+  } else if (sortKey === 'price_desc') {
+    mappedItems.sort((a, b) => Number(b.price) - Number(a.price) || Number(b.id) - Number(a.id));
+  } else if (sortKey === 'price_asc') {
+    mappedItems.sort((a, b) => Number(a.price) - Number(b.price) || Number(b.id) - Number(a.id));
+  } else if (sortKey === 'stock_desc') {
+    mappedItems.sort((a, b) => Number(b.stock_level) - Number(a.stock_level) || Number(b.id) - Number(a.id));
+  } else if (sortKey === 'stock_asc') {
+    mappedItems.sort((a, b) => Number(a.stock_level) - Number(b.stock_level) || Number(b.id) - Number(a.id));
+  } else if (sortKey === 'name_desc') {
+    mappedItems.sort((a, b) => String(b.name || '').localeCompare(String(a.name || ''), 'ar'));
+  } else if (sortKey === 'category') {
+    mappedItems.sort((a, b) => {
+      const catCmp = String(a.category || 'عام').localeCompare(String(b.category || 'عام'), 'ar');
+      if (catCmp !== 0) return catCmp;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'ar');
+    });
+  }
+
+  const categoryBreakdown = Array.from(categoryMap.values()).sort((a, b) =>
+    a.category.localeCompare(b.category, 'ar')
+  );
+
   return {
     branch_id: reportBranchId,
     include_zero: includeZero,
+    stock_status: stockStatus,
     summary: {
       total_items: mappedItems.length,
       total_quantity: totalQuantity,
@@ -3272,6 +3347,7 @@ async function getInventoryReport(query = {}, user = null) {
       total_cost_value: canSeeProfit ? Math.round(totalCostValue * 100) / 100 : null,
       low_stock_count: lowStockCount,
     },
+    category_breakdown: categoryBreakdown,
     items: mappedItems,
   };
 }

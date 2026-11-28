@@ -200,10 +200,81 @@ const BASE_PRINT_CSS = `
 
   tfoot tr td {
     font-weight: 900;
-    background-color: #f1f5f9;
-    border-top: 2px solid #0f172a;
-    border-bottom: 2px solid #0f172a;
+    background-color: #e2e8f0;
+    color: #000000;
+    border-top: 2px solid #000000;
+    border-bottom: 2px solid #000000;
     font-size: 9pt;
+  }
+
+  /* Stocktake Print Enhancements (Size Sub-rows, Category Headers, Handwritten Boxes) */
+  table.stocktake-table th,
+  table.stocktake-table td {
+    border: 1px solid #475569;
+    padding: 5px 7px;
+    font-size: 8.5pt;
+  }
+
+  table.stocktake-table.compact th,
+  table.stocktake-table.compact td {
+    padding: 3.5px 4px;
+    font-size: 7.5pt;
+  }
+
+  tr.cat-group-header td {
+    background-color: #1e293b !important;
+    color: #ffffff !important;
+    font-weight: 900;
+    font-size: 9.5pt;
+    padding: 6px 10px;
+    border: 1px solid #0f172a;
+  }
+
+  tr.cat-subtotal-row td {
+    background-color: #e2e8f0 !important;
+    color: #0f172a !important;
+    font-weight: 900;
+    border-top: 1.5px solid #0f172a;
+    border-bottom: 2px solid #0f172a;
+  }
+
+  tr.size-subrow td {
+    background-color: #f8fafc !important;
+    color: #334155;
+    font-size: 8pt;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-bottom: 1px dashed #cbd5e1;
+  }
+
+  table.stocktake-table.compact tr.size-subrow td {
+    font-size: 7pt;
+    padding: 2.5px 4px;
+  }
+
+  .write-in-cell {
+    background-color: #ffffff !important;
+    min-width: 52px;
+    text-align: center;
+    color: #64748b;
+    font-weight: 700;
+  }
+
+  .sign-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+    margin-top: 18px;
+    page-break-inside: avoid;
+  }
+
+  .sign-box {
+    border: 1px dashed #64748b;
+    border-radius: 6px;
+    padding: 10px 12px 24px 12px;
+    font-size: 8.5pt;
+    font-weight: 800;
+    color: #0f172a;
   }
 
   .footer {
@@ -264,6 +335,15 @@ function wrapHtml(title, bodyContent, options = {}) {
   ${bodyContent}
 </body>
 </html>`;
+}
+
+function escapePdfHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function formatCompactNumber(amount, showDashIfZero = false) {
@@ -1601,6 +1681,9 @@ function generateSummaryPdfHtml(summaryData, options = {}) {
 function generateInventoryPdfHtml(inventoryData, options = {}) {
   const branchName = options.branchName || 'كل الفروع';
   const cairoTime = formatCairoDateTime();
+  const isAdmin = options.isAdmin !== undefined
+    ? Boolean(options.isAdmin)
+    : (options.user ? options.user.role === 'admin' : true);
 
   const items = Array.isArray(inventoryData.items) ? inventoryData.items : [];
   const summary = inventoryData.summary || {};
@@ -1609,47 +1692,187 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
   let totalInTransit = 0;
   let totalRetail = 0;
   let totalCost = 0;
-  const canSeeCost = summary.total_cost_value !== null && summary.total_cost_value !== undefined;
+  const canSeeCost = Boolean(
+    isAdmin && summary.total_cost_value !== null && summary.total_cost_value !== undefined
+  );
   const colCount = canSeeCost ? 11 : 10;
 
-  const rowsHtml = items.map((item) => {
+  const fallbackCatMap = new Map();
+  items.forEach((item) => {
     const qty = Number(item.stock_level || 0);
     const inTransit = Number(item.in_transit_qty || 0);
     const price = Number(item.price || 0);
     const cost = canSeeCost && item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
     const retailVal = qty * price;
     const costVal = cost !== null ? qty * cost : null;
-
     totalQty += qty;
     totalInTransit += inTransit;
     totalRetail += retailVal;
     if (costVal !== null) totalCost += costVal;
 
-    return `
+    const catKey = String(item.category || '').trim() || 'عام';
+    if (!fallbackCatMap.has(catKey)) {
+      fallbackCatMap.set(catKey, {
+        category: catKey,
+        items_count: 0,
+        total_quantity: 0,
+        total_in_transit: 0,
+        total_retail_value: 0,
+        total_cost_value: canSeeCost ? 0 : null,
+      });
+    }
+    const cEntry = fallbackCatMap.get(catKey);
+    cEntry.items_count += 1;
+    cEntry.total_quantity += qty;
+    cEntry.total_in_transit += inTransit;
+    cEntry.total_retail_value += retailVal;
+    if (canSeeCost && costVal !== null) cEntry.total_cost_value += costVal;
+  });
+
+  const categoryBreakdown = (Array.isArray(inventoryData.category_breakdown) && inventoryData.category_breakdown.length > 0)
+    ? inventoryData.category_breakdown
+    : Array.from(fallbackCatMap.values()).sort((a, b) => a.category.localeCompare(b.category, 'ar'));
+
+  const categorySummaryRows = categoryBreakdown.map((c) => `
+    <tr>
+      <td class="font-bold">${escapePdfHtml(c.category)}</td>
+      <td class="center font-mono font-bold">${Number(c.items_count || 0).toLocaleString('en-US')}</td>
+      <td class="center font-mono font-black">${Number(c.total_quantity || 0).toLocaleString('en-US')} قطعة</td>
+      <td class="center font-mono text-amber-700">${Number(c.total_in_transit || 0) > 0 ? Number(c.total_in_transit).toLocaleString('en-US') : '-'}</td>
+      <td class="num font-bold">${formatMoney(c.total_retail_value || 0)}</td>
+      ${canSeeCost ? `<td class="num font-bold">${formatMoney(c.total_cost_value || 0)}</td>` : ''}
+    </tr>
+  `).join('');
+
+  const genderLabel = (g) => {
+    const v = String(g || '').toLowerCase().trim();
+    if (v === 'women' || v === 'حريمي') return 'حريمي';
+    if (v === 'both' || v === 'مشترك' || v === 'كلاهما') return 'مشترك';
+    return 'رجالي';
+  };
+
+  const renderProductAndSizes = (item, displayIndex) => {
+    const qty = Number(item.stock_level || 0);
+    const inTransit = Number(item.in_transit_qty || 0);
+    const price = Number(item.price || 0);
+    const cost = canSeeCost && item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price || 0) : null;
+    const retailVal = qty * price;
+    const sizes = Array.isArray(item.sizes_breakdown) ? item.sizes_breakdown : [];
+
+    const metaBits = [item.color, item.size_cut, item.supplier_name ? `مورد: ${item.supplier_name}` : '']
+      .filter(Boolean)
+      .map(escapePdfHtml)
+      .join(' | ');
+
+    const mainRow = `
       <tr>
-        <td class="center font-bold">#${item.id}</td>
-        <td class="font-bold">${item.name}</td>
-        <td class="center">${item.barcode ? `#${item.barcode}` : '-'}</td>
-        <td class="center">${item.category || 'عام'}</td>
-        <td class="center" style="font-size: 9pt;">${item.sizes_summary || '-'}</td>
-        <td class="center font-bold">${qty}</td>
-        <td class="center font-bold text-amber-700">${inTransit > 0 ? inTransit : '-'}</td>
+        <td class="center font-mono">${displayIndex}</td>
+        <td class="center font-mono" style="font-size: 7.5pt;">
+          <div>#${item.id}</div>
+          ${item.barcode ? `<div style="color: #475569;">${escapePdfHtml(item.barcode)}</div>` : ''}
+        </td>
+        <td>
+          <div class="font-bold">${escapePdfHtml(item.name)}</div>
+          ${metaBits ? `<div style="font-size: 7.5pt; color: #475569;">${metaBits}</div>` : ''}
+        </td>
+        <td class="center" style="font-size: 7.5pt;">
+          <div>${escapePdfHtml(item.category || 'عام')}</div>
+          <div style="color: #475569;">${genderLabel(item.gender)}</div>
+        </td>
+        <td class="center font-black">
+          <span>${qty}</span>
+          ${inTransit > 0 ? `<div style="font-size: 7pt; color: #b45309;">+${inTransit} بالطريق</div>` : ''}
+        </td>
         <td class="num">${formatMoney(price)}</td>
         ${canSeeCost ? `<td class="num">${cost !== null ? formatMoney(cost) : '-'}</td>` : ''}
         <td class="num font-bold">${formatMoney(retailVal)}</td>
-        <td class="center">${item.is_low_stock ? '<span style="color: #e11d48; font-weight: bold;">منخفض</span>' : '<span style="color: #15803d;">متوفر</span>'}</td>
+        <td class="write-in-cell"></td>
+        <td class="write-in-cell"></td>
+        <td class="center" style="font-size: 7.5pt;">${item.is_low_stock ? '<span style="color: #be123c; font-weight: 900;">منخفض</span>' : '<span style="color: #15803d; font-weight: 700;">متوفر</span>'}</td>
       </tr>
     `;
-  }).join('');
+
+    if (sizes.length === 0) return mainRow;
+
+    const sizeRows = sizes.map((sz) => `
+      <tr class="size-subrow">
+        <td></td>
+        <td class="center font-mono">${sz.barcode ? `#${escapePdfHtml(sz.barcode)}` : ''}</td>
+        <td colspan="2">
+          ↳ مقاس: <strong>${escapePdfHtml(sz.size_name || '-')}</strong>${sz.color_name ? ` (${escapePdfHtml(sz.color_name)})` : ''}
+        </td>
+        <td class="center font-mono"><strong>${Number(sz.stock_level || 0)}</strong> قطعة</td>
+        <td colspan="${canSeeCost ? 3 : 2}"></td>
+        <td class="write-in-cell"></td>
+        <td class="write-in-cell"></td>
+        <td></td>
+      </tr>
+    `).join('');
+
+    return mainRow + sizeRows;
+  };
+
+  let rowsHtml = '';
+  const disableGrouping = Boolean(options.disableGrouping);
+  if (!disableGrouping && items.length > 0) {
+    const groupsMap = new Map();
+    items.forEach((it) => {
+      const cat = String(it.category || '').trim() || 'عام';
+      if (!groupsMap.has(cat)) groupsMap.set(cat, []);
+      groupsMap.get(cat).push(it);
+    });
+    const sortedCats = Array.from(groupsMap.keys()).sort((a, b) => a.localeCompare(b, 'ar'));
+    let runningIdx = 1;
+    rowsHtml = sortedCats.map((cat) => {
+      const catItems = groupsMap.get(cat);
+      let catQty = 0;
+      let catTransit = 0;
+      let catRetail = 0;
+      let catCost = 0;
+      const bodyRows = catItems.map((it) => {
+        const q = Number(it.stock_level || 0);
+        catQty += q;
+        catTransit += Number(it.in_transit_qty || 0);
+        catRetail += q * Number(it.price || 0);
+        if (canSeeCost && it.cost_price !== null && it.cost_price !== undefined) {
+          catCost += q * Number(it.cost_price || 0);
+        }
+        return renderProductAndSizes(it, runningIdx++);
+      }).join('');
+
+      const groupHeader = `
+        <tr class="cat-group-header">
+          <td colspan="${colCount}">التصنيف: ${escapePdfHtml(cat)} (${catItems.length} صنف — ${catQty.toLocaleString('en-US')} قطعة)</td>
+        </tr>
+      `;
+      const groupSubtotal = `
+        <tr class="cat-subtotal-row">
+          <td colspan="4">إجمالي تصنيف: ${escapePdfHtml(cat)} (${catItems.length} صنف)</td>
+          <td class="center font-mono">${catQty}${catTransit > 0 ? ` (+${catTransit})` : ''}</td>
+          <td></td>
+          ${canSeeCost ? `<td class="num">${formatMoney(catCost)}</td>` : ''}
+          <td class="num">${formatMoney(catRetail)}</td>
+          <td class="write-in-cell"></td>
+          <td class="write-in-cell"></td>
+          <td></td>
+        </tr>
+      `;
+      return groupHeader + bodyRows + groupSubtotal;
+    }).join('');
+  } else {
+    rowsHtml = items.map((item, idx) => renderProductAndSizes(item, idx + 1)).join('');
+  }
+
+  const subtitleText = escapePdfHtml(options.subtitle || options.period || 'كشف جرد تفصيلي بالمقاسات والأرصدة والتوتالات للطباعة');
 
   const bodyContent = `
     <div class="header">
       <div class="title-area">
-        <h1>تقرير جرد وتقييم المخزون</h1>
-        <div class="subtitle">بيان رصيد البضاعة بالمخازن وتقييمها المالي</div>
+        <h1>كشف جرد وتقييم المخزون</h1>
+        <div class="subtitle">${subtitleText}</div>
       </div>
       <div class="meta-badge">
-        <div><strong>الفرع / النطاق:</strong> ${branchName}</div>
+        <div><strong>الفرع / النطاق:</strong> ${escapePdfHtml(branchName)}</div>
         <div><strong>تاريخ الاستخراج:</strong> ${cairoTime}</div>
       </div>
     </div>
@@ -1657,11 +1880,11 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-title">إجمالي الأصناف</div>
-        <div class="kpi-value">${Number(summary.total_items || items.length).toLocaleString('en-US')}</div>
+        <div class="kpi-value">${Number(summary.total_items ?? items.length).toLocaleString('en-US')}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-title">إجمالي كميات القطع</div>
-        <div class="kpi-value">${Number(summary.total_quantity || totalQty).toLocaleString('en-US')} قطعة</div>
+        <div class="kpi-value">${Number(summary.total_quantity ?? totalQty).toLocaleString('en-US')} قطعة</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-title">بضاعة بالطريق</div>
@@ -1669,7 +1892,7 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
       </div>
       <div class="kpi-card highlight">
         <div class="kpi-title">القيمة بسعر البيع</div>
-        <div class="kpi-value text-emerald-600">${formatMoney(summary.total_retail_value || totalRetail)}</div>
+        <div class="kpi-value text-emerald-600">${formatMoney(summary.total_retail_value ?? totalRetail)}</div>
       </div>
       ${canSeeCost ? `
         <div class="kpi-card">
@@ -1684,19 +1907,49 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
       `}
     </div>
 
-    <table>
+    ${categoryBreakdown.length > 0 ? `
+      <h2 style="font-size: 10.5pt; margin: 10px 0 6px 0; color: #0f172a;">1. ملخص الجرد حسب التصنيف</h2>
+      <table class="stocktake-table compact" style="margin-bottom: 14px;">
+        <thead>
+          <tr>
+            <th>التصنيف</th>
+            <th class="center" style="width: 14%;">عدد الأصناف</th>
+            <th class="center" style="width: 16%;">إجمالي القطع</th>
+            <th class="center" style="width: 12%;">بالطريق</th>
+            <th class="num" style="width: 18%;">إجمالي قيمة البيع</th>
+            ${canSeeCost ? '<th class="num" style="width: 18%;">إجمالي قيمة التكلفة</th>' : ''}
+          </tr>
+        </thead>
+        <tbody>
+          ${categorySummaryRows}
+        </tbody>
+        <tfoot>
+          <tr>
+            <td>الإجمالي العام للتصنيفات</td>
+            <td class="center font-mono">${items.length.toLocaleString('en-US')}</td>
+            <td class="center font-mono">${totalQty.toLocaleString('en-US')} قطعة</td>
+            <td class="center font-mono">${totalInTransit.toLocaleString('en-US')}</td>
+            <td class="num">${formatMoney(summary.total_retail_value ?? totalRetail)}</td>
+            ${canSeeCost ? `<td class="num">${formatMoney(summary.total_cost_value ?? totalCost)}</td>` : ''}
+          </tr>
+        </tfoot>
+      </table>
+    ` : ''}
+
+    <h2 style="font-size: 10.5pt; margin: 10px 0 6px 0; color: #0f172a;">2. كشف الجرد التفصيلي والمقاسات</h2>
+    <table class="stocktake-table">
       <thead>
         <tr>
-          <th class="center" style="width: 7%;">الكود</th>
-          <th style="width: 21%;">اسم المنتج</th>
-          <th class="center" style="width: 11%;">الباركود</th>
-          <th class="center" style="width: 10%;">القسم</th>
-          <th class="center" style="width: 13%;">تفصيل المقاسات</th>
-          <th class="center" style="width: 7%;">الرصيد</th>
-          <th class="center" style="width: 7%;">بالطريق</th>
-          <th class="num" style="width: 9%;">سعر البيع</th>
-          ${canSeeCost ? '<th class="num" style="width: 9%;">سعر التكلفة</th>' : ''}
-          <th class="num" style="width: 11%;">إجمالي البيع</th>
+          <th class="center" style="width: 4%;">#</th>
+          <th class="center" style="width: 9%;">الكود</th>
+          <th style="width: 22%;">اسم المنتج والبيانات</th>
+          <th class="center" style="width: 9%;">التصنيف</th>
+          <th class="center" style="width: 8%;">الرصيد</th>
+          <th class="num" style="width: 8%;">سعر البيع</th>
+          ${canSeeCost ? '<th class="num" style="width: 8%;">سعر التكلفة</th>' : ''}
+          <th class="num" style="width: 10%;">إجمالي البيع</th>
+          <th class="center" style="width: 8%;">الجرد الفعلي</th>
+          <th class="center" style="width: 7%;">الفرق</th>
           <th class="center" style="width: 7%;">الحالة</th>
         </tr>
       </thead>
@@ -1705,24 +1958,31 @@ function generateInventoryPdfHtml(inventoryData, options = {}) {
       </tbody>
       <tfoot>
         <tr>
-          <td colspan="5" class="font-bold">الإجمالي العام</td>
-          <td class="center font-bold">${totalQty}</td>
-          <td class="center font-bold text-amber-700">${totalInTransit}</td>
+          <td colspan="4" class="font-bold">الإجمالي العام (${items.length} صنف)</td>
+          <td class="center font-bold">${totalQty}${totalInTransit > 0 ? ` (+${totalInTransit})` : ''}</td>
           <td></td>
-          ${canSeeCost ? `<td class="num font-bold text-indigo-700">${formatMoney(summary.total_cost_value ?? totalCost)}</td>` : ''}
-          <td class="num font-bold text-emerald-700">${formatMoney(totalRetail)}</td>
+          ${canSeeCost ? `<td class="num font-bold">${formatMoney(summary.total_cost_value ?? totalCost)}</td>` : ''}
+          <td class="num font-bold">${formatMoney(summary.total_retail_value ?? totalRetail)}</td>
+          <td class="write-in-cell"></td>
+          <td class="write-in-cell"></td>
           <td></td>
         </tr>
       </tfoot>
     </table>
 
+    <div class="sign-grid">
+      <div class="sign-box">توقيع مسؤول الفرع / أمين المخزن:</div>
+      <div class="sign-box">توقيع لجنة الجرد الفعلي:</div>
+      <div class="sign-box">اعتماد المراجعة والإدارة:</div>
+    </div>
+
     <div class="footer">
       <div>تقرير جرد المخزون - نظام الوزير للمبيعات والتأجير</div>
-      <div>تقرير رسمي صادر من النظام الآلي</div>
+      <div>وثيقة جرد رسمية صالحة للطباعة والمطابقة</div>
     </div>
   `;
 
-  return wrapHtml('تقرير جرد وتقييم المخزون', bodyContent);
+  return wrapHtml('كشف جرد وتقييم المخزون', bodyContent);
 }
 
 
@@ -2490,10 +2750,17 @@ function generateSupplierStatementPdfHtml(statementData, options = {}) {
 function generateBranchMatrixPdfHtml(matrixData, options = {}) {
   const branchName = options.branchName || 'كافة الفروع والمخزن';
   const cairoTime = formatCairoDateTime();
+  const isAdmin = options.isAdmin !== undefined
+    ? Boolean(options.isAdmin)
+    : (options.user ? options.user.role === 'admin' : true);
+  const canSeeCost = Boolean(isAdmin);
+
   const rows = matrixData?.items || matrixData?.rows || (Array.isArray(matrixData) ? matrixData : []);
   const branches = Array.isArray(matrixData?.branches) && matrixData.branches.length > 0
     ? matrixData.branches
     : (Array.isArray(matrixData?.allBranches) ? matrixData.allBranches : []);
+  const summary = matrixData?.summary || {};
+  const branchSummaries = Array.isArray(matrixData?.branchSummaries) ? matrixData.branchSummaries : [];
 
   const genderLabel = (g) => {
     const val = String(g || '').toLowerCase().trim();
@@ -2503,73 +2770,192 @@ function generateBranchMatrixPdfHtml(matrixData, options = {}) {
     return g || '-';
   };
 
+  const branchColCount = branches.length > 0 ? branches.length : 2;
+  const totalColSpan = 9 + branchColCount + (canSeeCost ? 1 : 0);
+  const compactCls = branchColCount >= 4 ? 'compact' : '';
+
   const branchHeadersHtml = branches.length > 0
-    ? branches.map((b) => `<th class="center">${b.name || `فرع #${b.id}`}</th>`).join('')
+    ? branches.map((b) => `<th class="center">${escapePdfHtml(b.name || `فرع #${b.id}`)}</th>`).join('')
     : `<th class="center">المخزن الرئيسي</th><th class="center">الفروع</th>`;
 
-  const totalColSpan = 7 + (branches.length > 0 ? branches.length : 2);
+  const branchTotals = {};
+  branches.forEach((b) => { branchTotals[String(b.id)] = 0; });
+  let fallbackMainTotal = 0;
+  let fallbackBranchTotal = 0;
+  let grandTotalStock = 0;
+  let grandRetailValue = 0;
+  let grandCostValue = 0;
 
   const tableRows = rows.map((r, idx) => {
+    let rowTotal = 0;
     const branchCells = branches.length > 0
       ? branches.map((b) => {
-          const qty = Number(r.branch_stocks?.[b.id] ?? r.branch_stocks?.[String(b.id)] ?? 0);
+          const bKey = String(b.id);
+          const qty = Number(r.branch_stocks?.[b.id] ?? r.branch_stocks?.[bKey] ?? 0);
+          branchTotals[bKey] = (branchTotals[bKey] || 0) + qty;
+          rowTotal += qty;
           const colorCls = b.is_main_warehouse || b.id === 1 ? 'text-indigo-700' : 'text-emerald-700';
           return `<td class="center font-bold ${colorCls}">${qty}</td>`;
         }).join('')
-      : `<td class="center font-bold text-indigo-700">${r.main_stock ?? r.warehouse_stock ?? 0}</td>
-         <td class="center font-bold text-emerald-700">${r.branch_stock ?? r.raml_stock ?? 0}</td>`;
+      : (() => {
+          const m = Number(r.main_stock ?? r.warehouse_stock ?? 0);
+          const br = Number(r.branch_stock ?? r.raml_stock ?? 0);
+          fallbackMainTotal += m;
+          fallbackBranchTotal += br;
+          rowTotal = m + br;
+          return `<td class="center font-bold text-indigo-700">${m}</td><td class="center font-bold text-emerald-700">${br}</td>`;
+        })();
 
-    const computedTotal = r.total_stock ?? (branches.length > 0
-      ? branches.reduce((s, b) => s + Number(r.branch_stocks?.[b.id] ?? r.branch_stocks?.[String(b.id)] ?? 0), 0)
-      : (Number(r.main_stock ?? 0) + Number(r.branch_stock ?? 0)));
+    const computedTotal = r.total_stock !== undefined && r.total_stock !== null
+      ? Number(r.total_stock)
+      : rowTotal;
+    const price = Number(r.price ?? r.sale_price ?? 0);
+    const cost = canSeeCost && r.cost_price !== null && r.cost_price !== undefined ? Number(r.cost_price || 0) : null;
 
-    return `
-    <tr>
-      <td class="center font-mono">${idx + 1}</td>
-      <td class="font-bold text-right">${r.name || '-'}</td>
-      <td class="center font-mono">${r.barcode || '-'}</td>
-      <td class="center">${r.category || '-'}</td>
-      <td class="center font-mono">${genderLabel(r.gender_category || r.gender)}</td>
-      ${branchCells}
-      <td class="center font-black bg-slate-100">${computedTotal}</td>
-      <td class="num">${formatMoney(r.price ?? r.sale_price ?? 0)}</td>
-    </tr>
-  `;
+    grandTotalStock += computedTotal;
+    grandRetailValue += computedTotal * price;
+    if (cost !== null) grandCostValue += computedTotal * cost;
+
+    const metaBits = [r.color, r.size_cut, r.barcode ? `باركود: ${r.barcode}` : '']
+      .filter(Boolean)
+      .map(escapePdfHtml)
+      .join(' | ');
+
+    const mainRow = `
+      <tr>
+        <td class="center font-mono">${idx + 1}</td>
+        <td class="center font-mono">#${r.id ?? '-'}</td>
+        <td class="text-right">
+          <div class="font-bold">${escapePdfHtml(r.name || '-')}</div>
+          ${metaBits ? `<div style="font-size: 7pt; color: #475569;">${metaBits}</div>` : ''}
+        </td>
+        <td class="center">${escapePdfHtml(genderLabel(r.gender_category || r.gender))}</td>
+        <td class="center">${escapePdfHtml(r.category || '-')}</td>
+        ${branchCells}
+        <td class="center font-black" style="background: #f1f5f9;">${computedTotal}</td>
+        <td class="num">${formatMoney(price)}</td>
+        ${canSeeCost ? `<td class="num">${cost !== null ? formatMoney(cost) : '-'}</td>` : ''}
+        <td class="write-in-cell"></td>
+        <td class="write-in-cell"></td>
+      </tr>
+    `;
+
+    const sizes = Array.isArray(r.sizes) ? r.sizes : [];
+    if (sizes.length === 0) return mainRow;
+
+    const sizeRows = sizes.map((sz) => {
+      const szBranchCells = branches.length > 0
+        ? branches.map((b) => {
+            const szQty = Number(sz.branch_stocks?.[b.id] ?? sz.branch_stocks?.[String(b.id)] ?? 0);
+            return `<td class="center font-mono">${szQty}</td>`;
+          }).join('')
+        : `<td class="center font-mono">-</td><td class="center font-mono">-</td>`;
+
+      return `
+        <tr class="size-subrow">
+          <td></td>
+          <td colspan="4">↳ مقاس: <strong>${escapePdfHtml(sz.size_name || '-')}</strong>${sz.color_name ? ` (${escapePdfHtml(sz.color_name)})` : ''}</td>
+          ${szBranchCells}
+          <td class="center font-mono font-bold">${Number(sz.total_stock || 0)}</td>
+          <td></td>
+          ${canSeeCost ? '<td></td>' : ''}
+          <td class="write-in-cell"></td>
+          <td class="write-in-cell"></td>
+        </tr>
+      `;
+    }).join('');
+
+    return mainRow + sizeRows;
   }).join('');
+
+  const branchTotalCells = branches.length > 0
+    ? branches.map((b) => `<td class="center font-black">${Number(branchTotals[String(b.id)] || 0).toLocaleString('en-US')}</td>`).join('')
+    : `<td class="center font-black">${fallbackMainTotal.toLocaleString('en-US')}</td><td class="center font-black">${fallbackBranchTotal.toLocaleString('en-US')}</td>`;
+
+  const branchSummaryBadges = branchSummaries.length > 0
+    ? branchSummaries.map((bs) => `
+        <span style="display:inline-block; padding:4px 9px; margin:2px 0 2px 6px; border:1px solid #cbd5e1; border-radius:6px; background:#f8fafc; font-size:8pt; font-weight:700;">
+          ${escapePdfHtml(bs.branch_name)}: <strong style="color:#0f172a;">${Number(bs.total_stock || 0).toLocaleString('en-US')} قطعة</strong> (${Number(bs.active_items_count || 0)} صنف)
+        </span>
+      `).join('')
+    : '';
+
+  const subtitleText = escapePdfHtml(options.subtitle || 'توزيع المخزون بالمقاسات والأرصدة بين المخزن الرئيسي والفروع');
 
   const bodyContent = `
     <div class="header">
       <div class="title-area">
-        <h1>تقرير أرصدة البضائع الموزعة بالفروع والمخزن الرئيسي</h1>
-        <div class="subtitle">توزيع المخزون بين المخزن المركزي والفروع التشغيلية</div>
+        <h1>تقرير جرد أرصدة الفروع والمخزن الرئيسي</h1>
+        <div class="subtitle">${subtitleText}</div>
       </div>
       <div class="meta-badge">
-        <div>النطاق: <strong>${branchName}</strong></div>
+        <div>النطاق: <strong>${escapePdfHtml(branchName)}</strong></div>
         <div>تاريخ الاستخراج: ${cairoTime}</div>
       </div>
     </div>
 
-    <table>
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-title">إجمالي الأصناف</div>
+        <div class="kpi-value">${Number(summary.total_products ?? rows.length).toLocaleString('en-US')}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-title">رصيد المخزن الرئيسي</div>
+        <div class="kpi-value text-indigo-700">${Number(summary.main_warehouse_stock ?? fallbackMainTotal).toLocaleString('en-US')} قطعة</div>
+      </div>
+      <div class="kpi-card highlight">
+        <div class="kpi-title">إجمالي قطع الشركة</div>
+        <div class="kpi-value">${Number(summary.total_company_stock ?? grandTotalStock).toLocaleString('en-US')} قطعة</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-title">إجمالي قيمة البيع</div>
+        <div class="kpi-value text-emerald-700">${formatMoney(summary.total_retail_value ?? grandRetailValue)}</div>
+      </div>
+    </div>
+
+    ${branchSummaryBadges ? `<div style="margin-bottom: 10px;">${branchSummaryBadges}</div>` : ''}
+
+    <table class="stocktake-table ${compactCls}">
       <thead>
         <tr>
-          <th class="center" style="width: 4%;">#</th>
-          <th style="width: 22%;">اسم الصنف</th>
-          <th class="center" style="width: 12%;">الباركود</th>
-          <th class="center" style="width: 11%;">القسم</th>
-          <th class="center" style="width: 8%;">النوع</th>
+          <th class="center" style="width: 3%;">#</th>
+          <th class="center" style="width: 5%;">الكود</th>
+          <th style="width: 19%;">اسم الصنف والبيانات</th>
+          <th class="center" style="width: 6%;">القسم</th>
+          <th class="center" style="width: 8%;">التصنيف</th>
           ${branchHeadersHtml}
-          <th class="center" style="width: 8%;">إجمالي الرصيد</th>
-          <th class="center" style="width: 9%;">سعر البيع</th>
+          <th class="center">إجمالي الشركة</th>
+          <th class="num">سعر البيع</th>
+          ${canSeeCost ? '<th class="num">سعر التكلفة</th>' : ''}
+          <th class="center" style="width: 7%;">الجرد الفعلي</th>
+          <th class="center" style="width: 6%;">الفرق</th>
         </tr>
       </thead>
       <tbody>
         ${tableRows || `<tr><td colspan="${totalColSpan}" class="center">لا تتوفر أصناف مسجلة</td></tr>`}
       </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="5" class="font-black">الإجمالي العام (${rows.length} صنف)</td>
+          ${branchTotalCells}
+          <td class="center font-black">${grandTotalStock.toLocaleString('en-US')}</td>
+          <td class="num font-bold">${formatMoney(grandRetailValue)}</td>
+          ${canSeeCost ? `<td class="num font-bold">${formatMoney(grandCostValue)}</td>` : ''}
+          <td class="write-in-cell"></td>
+          <td class="write-in-cell"></td>
+        </tr>
+      </tfoot>
     </table>
+
+    <div class="sign-grid">
+      <div class="sign-box">مسؤول المخزن الرئيسي:</div>
+      <div class="sign-box">مراجع جرد الفروع:</div>
+      <div class="sign-box">اعتماد الإدارة:</div>
+    </div>
 
     <div class="footer">
       <div>تقرير مصفوفة أرصدة الفروع - نظام الوزير</div>
-      <div>تقرير رسمي معتمد</div>
+      <div>وثيقة جرد رسمية معتمدة</div>
     </div>
   `;
 
@@ -2584,21 +2970,24 @@ function generateTransferLogsPdfHtml(transferData, options = {}) {
   const period = options.period || 'كافة الفترات';
   const cairoTime = formatCairoDateTime();
   const logs = transferData?.items || transferData?.logs || transferData?.rows || (Array.isArray(transferData) ? transferData : []);
+  let totalQty = 0;
 
   const tableRows = logs.map((log, idx) => {
     const dt = log.transfer_date || log.created_at;
+    const qty = Number(log.quantity || 0);
+    totalQty += qty;
     return `
     <tr>
       <td class="center font-mono">${idx + 1}</td>
       <td class="center font-mono">${dt ? String(dt).slice(0, 16).replace('T', ' ') : '-'}</td>
-      <td class="center font-mono font-bold">${log.transfer_code || `#${log.id}`}</td>
-      <td class="center font-bold text-amber-800">${log.from_branch_name || 'المخزن الرئيسي'}</td>
-      <td class="center font-bold text-emerald-800">${log.to_branch_name || 'فرع الرمل'}</td>
-      <td class="font-bold text-right">${log.inventory_name || log.product_name || '-'}</td>
-      <td class="center font-mono">${log.inventory_barcode || log.barcode || '-'}</td>
-      <td class="center font-black">${log.quantity || 0}</td>
-      <td class="center">${log.created_by_name || log.user_name || '-'}</td>
-      <td class="text-right">${log.notes || '-'}</td>
+      <td class="center font-mono font-bold">${escapePdfHtml(log.transfer_code || `#${log.id}`)}</td>
+      <td class="center font-bold text-amber-800">${escapePdfHtml(log.from_branch_name || 'المخزن الرئيسي')}</td>
+      <td class="center font-bold text-emerald-800">${escapePdfHtml(log.to_branch_name || 'الفرع')}</td>
+      <td class="font-bold text-right">${escapePdfHtml(log.inventory_name || log.product_name || '-')}</td>
+      <td class="center font-mono">${escapePdfHtml(log.inventory_barcode || log.barcode || '-')}</td>
+      <td class="center font-black">${qty}</td>
+      <td class="center">${escapePdfHtml(log.created_by_name || log.user_name || '-')}</td>
+      <td class="text-right">${escapePdfHtml(log.notes || '-')}</td>
     </tr>
   `;
   }).join('');
@@ -2610,8 +2999,8 @@ function generateTransferLogsPdfHtml(transferData, options = {}) {
         <div class="subtitle">حركة التحويل والتوريد الداخلي بين المخزن الرئيسي ونقاط البيع</div>
       </div>
       <div class="meta-badge">
-        <div>النطاق: <strong>${branchName}</strong></div>
-        <div>الفترة: <strong>${period}</strong></div>
+        <div>النطاق: <strong>${escapePdfHtml(branchName)}</strong></div>
+        <div>الفترة: <strong>${escapePdfHtml(period)}</strong></div>
         <div>تاريخ الاستخراج: ${cairoTime}</div>
       </div>
     </div>
@@ -2634,6 +3023,13 @@ function generateTransferLogsPdfHtml(transferData, options = {}) {
       <tbody>
         ${tableRows || '<tr><td colspan="10" class="center">لا تتوفر سجلات تحويل مسجلة</td></tr>'}
       </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="7" class="font-black">الإجمالي (${logs.length.toLocaleString('en-US')} عملية تحويل)</td>
+          <td class="center font-black">${totalQty.toLocaleString('en-US')}</td>
+          <td colspan="2"></td>
+        </tr>
+      </tfoot>
     </table>
 
     <div class="footer">

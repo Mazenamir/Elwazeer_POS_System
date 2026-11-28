@@ -315,14 +315,25 @@ async function runInventorySuite() {
       sizes: [{ size_name: '48', stock_level: 10, branch_id: 1 }],
     }, adminUser);
 
+    // Default: zero-stock rows are hidden (include_zero defaults to false)
+    const defaultReport = await reportsService.getInventoryReport({
+      branch_id: '2',
+      category: 'FORMAL SUIT',
+    }, adminUser);
+    assert.ok(
+      !defaultReport.items.some(i => Number(i.id) === zeroProd.id),
+      '0-stock item at branch 2 is hidden by default (include_zero=false)'
+    );
+
     const report = await reportsService.getInventoryReport({
       branch_id: '2',
       category: 'FORMAL SUIT',
+      include_zero: 'true',
     }, adminUser);
 
     assert.strictEqual(Number(report.branch_id), 2);
     const itemInBranch2 = report.items.find(i => Number(i.id) === zeroProd.id);
-    assert.ok(itemInBranch2, '0-stock item at branch 2 is included thanks to LEFT JOIN');
+    assert.ok(itemInBranch2, '0-stock item at branch 2 is included when include_zero=true');
     assert.strictEqual(itemInBranch2.stock_level, 0, 'Item stock level at branch 2 is 0');
     assert.strictEqual(itemInBranch2.is_low_stock, true, '0 stock is counted as low stock (0 <= 5)');
 

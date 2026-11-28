@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const {
   setupAutoUpdater,
   stopAutoUpdater,
@@ -218,10 +219,17 @@ ipcMain.handle('export-pdf', async (event, payload) => {
       },
     });
 
+    const tempHtmlPath = path.join(
+      os.tmpdir(),
+      `elwazeer-pdf-${Date.now()}-${Math.random().toString(36).slice(2)}.html`
+    );
+
     try {
-      await printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      fs.writeFileSync(tempHtmlPath, String(html || ''), 'utf8');
+      await printWin.loadFile(tempHtmlPath);
       // Ensure local & web fonts (Cairo font) are fully loaded before capturing PDF
       await printWin.webContents.executeJavaScript('document.fonts ? document.fonts.ready : Promise.resolve()');
+      const isCssLandscape = /@page\s*\{[^}]*size:\s*A4\s+landscape/i.test(String(html || ''));
       const printOptions = {
         printBackground: true,
         preferCSSPageSize: preferCSSPageSize !== false,
@@ -233,7 +241,7 @@ ipcMain.handle('export-pdf', async (event, payload) => {
       if (marginsType !== undefined) {
         printOptions.marginsType = marginsType;
       }
-      if (landscape) {
+      if (landscape || isCssLandscape) {
         printOptions.landscape = true;
       }
 
@@ -241,7 +249,12 @@ ipcMain.handle('export-pdf', async (event, payload) => {
       fs.writeFileSync(filePath, data);
       return { success: true, filePath };
     } finally {
-      printWin.destroy();
+      try {
+        printWin.destroy();
+      } catch {}
+      try {
+        if (fs.existsSync(tempHtmlPath)) fs.unlinkSync(tempHtmlPath);
+      } catch {}
     }
   } catch (err) {
     log(`[EXPORT-PDF ERROR] ${err.message}`);

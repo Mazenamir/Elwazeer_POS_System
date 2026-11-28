@@ -34,7 +34,7 @@ const electronAPI = {
       defaultFileName: payload.defaultFileName ? String(payload.defaultFileName) : undefined,
       dialogTitle: payload.dialogTitle ? String(payload.dialogTitle) : undefined,
       pageSize: payload.pageSize ? String(payload.pageSize) : 'A4',
-      preferCSSPageSize: Boolean(payload.preferCSSPageSize),
+      preferCSSPageSize: payload.preferCSSPageSize !== false,
       marginsType: Number(payload.marginsType) || 1,
       landscape: Boolean(payload.landscape),
     });

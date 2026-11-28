@@ -32,6 +32,39 @@ function parseSyncBool(val) {
   return false;
 }
 
+/**
+ * Parse a strict positive 32-bit integer ID or return null.
+ * Prevents decimal or malformed values from triggering PostgreSQL 22P02 errors.
+ */
+function toPositiveIntOrNull(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') {
+    return Number.isInteger(val) && val > 0 && val <= 2147483647 ? val : null;
+  }
+  const str = String(val).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const parsed = Number.parseInt(str, 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2147483647 ? parsed : null;
+}
+
+function sanitizeAttendanceSyncPayload(opPayload) {
+  if (!opPayload || typeof opPayload !== 'object') return opPayload;
+  const out = { ...opPayload };
+  if (out.late_minutes !== undefined) out.late_minutes = Math.max(0, Math.round(Number(out.late_minutes) || 0));
+  if (out.early_departure_minutes !== undefined) out.early_departure_minutes = Math.max(0, Math.round(Number(out.early_departure_minutes) || 0));
+  if (out.overtime_minutes !== undefined) out.overtime_minutes = Math.max(0, Math.round(Number(out.overtime_minutes) || 0));
+  if (out.total_hours !== undefined) {
+    const hrs = Math.round((Number(out.total_hours) || 0) * 100) / 100;
+    out.total_hours = Number.isFinite(hrs) ? Math.max(0, Math.min(24, hrs)) : 0;
+  }
+  if (out.branch_id !== undefined) out.branch_id = toPositiveIntOrNull(out.branch_id);
+  if (out.employee_id !== undefined) {
+    const validEmpId = toPositiveIntOrNull(out.employee_id);
+    if (validEmpId !== null) out.employee_id = validEmpId;
+  }
+  return out;
+}
+
 // Safe SSL configuration: process.env.NODE_TLS_REJECT_UNAUTHORIZED is not disabled globally
 
 function timeoutError(timeoutMs) {
@@ -256,7 +289,7 @@ function normalizeArabicName(str) {
 }
 
 async function resolveInventoryIdForSync(tx, candidateId, barcode = null, name = null) {
-  const id = Number(candidateId) || null;
+  const id = toPositiveIntOrNull(candidateId);
   const cleanBc = barcode ? String(barcode).trim() : '';
   const cleanName = name ? String(name).trim() : '';
   if (id) {
@@ -409,35 +442,52 @@ async function resolveUserId(tx, candidateUserId) {
 // Safely resolve employee ID against central database;
 // checks ID first, then optional phone/name, and auto-provisions placeholder if needed
 async function resolveEmployeeForSync(tx, candidateEmployeeId, employeeRef = null) {
-  const id = Number(candidateEmployeeId) || null;
+  const id = toPositiveIntOrNull(candidateEmployeeId);
   if (id) {
     try {
+      await tx.query('SAVEPOINT sp_resolve_emp_id');
       const check = await tx.query('SELECT id FROM employees WHERE id = $1 LIMIT 1', [id]);
+      await tx.query('RELEASE SAVEPOINT sp_resolve_emp_id');
       if (check.rows.length) return check.rows[0].id;
-    } catch {}
+    } catch {
+      try { await tx.query('ROLLBACK TO SAVEPOINT sp_resolve_emp_id'); } catch {}
+    }
   }
   if (employeeRef && typeof employeeRef === 'object') {
     if (employeeRef.offline_uuid) {
       try {
-        const byUuid = await tx.query('SELECT id FROM employees WHERE offline_uuid = $1 LIMIT 1', [employeeRef.offline_uuid]);
+        await tx.query('SAVEPOINT sp_resolve_emp_uuid');
+        const byUuid = await tx.query('SELECT id FROM employees WHERE offline_uuid = $1 LIMIT 1', [String(employeeRef.offline_uuid)]);
+        await tx.query('RELEASE SAVEPOINT sp_resolve_emp_uuid');
         if (byUuid.rows.length) return byUuid.rows[0].id;
-      } catch {}
+      } catch {
+        try { await tx.query('ROLLBACK TO SAVEPOINT sp_resolve_emp_uuid'); } catch {}
+      }
     }
     if (employeeRef.phone) {
       try {
-        const byPhone = await tx.query('SELECT id FROM employees WHERE phone = $1 LIMIT 1', [employeeRef.phone]);
+        await tx.query('SAVEPOINT sp_resolve_emp_phone');
+        const byPhone = await tx.query('SELECT id FROM employees WHERE phone = $1 LIMIT 1', [String(employeeRef.phone)]);
+        await tx.query('RELEASE SAVEPOINT sp_resolve_emp_phone');
         if (byPhone.rows.length) return byPhone.rows[0].id;
-      } catch {}
+      } catch {
+        try { await tx.query('ROLLBACK TO SAVEPOINT sp_resolve_emp_phone'); } catch {}
+      }
     }
     if (employeeRef.name) {
       try {
+        await tx.query('SAVEPOINT sp_resolve_emp_name');
         const byName = await tx.query('SELECT id FROM employees WHERE TRIM(name) = $1 LIMIT 1', [String(employeeRef.name).trim()]);
+        await tx.query('RELEASE SAVEPOINT sp_resolve_emp_name');
         if (byName.rows.length) return byName.rows[0].id;
-      } catch {}
+      } catch {
+        try { await tx.query('ROLLBACK TO SAVEPOINT sp_resolve_emp_name'); } catch {}
+      }
     }
   }
   if (id) {
     try {
+      await tx.query('SAVEPOINT sp_resolve_emp_fallback');
       const fallbackName = employeeRef?.name || `موظف فرع #${id}`;
       const ins = await tx.query(
         `INSERT INTO employees (name, position, branch_id, basic_salary, status, join_date)
@@ -445,8 +495,11 @@ async function resolveEmployeeForSync(tx, candidateEmployeeId, employeeRef = nul
          RETURNING id`,
         [fallbackName]
       );
+      await tx.query('RELEASE SAVEPOINT sp_resolve_emp_fallback');
       return ins.rows[0].id;
-    } catch {}
+    } catch {
+      try { await tx.query('ROLLBACK TO SAVEPOINT sp_resolve_emp_fallback'); } catch {}
+    }
   }
   return null;
 }
@@ -500,12 +553,10 @@ async function repairAndReviveDeadLetterOperations() {
         }
         if (op.entity_type === 'attendance') {
           const { normalizeDateStr, normalizeTimeString, computeWorkedHours } = require('../hr/payroll.calculator');
+          p = sanitizeAttendanceSyncPayload(p);
           if (p.date !== undefined) p.date = normalizeDateStr(p.date) || p.date;
           if (p.check_in !== undefined) p.check_in = normalizeTimeString(p.check_in);
           if (p.check_out !== undefined) p.check_out = normalizeTimeString(p.check_out);
-          if (p.late_minutes !== undefined) p.late_minutes = Math.max(0, Math.round(Number(p.late_minutes) || 0));
-          if (p.early_departure_minutes !== undefined) p.early_departure_minutes = Math.max(0, Math.round(Number(p.early_departure_minutes) || 0));
-          if (p.overtime_minutes !== undefined) p.overtime_minutes = Math.max(0, Math.round(Number(p.overtime_minutes) || 0));
           let repairedHours = Math.round((Number(p.total_hours) || 0) * 100) / 100;
           if (p.status === 'absent' || p.status === 'leave') {
             repairedHours = 0;
@@ -513,9 +564,10 @@ async function repairAndReviveDeadLetterOperations() {
             repairedHours = computeWorkedHours(p.check_in, p.check_out);
           }
           p.total_hours = Number.isFinite(repairedHours) ? Math.max(0, Math.min(24, repairedHours)) : 0;
-          if (!p.employee_ref && p.employee_id) {
+          const safeEmpId = toPositiveIntOrNull(p.employee_id);
+          if (!p.employee_ref && safeEmpId) {
             try {
-              const empRef = await db.query('SELECT name, phone, offline_uuid FROM employees WHERE id = $1', [p.employee_id]);
+              const empRef = await db.query('SELECT name, phone, offline_uuid FROM employees WHERE id = $1', [safeEmpId]);
               if (empRef.rows.length) p.employee_ref = empRef.rows[0];
             } catch {}
           }
@@ -726,10 +778,11 @@ async function applyOperation(operation) {
       const cleanNotes = payload.notes ? String(payload.notes) : null;
       const isAbsentOrLeave = cleanStatus === 'absent' || cleanStatus === 'leave' || (cleanNotes && (cleanNotes.includes('غياب') || cleanNotes.includes('إجازة') || cleanNotes.includes('جاز')));
 
-      const lateMinutes = Math.max(0, Math.round(Number(payload.late_minutes) || 0));
-      const earlyDepartureMinutes = Math.max(0, Math.round(Number(payload.early_departure_minutes) || 0));
-      const overtimeMinutes = Math.max(0, Math.round(Number(payload.overtime_minutes) || 0));
-      let totalHours = Math.round((Number(payload.total_hours) || 0) * 100) / 100;
+      const safeAttPayload = sanitizeAttendanceSyncPayload(payload);
+      const lateMinutes = Math.max(0, Math.round(Number(safeAttPayload.late_minutes) || 0));
+      const earlyDepartureMinutes = Math.max(0, Math.round(Number(safeAttPayload.early_departure_minutes) || 0));
+      const overtimeMinutes = Math.max(0, Math.round(Number(safeAttPayload.overtime_minutes) || 0));
+      let totalHours = Math.round((Number(safeAttPayload.total_hours) || 0) * 100) / 100;
       if (isAbsentOrLeave) {
         totalHours = 0;
       } else if (cleanCheckIn && cleanCheckOut) {
@@ -738,11 +791,11 @@ async function applyOperation(operation) {
       if (!Number.isFinite(totalHours) || totalHours < 0) totalHours = 0;
       if (totalHours > 24) totalHours = 24;
 
-      const attBranchId = payload.branch_id || operation.branch_id || null;
+      const attBranchId = toPositiveIntOrNull(safeAttPayload.branch_id) || toPositiveIntOrNull(operation.branch_id);
       await tx.query(
         `INSERT INTO attendance
           (employee_id, date, check_in, check_out, status, notes, total_hours, late_minutes, early_departure_minutes, overtime_minutes, branch_id)
-         VALUES ($1, COALESCE($2::date, CURRENT_DATE), $3::time, $4::time, COALESCE($5, 'present'), $6, COALESCE($7, 0), COALESCE($8, 0), COALESCE($9, 0), COALESCE($10, 0), $11)
+         VALUES ($1::int, COALESCE($2::date, CURRENT_DATE), $3::time, $4::time, COALESCE($5, 'present'), $6, COALESCE($7::numeric, 0), COALESCE($8::int, 0), COALESCE($9::int, 0), COALESCE($10::int, 0), $11::int)
          ON CONFLICT (employee_id, date)
          DO UPDATE SET
            check_in = EXCLUDED.check_in,
@@ -3797,10 +3850,7 @@ async function runSync(requestedLimit = 50) {
       }
 
       if (op.entity_type === 'attendance' && opPayload && typeof opPayload === 'object') {
-        if (opPayload.late_minutes !== undefined) opPayload.late_minutes = Math.round(Number(opPayload.late_minutes) || 0);
-        if (opPayload.early_departure_minutes !== undefined) opPayload.early_departure_minutes = Math.round(Number(opPayload.early_departure_minutes) || 0);
-        if (opPayload.overtime_minutes !== undefined) opPayload.overtime_minutes = Math.round(Number(opPayload.overtime_minutes) || 0);
-        if (opPayload.total_hours !== undefined) opPayload.total_hours = Math.round((Number(opPayload.total_hours) || 0) * 100) / 100;
+        opPayload = sanitizeAttendanceSyncPayload(opPayload);
       }
 
       const response = await fetchWithTimeout(`${config.SYNC_SERVER_URL}/api/sync/apply`, {
@@ -3814,7 +3864,7 @@ async function runSync(requestedLimit = 50) {
           entity_type: op.entity_type,
           action: op.action,
           entity_id: op.entity_id,
-          branch_id: op.branch_id,
+          branch_id: toPositiveIntOrNull(op.branch_id),
           payload: opPayload,
         }),
       });
@@ -3904,10 +3954,7 @@ async function runSync(requestedLimit = 50) {
       }
 
       if (op.entity_type === 'attendance' && opPayload && typeof opPayload === 'object') {
-        if (opPayload.late_minutes !== undefined) opPayload.late_minutes = Math.round(Number(opPayload.late_minutes) || 0);
-        if (opPayload.early_departure_minutes !== undefined) opPayload.early_departure_minutes = Math.round(Number(opPayload.early_departure_minutes) || 0);
-        if (opPayload.overtime_minutes !== undefined) opPayload.overtime_minutes = Math.round(Number(opPayload.overtime_minutes) || 0);
-        if (opPayload.total_hours !== undefined) opPayload.total_hours = Math.round((Number(opPayload.total_hours) || 0) * 100) / 100;
+        opPayload = sanitizeAttendanceSyncPayload(opPayload);
       }
 
       const response = await fetchWithTimeout(`${config.SYNC_SERVER_URL}/api/sync/apply`, {
@@ -3921,7 +3968,7 @@ async function runSync(requestedLimit = 50) {
           entity_type: op.entity_type,
           action: op.action,
           entity_id: null,
-          branch_id: op.branch_id,
+          branch_id: toPositiveIntOrNull(op.branch_id),
           payload: opPayload,
         }),
       });

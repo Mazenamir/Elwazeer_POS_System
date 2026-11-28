@@ -62,6 +62,7 @@ import ProductVariantsCell from '../../components/inventory/ProductVariantsCell'
 import VariantMatrixModal from '../../components/inventory/VariantMatrixModal';
 import SupplierReturnModal from '../../components/suppliers/SupplierReturnModal';
 import ImageLightboxModal from '../../components/modals/ImageLightboxModal';
+import PdfActionModal from '../../components/modals/PdfActionModal';
 
 const CATEGORY_DISPLAY_MAP = {
   'الكل': 'كل التصنيفات',
@@ -599,6 +600,12 @@ total: 0,
   const [supplierCategoryFilter, setSupplierCategoryFilter] = useState('all'); // 'all' | 'رجالي' | 'حريمي' | 'كلاهما'
   const [supplierStats, setSupplierStats] = useState({ totalBalance: 0, menBalance: 0, womenBalance: 0, bothBalance: 0 });
   const [exportingExcel, setExportingExcel] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfActionData, setPdfActionData] = useState(null);
+  const [matrixFilters, setMatrixFilters] = useState({});
+  const handleMatrixFiltersChange = useCallback((nextFilters) => {
+    setMatrixFilters(nextFilters || {});
+  }, []);
   const [supplierPagination, setSupplierPagination] = useState({
     page: 1,
     limit: 100,
@@ -1899,34 +1906,48 @@ total: 0,
     }
   };
 
+  const buildExportParams = (tab = activeTab) => {
+    const params = new URLSearchParams();
+    if (tab === 'inventory') {
+      params.set('type', 'inventory');
+      if (inventoryGenderFilter !== 'all') params.set('gender', inventoryGenderFilter);
+      if (selectedCategory !== 'الكل') params.set('category', selectedCategory);
+      if (productSearch.trim()) params.set('search', productSearch.trim());
+      if (stockStatusFilter !== 'all') params.set('stock_status', stockStatusFilter);
+      if (supplierFilter !== 'all') params.set('supplier_id', supplierFilter);
+      if (sortOrder) params.set('sort', sortOrder);
+      const branchToUse = canSwitchBranchInInventory ? inventoryBranchFilter : activeBranchId;
+      if (branchToUse && branchToUse !== 'all') params.set('branch_id', branchToUse);
+      const shouldIncludeZero = (!branchToUse || branchToUse === 'all') || ['out_of_stock', 'all_low'].includes(stockStatusFilter);
+      if (shouldIncludeZero) params.set('include_zero', 'true');
+    } else if (tab === 'branch_matrix') {
+      params.set('type', 'branch_matrix');
+      const mf = matrixFilters || {};
+      const mBranch = mf.branchFilter !== undefined ? mf.branchFilter : activeBranchId;
+      if (mBranch && mBranch !== 'all') params.set('branch_id', mBranch);
+      if (mf.genderFilter && mf.genderFilter !== 'all') params.set('gender', mf.genderFilter);
+      if (mf.categoryFilter && mf.categoryFilter !== 'الكل') params.set('category', mf.categoryFilter);
+      if (mf.stockStatus && mf.stockStatus !== 'all') params.set('stock_status', mf.stockStatus);
+      if (mf.search && mf.search.trim()) params.set('search', mf.search.trim());
+    } else if (tab === 'transfer_logs') {
+      params.set('type', 'transfer_logs');
+      const branchToUse = canSwitchBranchInInventory ? inventoryBranchFilter : activeBranchId;
+      if (branchToUse && branchToUse !== 'all') params.set('branch_id', branchToUse);
+    } else {
+      params.set('type', 'suppliers');
+      if (supplierCategoryFilter !== 'all') params.set('gender_category', supplierCategoryFilter);
+      if (supplierSearch.trim()) params.set('search', supplierSearch.trim());
+      if (supplierSort) params.set('sort', supplierSort);
+    }
+    return params;
+  };
+
   // Real Excel (.xlsx) Export
   const handleExportRealExcel = async (tab = activeTab) => {
     try {
       setExportingExcel(true);
       toast.info('جاري توليد ملف Excel وتنسيقه... ⏳');
-      const params = new URLSearchParams();
-      if (tab === 'inventory') {
-        params.set('type', 'inventory');
-        if (inventoryGenderFilter !== 'all') params.set('gender', inventoryGenderFilter);
-        if (selectedCategory !== 'الكل') params.set('category', selectedCategory);
-        const branchToUse = canSwitchBranchInInventory ? inventoryBranchFilter : activeBranchId;
-        if (branchToUse && branchToUse !== 'all') params.set('branch_id', branchToUse);
-      } else if (tab === 'branch_matrix') {
-        params.set('type', 'branch_matrix');
-        const branchToUse = activeBranchId;
-        if (branchToUse && branchToUse !== 'all') params.set('branch_id', branchToUse);
-        if (inventoryGenderFilter !== 'all') params.set('gender', inventoryGenderFilter);
-        if (selectedCategory !== 'الكل') params.set('category', selectedCategory);
-      } else if (tab === 'transfer_logs') {
-        params.set('type', 'transfer_logs');
-        const branchToUse = canSwitchBranchInInventory ? inventoryBranchFilter : activeBranchId;
-        if (branchToUse && branchToUse !== 'all') params.set('branch_id', branchToUse);
-      } else {
-        params.set('type', 'suppliers');
-        if (supplierCategoryFilter !== 'all') params.set('gender_category', supplierCategoryFilter);
-        if (supplierSearch.trim()) params.set('search', supplierSearch.trim());
-        if (supplierSort) params.set('sort', supplierSort);
-      }
+      const params = buildExportParams(tab);
 
       const res = await api.get(`/reports/export/excel?${params.toString()}`, {
         responseType: 'blob',
@@ -1943,13 +1964,14 @@ total: 0,
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
+      const dateStr = getCairoDateString();
       const fileName = tab === 'inventory'
-        ? `تقرير-المخزون-${new Date().toISOString().split('T')[0]}.xlsx`
+        ? `تقرير-المخزون-${dateStr}.xlsx`
         : tab === 'branch_matrix'
-          ? `تقرير-أرصدة-الفروع-والمخزن-${new Date().toISOString().split('T')[0]}.xlsx`
+          ? `تقرير-أرصدة-الفروع-والمخزن-${dateStr}.xlsx`
           : tab === 'transfer_logs'
-            ? `سجل-تحويلات-الفروع-${new Date().toISOString().split('T')[0]}.xlsx`
-            : `سجل-الموردين-${new Date().toISOString().split('T')[0]}.xlsx`;
+            ? `سجل-تحويلات-الفروع-${dateStr}.xlsx`
+            : `سجل-الموردين-${dateStr}.xlsx`;
       link.download = fileName;
       link.setAttribute('download', fileName);
       document.body.appendChild(link);
@@ -1983,7 +2005,7 @@ total: 0,
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      const fileName = `كشف-حساب-${supplier.name || 'مورد'}-${new Date().toISOString().split('T')[0]}.xlsx`;
+      const fileName = `كشف-حساب-${supplier.name || 'مورد'}-${getCairoDateString()}.xlsx`;
       link.download = fileName;
       link.setAttribute('download', fileName);
       document.body.appendChild(link);
@@ -1998,20 +2020,50 @@ total: 0,
     }
   };
 
-  // PDF / Print Report
-  const handlePrintPDF = (tab = activeTab) => {
+  // Full Server-Generated Stocktake / Matrix / Ledger PDF Export & Direct Print
+  const handlePrintPDF = async (tab = activeTab) => {
     try {
-      if (tab === 'suppliers') {
-        printElement('suppliers-print-area', 'سجل الموردين والحسابات', { isA4: true });
-      } else if (tab === 'branch_matrix') {
-        printElement('branch-matrix-print-area', 'تقرير أرصدة الفروع والمخزن الرئيسي', { isA4: true, orientation: 'landscape' });
-      } else if (tab === 'transfer_logs') {
-        printElement('transfer-logs-print-area', 'سجل وحالات التحويلات بين الفروع', { isA4: true });
-      } else {
-        printElement('inventory-print-area', 'تقرير جرد المخزون والأصناف', { isA4: true });
+      setExportingPdf(true);
+      const params = buildExportParams(tab);
+      const res = await api.get(`/reports/export/pdf-html?${params.toString()}`);
+      const html = typeof res === 'string' ? res : (res?.data || res);
+      if (!html || typeof html !== 'string' || !html.trim()) {
+        throw new Error('لم يتم استلام محتوى التقرير من الخادم');
       }
+
+      const dateStr = getCairoDateString();
+      const metaMap = {
+        inventory: {
+          title: 'كشف جرد وتقييم المخزون',
+          subtitle: 'كشف كامل بالأصناف والمقاسات وخانات الجرد اليدوي وإجمالي التصنيفات',
+          defaultFileName: `جرد-المخزون-${dateStr}.pdf`,
+          orientation: 'portrait',
+        },
+        branch_matrix: {
+          title: 'تقرير جرد أرصدة الفروع والمخزن الرئيسي',
+          subtitle: 'مصفوفة كاملة لجميع الأصناف والمقاسات موزعة على الفروع بالتوتالات',
+          defaultFileName: `جرد-أرصدة-الفروع-${dateStr}.pdf`,
+          orientation: 'landscape',
+        },
+        transfer_logs: {
+          title: 'سجل تحويلات البضائع بين الفروع',
+          subtitle: 'جميع حركات التحويل بين المخزن الرئيسي والفروع',
+          defaultFileName: `سجل-التحويلات-${dateStr}.pdf`,
+          orientation: 'landscape',
+        },
+        suppliers: {
+          title: 'سجل وكشوف حسابات الموردين',
+          subtitle: 'تقرير شامل بأرصدة وحسابات الموردين المستحقة',
+          defaultFileName: `سجل-الموردين-${dateStr}.pdf`,
+          orientation: 'landscape',
+        },
+      };
+      const meta = metaMap[tab] || metaMap.inventory;
+      setPdfActionData({ html, ...meta });
     } catch (err) {
-      toast.error('فشل فتح أمر الطباعة / PDF');
+      toast.error(err?.message || 'فشل تجهيز تقرير PDF من الخادم');
+    } finally {
+      setExportingPdf(false);
     }
   };
 
@@ -2284,6 +2336,7 @@ total: 0,
             size="sm"
             icon={Download}
             isLoading={exportingExcel}
+            disabled={exportingExcel || exportingPdf}
             onClick={() => handleExportRealExcel(activeTab)}
             className="whitespace-nowrap font-black text-xs !px-2.5 sm:!px-3.5"
           >
@@ -2294,6 +2347,8 @@ total: 0,
             variant="outline"
             size="sm"
             icon={Printer}
+            isLoading={exportingPdf}
+            disabled={exportingExcel || exportingPdf}
             onClick={() => handlePrintPDF(activeTab)}
             className="whitespace-nowrap font-black text-xs !px-2.5 sm:!px-3.5"
           >
@@ -3667,7 +3722,10 @@ total: 0,
       )}
 
       {activeTab === 'branch_matrix' && canAccessMatrix && (
-        <BranchStockMatrix isAdmin={isAdmin || hasFullBranchAccess} />
+        <BranchStockMatrix
+          isAdmin={isAdmin || hasFullBranchAccess}
+          onFiltersChange={handleMatrixFiltersChange}
+        />
       )}
 
       {activeTab === 'transfer_logs' && canAccessTransfers && (
@@ -5436,6 +5494,13 @@ total: 0,
         items={lightboxState.items}
         initialIndex={lightboxState.index}
         onClose={() => setLightboxState((prev) => ({ ...prev, open: false }))}
+      />
+
+      {/* PDF PRINT OR SAVE MODAL */}
+      <PdfActionModal
+        isOpen={Boolean(pdfActionData)}
+        onClose={() => setPdfActionData(null)}
+        pdfData={pdfActionData}
       />
     </div>
   );

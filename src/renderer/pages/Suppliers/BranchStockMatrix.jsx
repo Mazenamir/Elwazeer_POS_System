@@ -42,7 +42,7 @@ const CATEGORY_DISPLAY_MAP = {
   'أخرى': 'بدون تصنيف / أخرى',
 };
 
-export default function BranchStockMatrix({ isAdmin = false }) {
+export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = null }) {
   const { activeBranchId, branches: contextBranches } = useBranch();
 
   const [loading, setLoading] = useState(true);
@@ -164,6 +164,18 @@ export default function BranchStockMatrix({ isAdmin = false }) {
     window.addEventListener('elwazeer:sync-completed', handleSyncCompleted);
     return () => window.removeEventListener('elwazeer:sync-completed', handleSyncCompleted);
   }, [fetchMatrix, fetchCategories, branchFilter]);
+
+  useEffect(() => {
+    if (typeof onFiltersChange === 'function') {
+      onFiltersChange({
+        branchFilter,
+        genderFilter,
+        categoryFilter,
+        stockStatus,
+        search: debouncedSearch,
+      });
+    }
+  }, [onFiltersChange, branchFilter, genderFilter, categoryFilter, stockStatus, debouncedSearch]);
 
   const toggleExpand = (id) => {
     setExpandedItems((prev) => ({

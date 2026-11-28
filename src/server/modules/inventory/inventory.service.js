@@ -3423,7 +3423,9 @@ async function getBranchMatrix(query = {}, user = null) {
   const summaryParams = selectedBranchId ? [...params, selectedBranchId] : [...params];
 
   const page = Math.max(1, parseInt(query.page, 10) || 1);
-  const limit = query.limit === 'all' || parseInt(query.limit, 10) > 1000 ? 10000 : Math.max(10, parseInt(query.limit, 10) || 50);
+  const limit = (query.limit === 'all' || query.all === 'true' || parseInt(query.limit, 10) > 1000)
+    ? 100000
+    : Math.max(10, parseInt(query.limit, 10) || 50);
   const offset = (page - 1) * limit;
 
   const productsQuery = `
@@ -3433,7 +3435,7 @@ async function getBranchMatrix(query = {}, user = null) {
       COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id), 0)::int as total_stock
     FROM inventory i
     ${whereClause}
-    ORDER BY i.id DESC
+    ORDER BY COALESCE(NULLIF(TRIM(i.category), ''), 'عام') ASC, i.name ASC, i.id DESC
     LIMIT ${limit} OFFSET ${offset}
   `;
 
@@ -3480,29 +3482,37 @@ async function getBranchMatrix(query = {}, user = null) {
   const sizesByInv = new Map();
 
   if (itemIds.length > 0) {
-    const idPlaceholders = itemIds.map((_, idx) => `$${idx + 1}`).join(', ');
-    const [ibRowsRes, szRowsRes] = await Promise.all([
-      db.query(
-        `SELECT inventory_id, branch_id, stock_level FROM inventory_branches WHERE inventory_id IN (${idPlaceholders})`,
-        itemIds
-      ),
-      db.query(
-        `SELECT inventory_id, size_name, COALESCE(color_name, '') as color_name, COALESCE(branch_id, 1) as branch_id, COALESCE(stock_level, 0) as stock_level
-         FROM inventory_sizes
-         WHERE inventory_id IN (${idPlaceholders})
-         ORDER BY size_name ASC, color_name ASC`,
-        itemIds
-      ),
-    ]);
+    const CHUNK_SIZE = 450;
+    const ibRowsAll = [];
+    const szRowsAll = [];
+    for (let start = 0; start < itemIds.length; start += CHUNK_SIZE) {
+      const chunk = itemIds.slice(start, start + CHUNK_SIZE);
+      const idPlaceholders = chunk.map((_, idx) => `$${idx + 1}`).join(', ');
+      const [ibRowsRes, szRowsRes] = await Promise.all([
+        db.query(
+          `SELECT inventory_id, branch_id, stock_level FROM inventory_branches WHERE inventory_id IN (${idPlaceholders})`,
+          chunk
+        ),
+        db.query(
+          `SELECT inventory_id, size_name, COALESCE(color_name, '') as color_name, COALESCE(branch_id, 1) as branch_id, COALESCE(stock_level, 0) as stock_level
+           FROM inventory_sizes
+           WHERE inventory_id IN (${idPlaceholders})
+           ORDER BY size_name ASC, color_name ASC`,
+          chunk
+        ),
+      ]);
+      ibRowsAll.push(...(ibRowsRes.rows || []));
+      szRowsAll.push(...(szRowsRes.rows || []));
+    }
 
-    for (const ib of (ibRowsRes.rows || [])) {
+    for (const ib of ibRowsAll) {
       const invId = Number(ib.inventory_id);
       if (!branchStocksByInv.has(invId)) branchStocksByInv.set(invId, {});
       branchStocksByInv.get(invId)[String(ib.branch_id)] = Number(ib.stock_level || 0);
     }
 
     const sizeGroupMap = new Map();
-    for (const sz of (szRowsRes.rows || [])) {
+    for (const sz of szRowsAll) {
       const invId = Number(sz.inventory_id);
       const sizeName = String(sz.size_name || '').trim();
       const colorName = String(sz.color_name || '').trim();

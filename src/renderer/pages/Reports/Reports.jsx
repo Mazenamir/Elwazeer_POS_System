@@ -3,6 +3,7 @@ import { Card, CardHeader } from '../../components/ui/Card';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import Modal from '../../components/ui/Modal';
+import PdfActionModal from '../../components/modals/PdfActionModal';
 import Badge from '../../components/ui/Badge';
 import StatCard from '../../components/ui/StatCard';
 import { useAuth } from '../../context/AuthContext';
@@ -316,6 +317,7 @@ export function Reports() {
   const [exportingExcel, setExportingExcel] = useState(false);
   const [exportingDayExcel, setExportingDayExcel] = useState(null);
   const [exportingConsolidated, setExportingConsolidated] = useState(false);
+  const [pdfActionData, setPdfActionData] = useState(null);
   const exportingPdf = exportingPDF;
   const setExportingPdf = setExportingPDF;
 
@@ -1119,27 +1121,16 @@ export function Reports() {
 
       const res = await reportsService.exportPdfHtml(params);
       const htmlContent = typeof res === 'string' ? res : (res?.data || res);
-      const defaultName = `تقرير_المجمع_${bName}_${selectedMonth}.pdf`;
-
-      if (window.electronAPI?.exportPdf) {
-        const result = await window.electronAPI.exportPdf({ html: htmlContent, defaultFileName: defaultName });
-        if (result?.success) {
-          toast({
-            title: 'تم الحفظ',
-            message: 'تم حفظ ملف PDF بنجاح',
-            variant: 'success',
-          });
-          return;
-        } else if (result?.canceled) {
-          return;
-        }
-      }
-
       if (!htmlContent || typeof htmlContent !== 'string' || !htmlContent.trim()) {
         throw new Error('لم يتم استلام محتوى التقرير من الخادم');
       }
-
-      await printHtml(htmlContent, `تقرير_المجمع_${bName}_${selectedMonth}`, { iframeId: 'report-print-frame', isA4: true });
+      setPdfActionData({
+        html: htmlContent,
+        title: `تقرير المجمع الشهري - ${bName}`,
+        subtitle: `الشهر المستهدف: ${selectedMonth}`,
+        defaultFileName: `تقرير_المجمع_${bName}_${selectedMonth}.pdf`,
+        orientation: 'landscape',
+      });
     } catch (err) {
       toast({
         title: 'خطأ',
@@ -1367,27 +1358,19 @@ export function Reports() {
         ? 'الأكثر-مبيعاً'
         : (reportType || 'عام');
 
-      if (window.electronAPI?.exportPdf) {
-        const defaultName = `تقرير-${typeLabel}-${bName}-${getCairoDateString()}.pdf`;
-        const result = await window.electronAPI.exportPdf({ html, defaultFileName: defaultName });
-        if (result?.success) {
-          toast({
-            title: 'تم الحفظ',
-            message: 'تم حفظ ملف PDF بنجاح',
-            variant: 'success',
-          });
-          return;
-        } else if (result?.canceled) {
-          return;
-        }
-      }
-
       if (!html || typeof html !== 'string' || !html.trim()) {
         throw new Error('لم يتم استلام محتوى التقرير من الخادم');
       }
 
-      // Browser fallback: invisible iframe print (never blocked by popup blockers)
-      await printHtml(html, `تقرير-${typeLabel}`, { iframeId: 'report-print-frame' });
+      const isLandscapeReport = /@page\s*\{[^}]*size:\s*A4\s+landscape/i.test(html)
+        || ['branch_matrix', 'transfers', 'transfer_logs', 'suppliers', 'suppliers_ledger', 'ohda', 'salary', 'salary_sheet', 'kpi', 'consolidated', 'master', 'master_sheet', 'monthly_master'].includes(mappedType);
+      setPdfActionData({
+        html,
+        title: `تقرير ${typeLabel} (${bName})`,
+        subtitle: 'كشف تقارير جاهز بصيغة A4 للطباعة المباشرة أو الحفظ',
+        defaultFileName: `تقرير-${typeLabel}-${bName}-${getCairoDateString()}.pdf`,
+        orientation: isLandscapeReport ? 'landscape' : 'portrait',
+      });
     } catch (err) {
       toast({
         title: 'خطأ',
@@ -5055,6 +5038,12 @@ export function Reports() {
           </div>
         </form>
       </Modal>
+
+      <PdfActionModal
+        isOpen={Boolean(pdfActionData)}
+        onClose={() => setPdfActionData(null)}
+        pdfData={pdfActionData}
+      />
     </div>
   );
 }
