@@ -311,7 +311,9 @@ export function ProductBarcodePrintModal({
             key: `${product.id}-${key}-${i}-${Date.now()}`,
             id: product.id,
             name: s.name || product.name || 'منتج بدون اسم',
-            barcode: String(s.barcode || conf?.barcode || barcodeValue).trim(),
+            barcode: product?.is_rental_batch
+              ? String(s.barcode || conf?.barcode || barcodeValue).trim()
+              : barcodeValue,
             color: sizeColor,
             size: s.size_name, // SINGLE SPECIFIC SIZE!
             category: s.category || product.category || '',
