@@ -2161,13 +2161,13 @@ async function applyOperation(operation) {
         const riId = payload.id || operation.entity_id;
         const branchId = operation.branch_id || 1;
         let resolvedRiId = null;
-        if (riId) {
-          const check = await tx.query('SELECT id FROM rental_inventory WHERE id = $1', [riId]);
-          if (check.rows.length) resolvedRiId = check.rows[0].id;
-        }
-        if (!resolvedRiId && payload.barcode) {
+        if (payload.barcode) {
           const byBc = await tx.query('SELECT id FROM rental_inventory WHERE barcode = $1 LIMIT 1', [payload.barcode]);
           if (byBc.rows.length) resolvedRiId = byBc.rows[0].id;
+        }
+        if (!resolvedRiId && riId && (operation.action === 'update' || !payload.barcode)) {
+          const check = await tx.query('SELECT id FROM rental_inventory WHERE id = $1', [riId]);
+          if (check.rows.length) resolvedRiId = check.rows[0].id;
         }
         if (resolvedRiId) {
           await tx.query(

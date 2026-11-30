@@ -576,8 +576,12 @@ total: 0,
   const [rentalSubmitting, setRentalSubmitting] = useState(false);
   const [rentalTransferMode, setRentalTransferMode] = useState('full_suit');
   const [rentalSelectedSize, setRentalSelectedSize] = useState('');
+  const [rentalSelectedColor, setRentalSelectedColor] = useState('');
+  const [rentalSelectedVariantKey, setRentalSelectedVariantKey] = useState('');
   const [rentalPartType, setRentalPartType] = useState('بدلة كاملة');
   const [rentalProductSizes, setRentalProductSizes] = useState([]);
+  const [rentalVariantQtys, setRentalVariantQtys] = useState({});
+  const [rentalLoadingDetails, setRentalLoadingDetails] = useState(false);
 
   // Duplicate Product Modal
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
@@ -1133,6 +1137,47 @@ total: 0,
     setShowProductModal(true);
   };
 
+  // Helper to open ProductBarcodePrintModal for newly created/converted rental pieces
+  const openRentalBatchBarcodeModal = useCallback((createdItems, fallbackMeta = {}, isNew = true) => {
+    const itemsList = (Array.isArray(createdItems) ? createdItems : []).filter(Boolean);
+    if (itemsList.length === 0) return;
+
+    const first = itemsList[0];
+    const hasVariantDimensions = itemsList.length > 1 || Boolean(first.size_cut || first.size);
+    const singleStock = Math.max(1, Number(first.stock_level ?? first.transferred_qty ?? fallbackMeta.stock_level ?? 1) || 1);
+
+    const batchProduct = {
+      id: first.id,
+      name: first.name || fallbackMeta.name || 'قطعة تأجير',
+      category: first.category || fallbackMeta.category || '',
+      color: itemsList.length === 1 ? (first.color || fallbackMeta.color || '') : (fallbackMeta.color || ''),
+      price: Number(first.price ?? first.rental_price ?? fallbackMeta.price ?? 0),
+      rental_price: Number(first.price ?? first.rental_price ?? fallbackMeta.price ?? 0),
+      barcode: first.barcode || '',
+      size_cut: itemsList.length === 1 ? (first.size_cut || '') : '',
+      stock_level: itemsList.length === 1 ? singleStock : undefined,
+      is_rental_batch: true,
+      ...(hasVariantDimensions
+        ? {
+            sizes: itemsList.map((it, idx) => ({
+              id: it.id || `rent-${idx}`,
+              name: it.name || fallbackMeta.name || '',
+              category: it.category || fallbackMeta.category || '',
+              size_name: it.size_cut || it.size || 'موحد',
+              color_name: it.color || fallbackMeta.color || '',
+              stock_level: Math.max(0, Number(it.stock_level ?? it.transferred_qty ?? 1)),
+              barcode: it.barcode || '',
+              price: Number(it.price ?? it.rental_price ?? fallbackMeta.price ?? 0),
+            })),
+          }
+        : {}),
+    };
+
+    setSelectedProductForBarcode(batchProduct);
+    setIsBarcodeNewlyCreated(isNew);
+    setShowBarcodePrintModal(true);
+  }, []);
+
   // Submit Save Product (Create / Update)
   const handleSaveProduct = async (e, directApprovalToken = null, directPassword = null) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -1158,14 +1203,24 @@ total: 0,
       }
     }
 
+    const usedBatchBarcodes = new Set();
     const cleanedSizes = productSizes
       .filter((s) => s.size_name && s.size_name.trim())
-      .map((s) => ({
-        size_name: s.size_name.trim(),
-        color_name: String(s.color_name || '').trim(),
-        stock_level: Math.max(0, Number(s.stock_level) || 0),
-        barcode: String(s.barcode || '').trim() || generate12DigitBarcode(),
-      }));
+      .map((s) => {
+        let bc = String(s.barcode || '').trim();
+        if (!bc || usedBatchBarcodes.has(bc)) {
+          do {
+            bc = generate12DigitBarcode();
+          } while (usedBatchBarcodes.has(bc));
+        }
+        usedBatchBarcodes.add(bc);
+        return {
+          size_name: s.size_name.trim(),
+          color_name: String(s.color_name || '').trim(),
+          stock_level: Math.max(0, Number(s.stock_level) || 0),
+          barcode: bc,
+        };
+      });
 
     if (cleanedSizes.length === 0) {
       toast.error('يرجى تحديد مقاس واحد على الأقل مع إدخال الكمية');
@@ -1214,22 +1269,38 @@ total: 0,
         return;
       }
 
-              if (isRentalProduct) {
+      if (isRentalProduct) {
+        let rentalResponse = null;
         if (editingProduct) {
-          // Convert existing product to rental
-          await api.post('/rental-inventory/transfer-from-sales', {
+          const sizesToTransfer = cleanedSizes
+            .filter((s) => s.stock_level > 0)
+            .map((s) => ({
+              size_name: s.size_name,
+              color_name: s.color_name,
+              quantity: s.stock_level,
+            }));
+          if (sizesToTransfer.length === 0) {
+            toast.error('يرجى إدخال كمية أكبر من صفر لمقاس واحد على الأقل للتحويل لمخزون الإيجار');
+            setProductSubmitting(false);
+            return;
+          }
+          rentalResponse = await api.post('/rental-inventory/transfer-from-sales', {
             inventory_id: editingProduct.id,
             from_branch: targetBranchId,
             to_branch: targetBranchId,
             branch_id: targetBranchId,
             quantity: finalStock || 1,
+            sizes: sizesToTransfer,
             rental_price: Number(pPrice) || 0,
             price: Number(pPrice) || 0,
             deposit: Number(pPrice) ? Math.round(Number(pPrice) * 0.5) : 0,
-            transfer_mode: 'full_suit',
+            transfer_mode: 'sizes_batch',
             gender: finalGender,
+            name: finalName,
+            category: finalCategory,
+            image_url: pImage.trim() || undefined,
           });
-          toast.success('تم تحويل الصنف بالكامل إلى مخزون الإيجار بنجاح! ✨');
+          toast.success(rentalResponse?.message || 'تم تحويل الصنف ومقاساته إلى مخزون الإيجار بنجاح! ✨');
         } else if (selectedImageFile) {
           const formData = new FormData();
           formData.append('image', selectedImageFile);
@@ -1242,9 +1313,10 @@ total: 0,
           formData.append('rental_price', Number(pPrice) || 0);
           formData.append('barcode', pBarcode.trim());
           formData.append('gender', finalGender);
+          formData.append('branch_id', targetBranchId);
           formData.append('stock_level', finalStock);
           formData.append('branch_stocks', JSON.stringify([{ branch_id: targetBranchId, stock_level: finalStock }]));
-          await api.post('/rental-inventory', formData);
+          rentalResponse = await api.post('/rental-inventory', formData);
           toast.success('تمت إضافة المنتج مباشرة لمخزون الإيجار بنجاح! ✨');
         } else {
           const rentalPayload = {
@@ -1258,23 +1330,35 @@ total: 0,
             barcode: pBarcode.trim(),
             image_url: pImage.trim(),
             gender: finalGender,
+            branch_id: targetBranchId,
             stock_level: finalStock,
             branch_stocks: [
               { branch_id: targetBranchId, stock_level: finalStock }
             ]
           };
-          await api.post('/rental-inventory', rentalPayload);
+          rentalResponse = await api.post('/rental-inventory', rentalPayload);
           toast.success('تمت إضافة المنتج مباشرة لمخزون الإيجار بنجاح! ✨');
         }
 
         setShowProductModal(false);
         fetchProducts();
-      lastFetchedSupplierQueryRef.current = '';
-      fetchSuppliers({ force: true });
         fetchDropdownOptions();
         fetchMetadata(activeBranchId);
         lastFetchedSupplierQueryRef.current = '';
         fetchSuppliers({ force: true });
+
+        const createdRentalItems = Array.isArray(rentalResponse?.created_items) && rentalResponse.created_items.length > 0
+          ? rentalResponse.created_items
+          : (rentalResponse?.id ? [rentalResponse] : []);
+        if (createdRentalItems.length > 0) {
+          openRentalBatchBarcodeModal(createdRentalItems, {
+            name: finalName,
+            category: finalCategory,
+            color: finalColor,
+            price: Number(pPrice) || 0,
+            stock_level: finalStock,
+          }, true);
+        }
         return;
       }
 
@@ -1650,12 +1734,53 @@ total: 0,
     }
   };
 
+  const getRentalVariantKey = (s, idx) => (s.id ? `id_${s.id}` : `${s.size_name}___${s.color_name || ''}___${idx}`);
+
+  const initRentalSizesState = useCallback((sizesList) => {
+    const safeList = Array.isArray(sizesList) ? sizesList : [];
+    setRentalProductSizes(safeList);
+    const qtys = {};
+    safeList.forEach((s, idx) => {
+      const avail = Number(s.stock_level || 0);
+      if (avail > 0) {
+        qtys[getRentalVariantKey(s, idx)] = 1;
+      }
+    });
+    setRentalVariantQtys(qtys);
+    const firstAvailIdx = safeList.findIndex((s) => Number(s.stock_level || 0) > 0);
+    const firstRow = firstAvailIdx >= 0 ? safeList[firstAvailIdx] : safeList[0];
+    if (firstRow) {
+      const idx = firstAvailIdx >= 0 ? firstAvailIdx : 0;
+      setRentalSelectedVariantKey(getRentalVariantKey(firstRow, idx));
+      setRentalSelectedSize(firstRow.size_name || '');
+      setRentalSelectedColor(firstRow.color_name || '');
+    } else {
+      setRentalSelectedVariantKey('');
+      setRentalSelectedSize('');
+      setRentalSelectedColor('');
+    }
+  }, []);
+
+  const loadRentalTransferDetails = useCallback(async (productId, branchId) => {
+    if (!productId || !branchId) return;
+    try {
+      setRentalLoadingDetails(true);
+      const data = await api.get(`/inventory/${productId}?branch_id=${branchId}`);
+      if (Array.isArray(data?.sizes)) {
+        initRentalSizesState(data.sizes);
+      }
+    } catch {} finally {
+      setRentalLoadingDetails(false);
+    }
+  }, [initRentalSizesState]);
+
   // Open Transfer to Rental Modal
   const openRentalTransferModal = async (p) => {
     setRentalProduct(p);
     const defaultBranchId = (activeBranchId && activeBranchId !== 'all') ? activeBranchId : (user?.branch_id || branches[0]?.id || 1);
-    setRentalFromBranch(defaultBranchId ? defaultBranchId.toString() : '1');
-    setRentalToBranch(defaultBranchId ? defaultBranchId.toString() : '1');
+    const branchStr = defaultBranchId ? defaultBranchId.toString() : '1';
+    setRentalFromBranch(branchStr);
+    setRentalToBranch(branchStr);
     setRentalQuantity('1');
     setRentalPrice(p.price ? (Number(p.price) * 0.4).toFixed(0) : '200');
     setRentalDeposit(p.price ? (Number(p.price) * 0.5).toFixed(0) : '300');
@@ -1663,24 +1788,47 @@ total: 0,
     setRentalNotes('');
     setRentalTransferMode('full_suit');
     setRentalPartType('بدلة كاملة');
-    setRentalSelectedSize('');
 
-    const pSizes = Array.isArray(p.sizes) ? p.sizes : [];
-    setRentalProductSizes(pSizes);
-    if (pSizes.length > 0) {
-      setRentalSelectedSize(pSizes[0].size_name);
-    }
-
-    try {
-      const data = await api.get(`/inventory/${p.id}?branch_id=${defaultBranchId}`);
-      if (Array.isArray(data?.sizes) && data.sizes.length > 0) {
-        setRentalProductSizes(data.sizes);
-        setRentalSelectedSize(data.sizes[0].size_name);
-      }
-    } catch {}
-
+    initRentalSizesState(Array.isArray(p.sizes) ? p.sizes : []);
     setShowRentalTransferModal(true);
+    loadRentalTransferDetails(p.id, defaultBranchId);
   };
+
+  const handleRentalVariantQtyChange = (key, val, maxAvailable) => {
+    const raw = Number(val);
+    const num = isNaN(raw) ? 0 : Math.max(0, Math.min(maxAvailable, raw));
+    setRentalVariantQtys((prev) => ({
+      ...prev,
+      [key]: num,
+    }));
+  };
+
+  const handleRentalFillOneOfEach = () => {
+    const updated = {};
+    rentalProductSizes.forEach((s, idx) => {
+      const avail = Number(s.stock_level || 0);
+      if (avail > 0) updated[getRentalVariantKey(s, idx)] = 1;
+    });
+    setRentalVariantQtys(updated);
+  };
+
+  const handleRentalFillAllAvailable = () => {
+    const updated = {};
+    rentalProductSizes.forEach((s, idx) => {
+      const avail = Number(s.stock_level || 0);
+      if (avail > 0) updated[getRentalVariantKey(s, idx)] = avail;
+    });
+    setRentalVariantQtys(updated);
+  };
+
+  const totalRentalSelectedQty = useMemo(() => {
+    if (rentalTransferMode === 'full_suit' && rentalProductSizes.length > 0) {
+      return rentalProductSizes.reduce((sum, s, idx) => {
+        return sum + (Number(rentalVariantQtys[getRentalVariantKey(s, idx)] || 0));
+      }, 0);
+    }
+    return Number(rentalQuantity) || 0;
+  }, [rentalTransferMode, rentalProductSizes, rentalVariantQtys, rentalQuantity]);
 
   // Submit Transfer to Rental
   const handleRentalTransferSubmit = async (e) => {
@@ -1691,29 +1839,76 @@ total: 0,
       setRentalSubmitting(true);
       const targetFromBranch = Number(rentalFromBranch || activeBranchId || user?.branch_id || branches[0]?.id || 1);
       const targetToBranch = Number(rentalToBranch || targetFromBranch);
-      const transferQty = Math.max(1, parseInt(rentalQuantity, 10) || 1);
+      const rPrice = Number(rentalPrice) || 0;
 
-      const res = await api.post('/rental-inventory/transfer-from-sales', {
-        inventory_id: rentalProduct.id,
-        from_branch: targetFromBranch,
-        to_branch: targetToBranch,
-        branch_id: targetToBranch,
-        quantity: transferQty,
-        rental_price: Number(rentalPrice) || 0,
-        price: Number(rentalPrice) || 0,
-        deposit: Number(rentalDeposit) || 0,
-        transfer_mode: rentalTransferMode,
-        size: rentalTransferMode !== 'full_suit' ? rentalSelectedSize : null,
-        part_type: rentalPartType,
-        condition: rentalCondition || 'ممتاز',
-        notes: rentalNotes || '',
-      });
+      let payload;
+      if (rentalTransferMode === 'full_suit' && rentalProductSizes.length > 0) {
+        const sizesPayload = rentalProductSizes
+          .map((s, idx) => ({
+            size_name: s.size_name,
+            color_name: s.color_name || rentalProduct.color || '',
+            quantity: Number(rentalVariantQtys[getRentalVariantKey(s, idx)] || 0),
+          }))
+          .filter((s) => s.quantity > 0);
 
-      toast.success(res?.message || `تم تحويل ${transferQty} قطعة إلى مخزون التأجير بنجاح! ✨`);
+        if (sizesPayload.length === 0) {
+          toast.error('يرجى تحديد كمية أكبر من صفر لمقاس واحد على الأقل للتحويل للتأجير');
+          setRentalSubmitting(false);
+          return;
+        }
+
+        const totalQty = sizesPayload.reduce((sum, s) => sum + s.quantity, 0);
+        payload = {
+          inventory_id: rentalProduct.id,
+          from_branch: targetFromBranch,
+          to_branch: targetToBranch,
+          branch_id: targetToBranch,
+          quantity: totalQty,
+          sizes: sizesPayload,
+          rental_price: rPrice,
+          price: rPrice,
+          deposit: Number(rentalDeposit) || 0,
+          transfer_mode: 'sizes_batch',
+          part_type: rentalPartType,
+          condition: rentalCondition || 'ممتاز',
+          notes: rentalNotes || '',
+        };
+      } else {
+        const transferQty = Math.max(1, parseInt(rentalQuantity, 10) || 1);
+        payload = {
+          inventory_id: rentalProduct.id,
+          from_branch: targetFromBranch,
+          to_branch: targetToBranch,
+          branch_id: targetToBranch,
+          quantity: transferQty,
+          rental_price: rPrice,
+          price: rPrice,
+          deposit: Number(rentalDeposit) || 0,
+          transfer_mode: rentalTransferMode,
+          size: rentalTransferMode !== 'full_suit' ? rentalSelectedSize : null,
+          color: rentalTransferMode !== 'full_suit' ? rentalSelectedColor : undefined,
+          part_type: rentalPartType,
+          condition: rentalCondition || 'ممتاز',
+          notes: rentalNotes || '',
+        };
+      }
+
+      const res = await api.post('/rental-inventory/transfer-from-sales', payload);
+
+      toast.success(res?.message || `تم التحويل إلى مخزون التأجير بنجاح! ✨`);
       setShowRentalTransferModal(false);
       fetchProducts();
       lastFetchedSupplierQueryRef.current = '';
       fetchSuppliers({ force: true });
+
+      if (Array.isArray(res?.created_items) && res.created_items.length > 0) {
+        openRentalBatchBarcodeModal(res.created_items, {
+          name: rentalProduct.name,
+          category: rentalProduct.category,
+          color: rentalProduct.color,
+          price: rPrice,
+        }, true);
+      }
     } catch (err) {
       toast.error(err.message || 'فشل تحويل المنتج لمخزون التأجير');
     } finally {
@@ -1732,12 +1927,13 @@ total: 0,
       const stock = Number(product.stock_level ?? product.stock_quantity ?? product.stock ?? 1) || 1;
       const rPrice = product.price ? Math.round(Number(product.price) * 0.4) : 200;
 
-      await api.post('/rental-inventory/transfer-from-sales', {
+      const res = await api.post('/rental-inventory/transfer-from-sales', {
         inventory_id: product.id,
         from_branch: targetBranch,
         to_branch: targetBranch,
         branch_id: targetBranch,
         quantity: stock,
+        transfer_all: true,
         rental_price: rPrice,
         price: rPrice,
         deposit: product.price ? Math.round(Number(product.price) * 0.5) : 300,
@@ -1745,13 +1941,20 @@ total: 0,
         gender: product.gender || 'both',
       });
 
-      toast.success(`تم تحويل الصنف "${product.name}" بنجاح إلى مخزون الإيجار! 👗✨`);
+      toast.success(res?.message || `تم تحويل الصنف "${product.name}" بنجاح إلى مخزون الإيجار! 👗✨`);
       fetchProducts();
-      lastFetchedSupplierQueryRef.current = '';
-      fetchSuppliers({ force: true });
       fetchMetadata(canSwitchBranchInInventory ? inventoryBranchFilter : activeBranchId);
       lastFetchedSupplierQueryRef.current = '';
       fetchSuppliers({ force: true });
+
+      if (Array.isArray(res?.created_items) && res.created_items.length > 0) {
+        openRentalBatchBarcodeModal(res.created_items, {
+          name: product.name,
+          category: product.category,
+          color: product.color,
+          price: rPrice,
+        }, true);
+      }
     } catch (err) {
       toast.error(err.message || 'فشل تحويل المنتج لمخزون الإيجار');
     }
@@ -3769,7 +3972,7 @@ total: 0,
                 </span>
                 <p className="text-[11px] font-bold text-purple-700 mt-0.5">
                   {isRentalProduct
-                    ? '✨ مفعل: سيتم إدراج هذا الصنف ومقاساته مباشرة في مخزون قسم التأجير والحجوزات'
+                    ? '✨ مفعل: سيتم إدراج كل مقاس كقطعة تأجير مستقلة بباركود خاص وبكميته المحددة فقط، ثم فتح نافذة طباعة الباركود المجمعة'
                     : 'صندوق غير مفعل: يتم حفظ الصنف في مخزون البيع العادي'}
                 </p>
               </div>
@@ -4025,10 +4228,14 @@ total: 0,
             {/* BARCODE */}
             <div className="space-y-1 sm:col-span-1">
               <Input
-                label="الباركود الموحد للصنف (Barcode)"
+                label={isRentalProduct ? "باركود افتراضي (اختياري لقطعة واحدة)" : "الباركود الموحد للصنف (Barcode)"}
                 value={pBarcode}
                 onChange={(e) => setPBarcode(e.target.value)}
-                placeholder="امسح أو اترك فارغاً للإنشاء التلقائي (نفس الباركود لكل المقاسات)"
+                placeholder={
+                  isRentalProduct
+                    ? "يتم توليد باركود مستقل تلقائياً لكل مقاس في الإيجار لمنع تداخل الحجوزات"
+                    : "امسح أو اترك فارغاً للإنشاء التلقائي (نفس الباركود لكل المقاسات)"
+                }
               />
               {pBarcode.trim() && products.some((p) => p.barcode && p.barcode.trim().toLowerCase() === pBarcode.trim().toLowerCase() && p.id !== editingProduct?.id) && (
                 <p className="text-[11px] text-rose-700 bg-rose-50 px-2.5 py-1 rounded-lg mt-1 border border-rose-200 font-semibold flex items-center gap-1">
@@ -4341,19 +4548,29 @@ total: 0,
           {/* Specific Size Selection (if specific_size or part_piece) */}
           {rentalTransferMode !== 'full_suit' && (
             <div className="space-y-1.5">
-              <label className="text-xs font-bold text-slate-700">المقاس المراد نقله *</label>
+              <label htmlFor="rental-specific-size-select" className="text-xs font-bold text-slate-700">المقاس المراد نقله *</label>
               {rentalProductSizes.length > 0 ? (
                 <select
-                  value={rentalSelectedSize}
-                  onChange={(e) => setRentalSelectedSize(e.target.value)}
+                  id="rental-specific-size-select"
+                  value={rentalSelectedVariantKey}
+                  onChange={(e) => {
+                    const key = e.target.value;
+                    setRentalSelectedVariantKey(key);
+                    const matched = rentalProductSizes.find((s, idx) => getRentalVariantKey(s, idx) === key);
+                    setRentalSelectedSize(matched?.size_name || '');
+                    setRentalSelectedColor(matched?.color_name || '');
+                  }}
                   className="w-full bg-white border-2 border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600"
                   required
                 >
-                  {rentalProductSizes.map((s, idx) => (
-                    <option key={idx} value={s.size_name}>
-                      مقاس: {s.size_name} {s.color_name ? `(${s.color_name})` : ''} - المتوفر: {s.stock_level ?? 0} قطعة
-                    </option>
-                  ))}
+                  {rentalProductSizes.map((s, idx) => {
+                    const key = getRentalVariantKey(s, idx);
+                    return (
+                      <option key={key} value={key}>
+                        مقاس: {s.size_name} {s.color_name ? `(${s.color_name})` : ''} - المتوفر: {s.stock_level ?? 0} قطعة
+                      </option>
+                    );
+                  })}
                 </select>
               ) : (
                 <Input
@@ -4366,13 +4583,84 @@ total: 0,
               )}
             </div>
           )}
+
+          {/* Per-Size Quantity Selection for full_suit mode */}
+          {rentalTransferMode === 'full_suit' && rentalProductSizes.length > 0 && (
+            <div className="space-y-2 p-3 bg-slate-50 border border-slate-200 rounded-2xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-black text-slate-800">
+                  كمية كل مقاس للتحويل للتأجير (إجمالي: {totalRentalSelectedQty} قطعة)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleRentalFillOneOfEach}
+                    className="px-2 py-1 text-[11px] font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg border border-indigo-200 cursor-pointer"
+                  >
+                    +1 من كل مقاس
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRentalFillAllAvailable}
+                    className="px-2 py-1 text-[11px] font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg border border-emerald-200 cursor-pointer"
+                  >
+                    كل المتاح
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRentalVariantQtys({})}
+                    className="px-2 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-200 rounded-lg border border-slate-200 cursor-pointer"
+                  >
+                    تصفير
+                  </button>
+                </div>
+              </div>
+              {rentalLoadingDetails ? (
+                <div className="py-3 text-center text-xs font-bold text-slate-400">جاري تحديث أرصدة المقاسات...</div>
+              ) : (
+                <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white rounded-xl border border-slate-200">
+                  {rentalProductSizes.map((s, idx) => {
+                    const key = getRentalVariantKey(s, idx);
+                    const avail = Number(s.stock_level || 0);
+                    const val = rentalVariantQtys[key] ?? 0;
+                    return (
+                      <div key={key} className="flex items-center justify-between px-3 py-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="font-black text-slate-900 px-2 py-0.5 bg-slate-100 rounded-md">{s.size_name}</span>
+                          {s.color_name && <span className="font-bold text-slate-500">({s.color_name})</span>}
+                          <span className="text-[11px] font-bold text-slate-400">متاح: {avail}</span>
+                        </div>
+                        <input
+                          type="number"
+                          min="0"
+                          max={avail}
+                          disabled={avail <= 0}
+                          value={val}
+                          aria-label={`كمية مقاس ${s.size_name} ${s.color_name || ''}`}
+                          onChange={(e) => handleRentalVariantQtyChange(key, e.target.value, avail)}
+                          className="w-16 text-center bg-slate-50 border border-slate-300 rounded-lg py-1 text-xs font-black text-slate-900 disabled:opacity-40"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {branches && branches.length > 1 && (
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-slate-700">من فرع</label>
                 <select
                   value={rentalFromBranch}
-                  onChange={(e) => setRentalFromBranch(e.target.value)}
+                  onChange={(e) => {
+                    const nextFrom = e.target.value;
+                    setRentalFromBranch(nextFrom);
+                    if (rentalProduct?.id) {
+                      loadRentalTransferDetails(rentalProduct.id, nextFrom);
+                    }
+                  }}
                   disabled={!canSwitchBranchInInventory}
                   className="w-full bg-white border-2 border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600 disabled:bg-slate-100"
                 >
@@ -4398,15 +4686,17 @@ total: 0,
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Input
-              label="الكمية المراد تحويلها للتأجير *"
-              type="number"
-              min="1"
-              required
-              value={rentalQuantity}
-              onChange={(e) => setRentalQuantity(e.target.value)}
-              placeholder="1"
-            />
+            {!(rentalTransferMode === 'full_suit' && rentalProductSizes.length > 0) && (
+              <Input
+                label="الكمية المراد تحويلها للتأجير *"
+                type="number"
+                min="1"
+                required
+                value={rentalQuantity}
+                onChange={(e) => setRentalQuantity(e.target.value)}
+                placeholder="1"
+              />
+            )}
             <Input
               label="سعر التأجير لليوم/الحجز (ج.م) *"
               type="number"

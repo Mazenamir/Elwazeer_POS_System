@@ -40,6 +40,7 @@ export function ProductBarcodePrintModal({
   branchLogo,
   branchId,
   isNewlyCreated = false,
+  defaultCopiesToStock = false,
   title,
 }) {
   const toastCtx = useToast();
@@ -120,27 +121,34 @@ export function ProductBarcodePrintModal({
   const [simulatorQueue, setSimulatorQueue] = useState([]);
 
   // Initialize or reset settings when product opens
+  const useStockAsDefaultCount = Boolean(defaultCopiesToStock || product?.is_rental_batch);
+
   useEffect(() => {
     if (isOpen && product) {
       setDiscountPrice('');
       if (hasMultipleSizes) {
+        const hasAnyPositiveStock = availableSizes.some((s) => Number(s.stock_level || 0) > 0);
         const initial = {};
         availableSizes.forEach((s) => {
           const key = s.variantKey || s.id || s.size_name;
+          const stockQty = Math.max(0, Number(s.stock_level || 0));
+          const shouldSelect = useStockAsDefaultCount && hasAnyPositiveStock ? stockQty > 0 : true;
+          const defaultCount = useStockAsDefaultCount ? Math.max(1, stockQty || 1) : 1;
           initial[key] = {
-            selected: true,
-            count: 1,
+            selected: shouldSelect,
+            count: defaultCount,
             size_name: s.size_name,
             color_name: s.color_name || product.color || '',
-            stock: s.stock_level || 0,
+            stock: stockQty,
           };
         });
         setSizeSettings(initial);
       } else {
-        setGeneralCount(1);
+        const singleStock = Math.max(1, Number(product.stock_level ?? product.stock ?? 1) || 1);
+        setGeneralCount(useStockAsDefaultCount ? singleStock : 1);
       }
     }
-  }, [isOpen, product, hasMultipleSizes, availableSizes]);
+  }, [isOpen, product, hasMultipleSizes, availableSizes, useStockAsDefaultCount]);
 
   // Toggle single size checkbox
   const toggleSizeSelect = (key) => {
@@ -285,19 +293,31 @@ export function ProductBarcodePrintModal({
         const conf = sizeSettings[key];
         const copies = Math.max(1, Number(conf?.count) || 1);
         const sizeColor = conf?.color_name || s.color_name || product.color || '';
+        const itemBasePrice =
+          s.price !== undefined && s.price !== null
+            ? Number(s.price)
+            : s.rental_price !== undefined && s.rental_price !== null
+            ? Number(s.rental_price)
+            : basePrice;
+        const itemHasDiscount =
+          discountPrice &&
+          Number(discountPrice) > 0 &&
+          Number(discountPrice) < itemBasePrice;
+        const itemFinalDiscount = itemHasDiscount ? Number(discountPrice) : null;
+        const itemEffectivePrice = itemHasDiscount ? Number(discountPrice) : itemBasePrice;
 
         for (let i = 0; i < copies; i++) {
           queue.push({
             key: `${product.id}-${key}-${i}-${Date.now()}`,
             id: product.id,
-            name: product.name || 'منتج بدون اسم',
+            name: s.name || product.name || 'منتج بدون اسم',
             barcode: String(s.barcode || conf?.barcode || barcodeValue).trim(),
             color: sizeColor,
             size: s.size_name, // SINGLE SPECIFIC SIZE!
-            category: product.category || '',
-            originalPrice: basePrice,
-            discountPrice: finalDiscountPrice,
-            price: effectivePrice,
+            category: s.category || product.category || '',
+            originalPrice: itemBasePrice,
+            discountPrice: itemFinalDiscount,
+            price: itemEffectivePrice,
           });
         }
       });
@@ -362,6 +382,10 @@ export function ProductBarcodePrintModal({
   if (!isOpen || !product) return null;
 
   const currentPrice = Number(product.price ?? product.rental_price ?? 0);
+  const distinctBarcodes = new Set(availableSizes.map((s) => s.barcode).filter(Boolean));
+  const hasIndependentSizeBarcodes = distinctBarcodes.size > 1 || Boolean(product?.is_rental_batch && availableSizes.length > 1);
+  const distinctBatchNames = new Set(availableSizes.map((s) => s.name).filter(Boolean));
+  const isMixedModelBatch = distinctBatchNames.size > 1;
 
   return (
     <Modal
@@ -398,9 +422,9 @@ export function ProductBarcodePrintModal({
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <span className="text-base font-black text-slate-900">
-                {product.name}
+                {isMixedModelBatch ? `طباعة مجمعة (${availableSizes.length} قطعة تأجير)` : product.name}
               </span>
-              {product.category && (
+              {!isMixedModelBatch && product.category && (
                 <Badge variant="neutral" size="sm">
                   {product.category}
                 </Badge>
@@ -409,13 +433,17 @@ export function ProductBarcodePrintModal({
 
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 font-bold">
               <span className="font-mono bg-white px-2 py-0.5 rounded-lg border border-slate-200 text-indigo-700">
-                باركود: {product.barcode || `#${product.id}`}
+                {hasIndependentSizeBarcodes
+                  ? `باركود مستقل لكل قطعة/مقاس (${availableSizes.length})`
+                  : `باركود: ${product.barcode || `#${product.id}`}`}
               </span>
-              {product.color && <span>اللون: {product.color}</span>}
-              <span>
-                السعر الأساسي:{' '}
-                <strong className="text-slate-900">{currentPrice} ج.م</strong>
-              </span>
+              {!isMixedModelBatch && product.color && <span>اللون: {product.color}</span>}
+              {!isMixedModelBatch && (
+                <span>
+                  السعر الأساسي:{' '}
+                  <strong className="text-slate-900">{currentPrice} ج.م</strong>
+                </span>
+              )}
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-indigo-50/80 border border-indigo-200/60 text-indigo-900 text-[11px] font-bold">
                 <img
                   src={resolvedLogoUrl}
@@ -586,7 +614,12 @@ export function ProductBarcodePrintModal({
                         onChange={() => toggleSizeSelect(key)}
                         className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-600 cursor-pointer"
                       />
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isMixedModelBatch && s.name && (
+                          <span className="text-xs font-black text-slate-800">
+                            {s.name}
+                          </span>
+                        )}
                         <span className="text-sm font-black text-slate-900 px-2 py-0.5 bg-white border border-slate-200 rounded-md">
                           {s.size_name}
                         </span>

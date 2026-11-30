@@ -1,8 +1,11 @@
+const config = require('../src/server/config/env');
 const db = require('../src/server/database/connection');
+const { runBranchSqliteMigrations } = require('../src/server/database/migrator');
 const rentalsService = require('../src/server/modules/rentals/rentals.service');
 const rentalsHelpers = require('../src/server/modules/rentals/rentals.helpers');
 const inventoryHelpers = require('../src/server/modules/inventory/inventory.helpers');
 const inventoryService = require('../src/server/modules/inventory/inventory.service');
+const syncService = require('../src/server/modules/sync/sync.service');
 const { getDatabaseCairoNow } = require('../src/shared/utils/date');
 
 let passedTests = 0;
@@ -23,13 +26,25 @@ async function runTests() {
   console.log('Elwazeer POS: Rentals, Barcodes & Reservations Tests');
   console.log('====================================================\n');
 
+  if (config.IS_BRANCH_MODE && db.sqlite) {
+    await runBranchSqliteMigrations(db.sqlite);
+    const bCount = db.sqlite.prepare('SELECT COUNT(*) as c FROM branches').get();
+    if (!bCount || bCount.c === 0) {
+      db.sqlite.prepare("INSERT INTO branches (id, name, is_main_warehouse, rentals_enabled) VALUES (1, 'الفرع الرئيسي', 1, 1)").run();
+      db.sqlite.prepare("INSERT INTO branches (id, name, is_main_warehouse, rentals_enabled) VALUES (2, 'الفرع الثاني', 0, 1)").run();
+    } else if (bCount.c === 1) {
+      db.sqlite.prepare("INSERT OR IGNORE INTO branches (id, name, is_main_warehouse, rentals_enabled) VALUES (2, 'الفرع الثاني', 0, 1)").run();
+    }
+  }
+
   const cairoNow = await getDatabaseCairoNow(db);
   const todayStr = cairoNow.date;
   console.log(`Current Cairo Date: ${todayStr}\n`);
 
-  // Ensure test branch exists
-  const branchRes = await db.query('SELECT id FROM branches ORDER BY id LIMIT 1');
+  // Ensure test branches exist with rentals enabled
+  const branchRes = await db.query('SELECT id FROM branches WHERE COALESCE(rentals_enabled, TRUE) = TRUE ORDER BY id LIMIT 2');
   const testBranchId = branchRes.rows[0]?.id || 1;
+  const secondaryBranchId = branchRes.rows[1]?.id || testBranchId;
 
   // Ensure test supplier exists
   let supplierId = 1;
@@ -336,9 +351,312 @@ async function runTests() {
   }
 
   // --------------------------------------------------------------------------
+  // TEST SUITE 6: Multi-Size Rental Quantities & Sales-to-Rental Conversion
+  // --------------------------------------------------------------------------
+  console.log('\n>>> TEST SUITE 6: Multi-Size Rental Quantities & Sales-to-Rental Conversion');
+
+  const createdRentalCleanupIds = [];
+  const createdSalesCleanupIds = [];
+
+  // 6.1 Direct multi-size rental creation with summed stock_level=6 and 6 sizes of qty 1 each
+  const patternSizes = ['44', '46', '48', '50', '52', '54'];
+  const multiCreateRes = await rentalsService.createRentalInventory({
+    name: `Suit Pattern Test ${Date.now()}`,
+    category: 'بدل',
+    color: 'أسود',
+    price: 500,
+    rental_price: 500,
+    gender: 'men',
+    branch_id: testBranchId,
+    stock_level: 6,
+    branch_stocks: [{ branch_id: testBranchId, stock_level: 6 }],
+    sizes: patternSizes.map((sz, i) => ({
+      size_name: sz,
+      color_name: 'أسود',
+      stock_level: 1,
+      barcode: `209901${Date.now().toString().slice(-4)}${i}`,
+    })),
+  }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+
+  const createdBatch6 = multiCreateRes?.created_items || [];
+  createdBatch6.forEach((it) => createdRentalCleanupIds.push(it.id));
+  assert(createdBatch6.length === 6, 'createRentalInventory returns all 6 created size items');
+  assert(new Set(createdBatch6.map((it) => it.barcode)).size === 6, 'All 6 rental items receive distinct barcodes');
+
+  let allHaveQtyOne = true;
+  for (const it of createdBatch6) {
+    const rowRes = await db.query(
+      'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+      [it.id, testBranchId]
+    );
+    if (Number(rowRes.rows[0]?.stock_level) !== 1) {
+      allHaveQtyOne = false;
+    }
+  }
+  assert(allHaveQtyOne, 'Each of the 6 rental items has exact stock_level=1 (NOT summed 6) in DB');
+
+  if (config.IS_BRANCH_MODE && db.sqlite) {
+    let allSyncPayloadsQtyOne = true;
+    for (const it of createdBatch6) {
+      const sq = db.sqlite.prepare(
+        "SELECT payload FROM sync_queue WHERE entity_type = 'rental_inventory' AND action = 'create' AND entity_id = ? ORDER BY id DESC LIMIT 1"
+      ).get(it.id);
+      const parsed = sq ? JSON.parse(sq.payload) : null;
+      const syncedBranchQty = Number(parsed?.branch_stocks?.[0]?.stock_level);
+      if (syncedBranchQty !== 1) {
+        allSyncPayloadsQtyOne = false;
+      }
+    }
+    assert(allSyncPayloadsQtyOne, 'Sync queue payload for each of the 6 rental items preserves branch stock_level=1 (NOT 6)');
+  }
+
+  // 6.2 Admin with user.branch_id = testBranchId creating multi-size rental for secondaryBranchId
+  const crossBranchRes = await rentalsService.createRentalInventory({
+    name: `Suit CrossBranch ${Date.now()}`,
+    category: 'بدل',
+    color: 'كحلي',
+    price: 450,
+    branch_id: secondaryBranchId,
+    stock_level: 3,
+    branch_stocks: [{ branch_id: secondaryBranchId, stock_level: 3 }],
+    sizes: [
+      { size_name: '48', color_name: 'كحلي', stock_level: 2 },
+      { size_name: '50', color_name: 'كحلي', stock_level: 1 },
+    ],
+  }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+
+  const crossItems = crossBranchRes?.created_items || [];
+  crossItems.forEach((it) => createdRentalCleanupIds.push(it.id));
+  const item48Stock = await db.query(
+    'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+    [crossItems[0]?.id, secondaryBranchId]
+  );
+  const item50Stock = await db.query(
+    'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+    [crossItems[1]?.id, secondaryBranchId]
+  );
+  assert(
+    crossItems.length === 2 && Number(item48Stock.rows[0]?.stock_level) === 2 && Number(item50Stock.rows[0]?.stock_level) === 1,
+    'Cross-branch admin rental creation writes per-size stocks (2 and 1) on target branch instead of summed 3'
+  );
+
+  // 6.3 Branch-scoped user creating 3 sizes of qty 1 each with summed stock_level=3
+  const scopedRes = await rentalsService.createRentalInventory({
+    name: `Suit Scoped ${Date.now()}`,
+    category: 'بدل',
+    color: 'رمادي',
+    price: 400,
+    stock_level: 3,
+    branch_stocks: [{ branch_id: testBranchId, stock_level: 3 }],
+    sizes: [
+      { size_name: '46', color_name: 'رمادي', stock_level: 1 },
+      { size_name: '48', color_name: 'رمادي', stock_level: 1 },
+      { size_name: '50', color_name: 'رمادي', stock_level: 1 },
+    ],
+  }, { id: 2, username: 'branch_cashier', role: 'branch_user', branch_id: testBranchId });
+
+  const scopedItems = scopedRes?.created_items || [];
+  scopedItems.forEach((it) => createdRentalCleanupIds.push(it.id));
+  let scopedAllOne = scopedItems.length === 3;
+  for (const it of scopedItems) {
+    const r = await db.query(
+      'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+      [it.id, testBranchId]
+    );
+    if (Number(r.rows[0]?.stock_level) !== 1) scopedAllOne = false;
+  }
+  assert(scopedAllOne, 'Branch-scoped multi-size rental creation stores stock_level=1 per size (NOT summed 3)');
+
+  // 6.4 Sales-to-Rental batch conversion (sizes_batch) deducts exact per-size quantities and preserves 1 per size
+  const salesSuit = await inventoryService.createProduct({
+    name: `Sales Suit Convert ${Date.now()}`,
+    category: 'بدل',
+    color: 'أسود',
+    price: 2000,
+    cost_price: 0,
+    supplier_id: supplierId,
+    branch_id: testBranchId,
+    gender: 'men',
+    sizes: patternSizes.map((sz, i) => ({
+      size_name: sz,
+      color_name: 'أسود',
+      stock_level: 5,
+      barcode: `208801${Date.now().toString().slice(-4)}${i}`,
+    })),
+  }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+  createdSalesCleanupIds.push(salesSuit.id);
+
+  const transferBatchRes = await rentalsService.transferFromSales({
+    inventory_id: salesSuit.id,
+    from_branch: testBranchId,
+    to_branch: testBranchId,
+    branch_id: testBranchId,
+    quantity: 6,
+    rental_price: 700,
+    price: 700,
+    transfer_mode: 'sizes_batch',
+    gender: 'men',
+    sizes: patternSizes.map((sz) => ({
+      size_name: sz,
+      color_name: 'أسود',
+      quantity: 1,
+    })),
+  }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+
+  const convertedItems = transferBatchRes?.created_items || [];
+  convertedItems.forEach((it) => createdRentalCleanupIds.push(it.id));
+  assert(convertedItems.length === 6, 'transferFromSales sizes_batch returns all 6 converted rental items');
+  assert(new Set(convertedItems.map((it) => it.barcode)).size === 6, 'Converted rental items each have unique barcodes');
+
+  let convertedRentalQtyOk = convertedItems.length === 6;
+  for (const it of convertedItems) {
+    const r = await db.query(
+      'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+      [it.id, testBranchId]
+    );
+    if (Number(r.rows[0]?.stock_level) !== 1 || Number(it.transferred_qty) !== 1) {
+      convertedRentalQtyOk = false;
+    }
+  }
+  assert(convertedRentalQtyOk, 'Each converted size gets exact rental stock_level=1 (NOT summed 6)');
+
+  const remainingSalesSizes = await db.query(
+    'SELECT size_name, stock_level FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2',
+    [salesSuit.id, testBranchId]
+  );
+  const allSalesRemaining4 = remainingSalesSizes.rows.length === 6 && remainingSalesSizes.rows.every((r) => Number(r.stock_level) === 4);
+  assert(allSalesRemaining4, 'Sales inventory_sizes deducted exactly 1 piece per size (5 -> 4)');
+
+  // 6.5 Quick convert all remaining stock (transfer_all: true) moves exact 4 remaining per size
+  const transferAllRes = await rentalsService.transferFromSales({
+    inventory_id: salesSuit.id,
+    from_branch: testBranchId,
+    to_branch: testBranchId,
+    branch_id: testBranchId,
+    quantity: 24,
+    transfer_all: true,
+    rental_price: 700,
+    price: 700,
+    transfer_mode: 'full_suit',
+  }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+
+  const transferAllItems = transferAllRes?.created_items || [];
+  const allTransferred4 = transferAllItems.length === 6 && transferAllItems.every((it) => Number(it.transferred_qty) === 4);
+  let rentalTotalNow5 = true;
+  for (const it of transferAllItems) {
+    const r = await db.query(
+      'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+      [it.id, testBranchId]
+    );
+    if (Number(r.rows[0]?.stock_level) !== 5) rentalTotalNow5 = false;
+  }
+  const salesAfterAll = await db.query(
+    'SELECT COALESCE(SUM(stock_level), 0) as total FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2',
+    [salesSuit.id, testBranchId]
+  );
+  assert(
+    allTransferred4 && rentalTotalNow5 && Number(salesAfterAll.rows[0]?.total) === 0,
+    'transfer_all moves remaining 4 per size (total rental 5, sales 0)'
+  );
+
+  // 6.6 Insufficient sales stock rejected with HTTP 400
+  let insufficientCaught = false;
+  try {
+    await rentalsService.transferFromSales({
+      inventory_id: salesSuit.id,
+      from_branch: testBranchId,
+      to_branch: testBranchId,
+      transfer_mode: 'sizes_batch',
+      sizes: [{ size_name: '44', color_name: 'أسود', quantity: 1 }],
+    }, { id: 1, username: 'admin', role: 'admin', branch_id: testBranchId });
+  } catch (err) {
+    if (err.statusCode === 400) insufficientCaught = true;
+  }
+  assert(insufficientCaught, 'Rejects transferFromSales when branch sales size stock is 0');
+
+  // --------------------------------------------------------------------------
+  // TEST SUITE 7: Barcode Size Extraction & Sync Create Collision Guard
+  // --------------------------------------------------------------------------
+  console.log('\n>>> TEST SUITE 7: Barcode Extraction & Sync Replay Safety');
+
+  // 7.1 extractProductSizes preserves per-size barcode, name, category, and price
+  let extractOk = false;
+  try {
+    const { extractProductSizes } = await import('../src/renderer/utils/barcodePrint.js');
+    const extracted = extractProductSizes({
+      id: 99,
+      name: 'بدلة تجريبية',
+      category: 'بدل',
+      price: 500,
+      barcode: 'PARENTBC',
+      sizes: [
+        { id: 101, size_name: '44', color_name: 'أسود', stock_level: 1, barcode: 'RENT-44', price: 500 },
+        { id: 102, size_name: '46', color_name: 'أسود', stock_level: 2, barcode: 'RENT-46', price: 550 },
+      ],
+    });
+    extractOk =
+      extracted.length === 2 &&
+      extracted[0].barcode === 'RENT-44' &&
+      extracted[1].barcode === 'RENT-46' &&
+      extracted[1].stock_level === 2 &&
+      extracted[1].price === 550;
+  } catch (err) {
+    console.error('extractProductSizes import failed:', err);
+  }
+  assert(extractOk, 'extractProductSizes preserves per-size barcode, stock_level, and price');
+
+  // 7.2 Sync replay for rental_inventory create matches by barcode, not colliding local id
+  const syncBc = `SYNCBC${Date.now()}`;
+  const collidingId = createdRentalCleanupIds[0];
+  let syncNoHijackOk = false;
+  try {
+    const applyRes = await syncService.applyOperation({
+      operation_uuid: `test-op-${Date.now()}`,
+      entity_type: 'rental_inventory',
+      action: 'create',
+      entity_id: collidingId,
+      branch_id: testBranchId,
+      payload: {
+        id: collidingId,
+        name: 'Synced Independent Piece',
+        category: 'بدل',
+        size_cut: '58',
+        color: 'بيج',
+        barcode: syncBc,
+        price: 600,
+        branch_stocks: [{ branch_id: testBranchId, stock_level: 1 }],
+      },
+    });
+    if (applyRes?.id && Number(applyRes.id) !== Number(collidingId)) {
+      createdRentalCleanupIds.push(applyRes.id);
+      const origCheck = await db.query('SELECT name FROM rental_inventory WHERE id = $1', [collidingId]);
+      const newCheck = await db.query(
+        'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+        [applyRes.id, testBranchId]
+      );
+      syncNoHijackOk =
+        origCheck.rows[0]?.name !== 'Synced Independent Piece' &&
+        Number(newCheck.rows[0]?.stock_level) === 1;
+    }
+  } catch (err) {
+    console.error('Sync applyOperation rental_inventory test failed:', err);
+  }
+  assert(syncNoHijackOk, 'Sync rental_inventory create inserts new barcode row without overwriting unrelated ID');
+
+  // --------------------------------------------------------------------------
   // CLEANUP
   // --------------------------------------------------------------------------
   console.log('\n>>> Cleaning up test records...');
+  for (const rid of [...new Set(createdRentalCleanupIds)].filter(Boolean)) {
+    await db.query('DELETE FROM rental_inventory_branches WHERE rental_inventory_id = $1', [rid]);
+    await db.query('DELETE FROM rental_inventory WHERE id = $1', [rid]);
+  }
+  for (const sid of [...new Set(createdSalesCleanupIds)].filter(Boolean)) {
+    await db.query('DELETE FROM inventory_sizes WHERE inventory_id = $1', [sid]);
+    await db.query('DELETE FROM inventory_branches WHERE inventory_id = $1', [sid]);
+    await db.query('DELETE FROM supply_records WHERE inventory_id = $1', [sid]);
+    await db.query('DELETE FROM inventory WHERE id = $1', [sid]);
+  }
   await db.query('DELETE FROM rentals WHERE rental_inventory_id = $1 OR id IN ($2, $3)', [testRentalItem.id, pastBookingId, cancelledBookingId]);
   await db.query('DELETE FROM rental_inventory_branches WHERE rental_inventory_id = $1', [testRentalItem.id]);
   await db.query('DELETE FROM rental_inventory WHERE id = $1', [testRentalItem.id]);

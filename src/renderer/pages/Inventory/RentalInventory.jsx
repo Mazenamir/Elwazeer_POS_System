@@ -71,6 +71,7 @@ export function RentalInventory() {
   const [showBarcodeModal, setShowBarcodeModal] = useState(false);
   const [selectedRentalForBarcode, setSelectedRentalForBarcode] = useState(null);
   const [isBarcodeNewlyCreated, setIsBarcodeNewlyCreated] = useState(false);
+  const [selectedRentalMap, setSelectedRentalMap] = useState({});
   const [lightboxState, setLightboxState] = useState({ open: false, items: [], index: 0 });
 
   const openRentalLightbox = useCallback((clickedItem) => {
@@ -191,6 +192,7 @@ export function RentalInventory() {
 
   useEffect(() => {
     setPagination((prev) => ({ ...prev, page: 1 }));
+    setSelectedRentalMap({});
   }, [activeBranchId]);
 
   const handlePageChange = (newPage) => {
@@ -311,6 +313,8 @@ export function RentalInventory() {
           barcode: res?.barcode || barcode.trim() || '',
           rental_price: effectivePrice,
           price: effectivePrice,
+          stock_level: parsedStock,
+          is_rental_batch: true,
         };
         setSelectedRentalForBarcode(createdRental);
         setIsBarcodeNewlyCreated(true);
@@ -325,6 +329,85 @@ export function RentalInventory() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const resolveItemBranchStock = useCallback((item) => {
+    let stock = item?.stock_level;
+    if (stock === undefined || stock === null) {
+      if (activeBranchId && activeBranchId !== 'all' && Array.isArray(item?.branch_stocks)) {
+        const bs = item.branch_stocks.find((b) => String(b.branch_id) === String(activeBranchId));
+        stock = bs?.stock_level;
+      }
+      if (stock === undefined || stock === null) {
+        if (Array.isArray(item?.branch_stocks) && item.branch_stocks.length > 0) {
+          stock = item.branch_stocks.reduce((acc, bs) => acc + (Number(bs.stock_level) || 0), 0);
+        } else {
+          stock = 0;
+        }
+      }
+    }
+    return Number(stock) || 0;
+  }, [activeBranchId]);
+
+  const selectedRentalList = Object.values(selectedRentalMap);
+  const allVisibleSelected = items.length > 0 && items.every((it) => Boolean(selectedRentalMap[it.id]));
+
+  const toggleSelectRental = (item) => {
+    setSelectedRentalMap((prev) => {
+      const next = { ...prev };
+      if (next[item.id]) {
+        delete next[item.id];
+      } else {
+        next[item.id] = item;
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedRentalMap((prev) => {
+      const next = { ...prev };
+      if (allVisibleSelected) {
+        items.forEach((it) => {
+          delete next[it.id];
+        });
+      } else {
+        items.forEach((it) => {
+          next[it.id] = it;
+        });
+      }
+      return next;
+    });
+  };
+
+  const openBatchBarcodePrint = () => {
+    if (selectedRentalList.length === 0) return;
+    const first = selectedRentalList[0];
+    const batchProduct = {
+      id: first.id,
+      name: first.name || 'قطعة تأجير',
+      category: first.category || '',
+      color: selectedRentalList.length === 1 ? (first.color || '') : '',
+      price: Number(first.price ?? first.rental_price ?? 0),
+      rental_price: Number(first.price ?? first.rental_price ?? 0),
+      barcode: first.barcode || '',
+      size_cut: selectedRentalList.length === 1 ? (first.size_cut || '') : '',
+      stock_level: selectedRentalList.length === 1 ? Math.max(1, resolveItemBranchStock(first) || 1) : undefined,
+      is_rental_batch: true,
+      sizes: selectedRentalList.map((it) => ({
+        id: it.id,
+        name: it.name || '',
+        category: it.category || '',
+        size_name: it.size_cut || 'موحد',
+        color_name: it.color || '',
+        stock_level: Math.max(0, resolveItemBranchStock(it)),
+        barcode: it.barcode || '',
+        price: Number(it.price ?? it.rental_price ?? 0),
+      })),
+    };
+    setSelectedRentalForBarcode(batchProduct);
+    setIsBarcodeNewlyCreated(false);
+    setShowBarcodeModal(true);
   };
 
   const handleDelete = async (id) => {
@@ -414,7 +497,29 @@ export function RentalInventory() {
               : ''
           }`}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedRentalList.length > 0 && (
+                <>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    icon={Barcode}
+                    onClick={openBatchBarcodePrint}
+                    className="!bg-emerald-600 hover:!bg-emerald-700 font-black"
+                  >
+                    طباعة باركود المحدد ({selectedRentalList.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSelectedRentalMap({})}
+                  >
+                    إلغاء التحديد
+                  </Button>
+                </>
+              )}
               <div className="relative w-64">
                 <Search className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 text-[#777266]" />
                 <input
@@ -448,19 +553,39 @@ export function RentalInventory() {
             <table className="w-full text-right text-sm">
               <thead>
                 <tr className="border-b border-[#E6DECD] text-[#777266] text-xs font-black uppercase">
-                  <th className="pb-3 pr-2">الصورة</th>
-                  <th className="pb-3">اسم القطعة والكود</th>
-                  <th className="pb-3">التصنيف</th>
-                  <th className="pb-3">اللون والمقاس</th>
-                  <th className="pb-3">الباركود</th>
-                  <th className="pb-3">سعر التأجير</th>
-                  <th className="pb-3">الرصيد المتوفر</th>
-                  <th className="pb-3 pl-2">إجراءات</th>
+                  <th scope="col" className="pb-3 pr-2 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label="تحديد كل قطع التأجير في الصفحة الحالية"
+                      className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-600 cursor-pointer"
+                    />
+                  </th>
+                  <th scope="col" className="pb-3 pr-2">الصورة</th>
+                  <th scope="col" className="pb-3">اسم القطعة والكود</th>
+                  <th scope="col" className="pb-3">التصنيف</th>
+                  <th scope="col" className="pb-3">اللون والمقاس</th>
+                  <th scope="col" className="pb-3">الباركود</th>
+                  <th scope="col" className="pb-3">سعر التأجير</th>
+                  <th scope="col" className="pb-3">الرصيد المتوفر</th>
+                  <th scope="col" className="pb-3 pl-2">إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E6DECD]/70 font-medium">
-                {items.map((item) => (
-                  <tr key={item.id} className="hover:bg-[#FAF6ED]/70 transition-colors">
+                {items.map((item) => {
+                  const isRowSelected = Boolean(selectedRentalMap[item.id]);
+                  return (
+                  <tr key={item.id} className={`transition-colors ${isRowSelected ? 'bg-emerald-50/50' : 'hover:bg-[#FAF6ED]/70'}`}>
+                    <td className="py-3 pr-2 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isRowSelected}
+                        onChange={() => toggleSelectRental(item)}
+                        aria-label={`تحديد ${item.name} ${item.size_cut || ''}`}
+                        className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-600 cursor-pointer"
+                      />
+                    </td>
                     <td className="py-3 pr-2">
                       <div
                         onClick={() => item.image_url && openRentalLightbox(item)}
@@ -517,21 +642,7 @@ export function RentalInventory() {
                     </td>
                     <td className="py-3 font-black">
                       {(() => {
-                        let stock = item.stock_level;
-                        if (stock === undefined || stock === null) {
-                          if (activeBranchId && activeBranchId !== 'all' && Array.isArray(item.branch_stocks)) {
-                            const bs = item.branch_stocks.find((b) => String(b.branch_id) === String(activeBranchId));
-                            stock = bs?.stock_level;
-                          }
-                          if (stock === undefined || stock === null) {
-                            if (Array.isArray(item.branch_stocks) && item.branch_stocks.length > 0) {
-                              stock = item.branch_stocks.reduce((acc, bs) => acc + (Number(bs.stock_level) || 0), 0);
-                            } else {
-                              stock = 0;
-                            }
-                          }
-                        }
-                        const numStock = Number(stock) || 0;
+                        const numStock = resolveItemBranchStock(item);
                         if (numStock > 0) {
                           return (
                             <span className="inline-flex items-center gap-1.5 text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-xl text-xs font-black border border-emerald-200/80 shadow-sm">
@@ -551,8 +662,14 @@ export function RentalInventory() {
                     <td className="py-3 pl-2">
                       <div className="flex items-center gap-2">
                         <button
+                          type="button"
                           onClick={() => {
-                            setSelectedRentalForBarcode(item);
+                            const numStock = resolveItemBranchStock(item);
+                            setSelectedRentalForBarcode({
+                              ...item,
+                              stock_level: Math.max(1, numStock || 1),
+                              is_rental_batch: true,
+                            });
                             setIsBarcodeNewlyCreated(false);
                             setShowBarcodeModal(true);
                           }}
@@ -582,7 +699,8 @@ export function RentalInventory() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -810,6 +928,7 @@ export function RentalInventory() {
         branchLogo={branches?.find((b) => b.id?.toString() === activeBranchId?.toString())?.logo_url}
         branchId={activeBranchId}
         isNewlyCreated={isBarcodeNewlyCreated}
+        defaultCopiesToStock={Boolean(selectedRentalForBarcode?.is_rental_batch)}
       />
 
       {/* IMAGE LIGHTBOX MODAL */}

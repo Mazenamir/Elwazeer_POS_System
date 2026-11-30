@@ -10,8 +10,59 @@ const { normalizeBarcodeInput, getAvailableBarcode, assertBarcodeAvailable, gene
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { getRentalAvailability, getRentalGroupRows, getOrCreateSalesInventoryForRental } = require('./rentals.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
-const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId } = require('../../middleware/branchScope.middleware');
+const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId, isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
 const { saveBase64ImageIfPresent } = require('../../middleware/upload.middleware');
+
+function resolveTargetRentalBranch(body, branchStocks, user) {
+  const firstStockBranch = Array.isArray(branchStocks) && branchStocks[0]?.branch_id;
+  const requestedBranchId = Number(body?.branch_id || firstStockBranch || user?.branch_id || config.BRANCH_ID || 1) || 1;
+  if (isBranchScopedUser(user)) {
+    return hasBranchAccess(user, requestedBranchId)
+      ? requestedBranchId
+      : (Number(user?.branch_id) || Number(config.BRANCH_ID) || 1);
+  }
+  return requestedBranchId;
+}
+
+async function resolveRentalBarcode(tx, candidateBarcode, fallbackPrefix = 'RENT') {
+  let clean = candidateBarcode ? normalizeBarcodeInput(candidateBarcode) : null;
+  if (clean) {
+    try {
+      await assertBarcodeAvailable(tx, clean);
+      return clean;
+    } catch {
+      // Collision with an existing item or size variant: generate a fresh independent rental barcode
+    }
+  }
+  return generateUniqueBarcode(tx, { prefix: fallbackPrefix });
+}
+
+async function findExistingRentalInventoryRow(tx, { name, category, sizeCut, color }) {
+  const { rows } = await tx.query(
+    `SELECT * FROM rental_inventory
+     WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
+       AND COALESCE(LOWER(TRIM(category)), '') = COALESCE(LOWER(TRIM($2)), '')
+       AND COALESCE(LOWER(TRIM(size_cut)), '') = COALESCE(LOWER(TRIM($3)), '')
+       AND COALESCE(LOWER(TRIM(color)), '') = COALESCE(LOWER(TRIM($4)), '')
+       AND is_deleted = FALSE
+     LIMIT 1`,
+    [name, category || '', sizeCut || '', color || '']
+  );
+  return rows[0] || null;
+}
+
+async function upsertRentalBranchStock(tx, rentalInventoryId, branchId, quantity, { increment = false } = {}) {
+  const qty = Math.max(0, Number(quantity) || 0);
+  const conflictClause = increment
+    ? 'ON CONFLICT (rental_inventory_id, branch_id) DO UPDATE SET stock_level = rental_inventory_branches.stock_level + $3'
+    : 'ON CONFLICT (rental_inventory_id, branch_id) DO UPDATE SET stock_level = $3';
+  await tx.query(
+    `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+     VALUES ($1, $2, $3)
+     ${conflictClause}`,
+    [rentalInventoryId, Number(branchId), qty]
+  );
+}
 
 function isValidIsoDate(str) {
   if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
@@ -173,20 +224,29 @@ async function createRentalInventory(body, user) {
   if (typeof image_url === 'string') {
     image_url = saveBase64ImageIfPresent(image_url.trim());
   }
+  if (typeof sizes === 'string') {
+    try { sizes = JSON.parse(sizes); } catch { sizes = null; }
+  }
+  if (typeof branch_stocks === 'string') {
+    try { branch_stocks = JSON.parse(branch_stocks); } catch { branch_stocks = null; }
+  }
   barcode = normalizeBarcodeInput(barcode);
   const itemPrice = Number(price ?? rental_price ?? 0) || 0;
   const itemGender = gender || 'both';
 
-  const effectiveBranchId = Number(body?.branch_id || user?.branch_id || config.BRANCH_ID || 1);
-  if (isBranchScopedUser(user)) {
-    branch_stocks = [{ branch_id: user.branch_id, stock_level: Number(stock_level) || 0 }];
-  } else if ((stock_level !== undefined && stock_level !== null && stock_level !== '') && (!branch_stocks || !branch_stocks.length)) {
-    branch_stocks = [{ branch_id: effectiveBranchId, stock_level: Number(stock_level) || 0 }];
+  const targetBranch = resolveTargetRentalBranch(body, branch_stocks, user);
+  const hasExplicitBranchStocks = !isBranchScopedUser(user) && Array.isArray(branch_stocks) && branch_stocks.length > 0;
+  const singleFallbackQty = Math.max(0, Number(stock_level) || 0);
+
+  if (!hasExplicitBranchStocks) {
+    branch_stocks = [{ branch_id: targetBranch, stock_level: singleFallbackQty }];
+  } else {
+    branch_stocks = branch_stocks
+      .filter((bs) => bs && bs.branch_id)
+      .map((bs) => ({ branch_id: Number(bs.branch_id), stock_level: Math.max(0, Number(bs.stock_level) || 0) }));
   }
 
-  const targetBranch = user?.branch_id || (Array.isArray(branch_stocks) && branch_stocks[0]?.branch_id) || effectiveBranchId;
   if (targetBranch) {
-    const { isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
     if (!await isBranchRentalsEnabled(targetBranch)) {
       const err = new Error('قسم التأجير معطل في هذا الفرع');
       err.statusCode = 400;
@@ -195,22 +255,13 @@ async function createRentalInventory(body, user) {
   }
 
   const item = await db.transaction(async (tx) => {
-    if (sizes && Array.isArray(sizes) && sizes.length > 0) {
-      let firstItem = null;
+    if (Array.isArray(sizes) && sizes.length > 0) {
+      const createdItems = [];
       for (const s of sizes) {
-        const sQty = Math.max(0, Number(s.stock_level) || 0);
-        const sName = String(s.size_name || size_cut || '').trim();
-        const sColor = String(s.color_name || color || '').trim();
-        let sBarcode = s.barcode ? normalizeBarcodeInput(s.barcode) : null;
-        if (sBarcode) {
-          try {
-            await assertBarcodeAvailable(tx, sBarcode);
-          } catch {
-            sBarcode = await generateUniqueBarcode(tx, { prefix: 'RENT' });
-          }
-        } else {
-          sBarcode = await generateUniqueBarcode(tx, { prefix: 'RENT' });
-        }
+        const sQty = Math.max(0, Number(s?.stock_level ?? s?.stock ?? 0) || 0);
+        const sName = String(s?.size_name || s?.size || size_cut || '').trim();
+        const sColor = String(s?.color_name || s?.color || color || '').trim();
+        const sBarcode = await resolveRentalBarcode(tx, s?.barcode, 'RENT');
 
         const { rows } = await tx.query(
           `INSERT INTO rental_inventory (name, category, size_cut, color, barcode, price, image_url, gender) 
@@ -218,28 +269,41 @@ async function createRentalInventory(body, user) {
           [name, category, sName, sColor, sBarcode, itemPrice, image_url, itemGender]
         );
         const newItem = rows[0];
-        if (!firstItem) firstItem = newItem;
 
-        const effectiveStocks = Array.isArray(branch_stocks) && branch_stocks.length > 0
-          ? branch_stocks
-          : (targetBranch ? [{ branch_id: targetBranch, stock_level: sQty }] : []);
+        // Each size variant is its own rental piece; its branch stock MUST come strictly
+        // from that size's stock_level, never from the summed product-level branch_stocks.
+        const itemBranchStocks = Array.isArray(s?.branch_stocks) && s.branch_stocks.length > 0
+          ? s.branch_stocks
+              .filter((bs) => bs && bs.branch_id)
+              .map((bs) => ({ branch_id: Number(bs.branch_id), stock_level: Math.max(0, Number(bs.stock_level) || 0) }))
+          : [{ branch_id: targetBranch, stock_level: sQty }];
 
-        for (const bs of effectiveStocks) {
-          if (bs.branch_id) {
-            const bQty = bs.branch_id === targetBranch ? sQty : Number(bs.stock_level || 0);
-            await tx.query(
-              `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level) VALUES ($1, $2, $3)
-               ON CONFLICT (rental_inventory_id, branch_id) DO UPDATE SET stock_level = $3`,
-              [newItem.id, bs.branch_id, bQty]
-            );
-          }
+        for (const bs of itemBranchStocks) {
+          await upsertRentalBranchStock(tx, newItem.id, bs.branch_id, bs.stock_level);
         }
-        await queueSyncOperation(tx, null, 'rental_inventory', 'create', newItem.id, targetBranch || user?.branch_id || 1, {
+
+        const targetStockEntry = itemBranchStocks.find((bs) => Number(bs.branch_id) === Number(targetBranch));
+        const itemTargetQty = targetStockEntry ? targetStockEntry.stock_level : sQty;
+
+        await queueSyncOperation(tx, null, 'rental_inventory', 'create', newItem.id, targetBranch, {
           ...newItem,
-          branch_stocks: effectiveStocks,
+          stock_level: itemTargetQty,
+          branch_stocks: itemBranchStocks,
+        });
+
+        createdItems.push({
+          ...newItem,
+          stock_level: itemTargetQty,
+          branch_stocks: itemBranchStocks,
         });
       }
-      return firstItem;
+
+      const firstItem = createdItems[0];
+      return {
+        ...firstItem,
+        created_items: createdItems,
+        total_created: createdItems.length,
+      };
     }
 
     if (barcode) {
@@ -255,22 +319,35 @@ async function createRentalInventory(body, user) {
     );
     const newItem = rows[0];
 
-    if (branch_stocks && Array.isArray(branch_stocks)) {
-      for (const bs of branch_stocks) {
-        if (bs.branch_id) {
-          await tx.query(
-            `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level) VALUES ($1, $2, $3)
-             ON CONFLICT (rental_inventory_id, branch_id) DO UPDATE SET stock_level = $3`,
-            [newItem.id, bs.branch_id, bs.stock_level]
-          );
-        }
+    const finalBranchStocks = isBranchScopedUser(user)
+      ? [{ branch_id: targetBranch, stock_level: singleFallbackQty }]
+      : (Array.isArray(branch_stocks) ? branch_stocks : []);
+
+    for (const bs of finalBranchStocks) {
+      if (bs.branch_id) {
+        await upsertRentalBranchStock(tx, newItem.id, bs.branch_id, bs.stock_level);
       }
     }
-    await queueSyncOperation(tx, null, 'rental_inventory', 'create', newItem.id, user?.branch_id || 1, {
+
+    const targetStockEntry = finalBranchStocks.find((bs) => Number(bs.branch_id) === Number(targetBranch));
+    const resolvedQty = targetStockEntry ? targetStockEntry.stock_level : singleFallbackQty;
+
+    await queueSyncOperation(tx, null, 'rental_inventory', 'create', newItem.id, targetBranch, {
       ...newItem,
-      branch_stocks: Array.isArray(branch_stocks) ? branch_stocks : [],
+      stock_level: resolvedQty,
+      branch_stocks: finalBranchStocks,
     });
-    return newItem;
+
+    const hydratedItem = {
+      ...newItem,
+      stock_level: resolvedQty,
+      branch_stocks: finalBranchStocks,
+    };
+    return {
+      ...hydratedItem,
+      created_items: [hydratedItem],
+      total_created: 1,
+    };
   });
 
   if (user) {
@@ -434,6 +511,83 @@ async function deleteRentalInventory(id, user) {
   return { success: true };
 }
 
+async function moveVariantToRental(tx, {
+  invItem,
+  transferredItemName,
+  targetCategory,
+  targetImage,
+  targetGender,
+  effectiveRentalPrice,
+  fromBranch,
+  toBranch,
+  moveQty,
+  sizeCut,
+  colorName,
+  suggestedBarcodeSeed = null,
+}) {
+  const existingRental = await findExistingRentalInventoryRow(tx, {
+    name: transferredItemName,
+    category: targetCategory,
+    sizeCut,
+    color: colorName,
+  });
+
+  let rId;
+  if (existingRental) {
+    rId = existingRental.id;
+    if (effectiveRentalPrice > 0 && Number(existingRental.price) === 0) {
+      await tx.query('UPDATE rental_inventory SET price = $1 WHERE id = $2', [effectiveRentalPrice, rId]);
+    }
+  } else {
+    const newBarcode = await resolveRentalBarcode(tx, suggestedBarcodeSeed, 'RENT');
+    const insRes = await tx.query(
+      `INSERT INTO rental_inventory (name, category, size_cut, color, barcode, price, image_url, gender)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [transferredItemName, targetCategory, sizeCut, colorName, newBarcode, effectiveRentalPrice, targetImage, targetGender]
+    );
+    rId = insRes.rows[0].id;
+  }
+
+  await adjustInventoryStock(tx, {
+    inventoryId: invItem.id,
+    branchId: fromBranch,
+    quantityDelta: -moveQty,
+    size: sizeCut,
+    color: colorName,
+  });
+
+  await upsertRentalBranchStock(tx, rId, toBranch, moveQty, { increment: true });
+
+  const createdOrUpdated = await tx.query('SELECT * FROM rental_inventory WHERE id = $1', [rId]);
+  const rentalRow = createdOrUpdated.rows[0] || {
+    id: rId,
+    name: transferredItemName,
+    category: targetCategory,
+    size_cut: sizeCut,
+    color: colorName,
+    price: effectiveRentalPrice,
+    image_url: targetImage,
+    gender: targetGender,
+  };
+
+  await queueSyncOperation(tx, null, 'rental_inventory', 'transfer_from_sales', rId, fromBranch, {
+    inventory_id: invItem.id,
+    product_barcode: invItem.barcode,
+    from_branch: fromBranch,
+    to_branch: toBranch,
+    quantity: moveQty,
+    size: sizeCut,
+    color: colorName,
+    rental_item: rentalRow,
+  });
+
+  return {
+    ...rentalRow,
+    stock_level: moveQty,
+    transferred_qty: moveQty,
+  };
+}
+
 async function transferFromSales(body, user) {
   let {
     inventory_id,
@@ -444,14 +598,24 @@ async function transferFromSales(body, user) {
     rental_price,
     price,
     transfer_mode,
+    transfer_all,
     size,
     size_name,
     part_type,
     color,
+    sizes,
+    name: overrideName,
+    category: overrideCategory,
+    image_url: overrideImageUrl,
+    gender: overrideGender,
   } = body || {};
 
-  from_branch = Number(from_branch || resolveEffectiveBranchId(user, branch_id));
-  to_branch = Number(to_branch || from_branch || resolveEffectiveBranchId(user, branch_id));
+  if (typeof sizes === 'string') {
+    try { sizes = JSON.parse(sizes); } catch { sizes = null; }
+  }
+
+  from_branch = Number(from_branch || resolveEffectiveBranchId(user, branch_id)) || 1;
+  to_branch = Number(to_branch || from_branch || resolveEffectiveBranchId(user, branch_id)) || from_branch;
   quantity = Number(quantity) > 0 ? Number(quantity) : 1;
   const effectiveRentalPrice = Number(price ?? rental_price ?? 0) || 0;
 
@@ -469,10 +633,16 @@ async function transferFromSales(body, user) {
     }
   }
 
+  if (to_branch && !(await isBranchRentalsEnabled(to_branch))) {
+    const err = new Error('قسم التأجير معطل في هذا الفرع');
+    err.statusCode = 400;
+    throw err;
+  }
+
   let transferredItemName = '';
+  const createdItems = [];
 
   await db.transaction(async (tx) => {
-    // 1. Get source inventory details
     const invRes = await tx.query('SELECT * FROM inventory WHERE id = $1', [inventory_id]);
     if (invRes.rows.length === 0) {
       const err = new Error('الصنف غير موجود بالمخزون أو تم حذفه');
@@ -481,173 +651,186 @@ async function transferFromSales(body, user) {
     }
     const invItem = invRes.rows[0];
 
-    // Determine target piece / size name
-    const effectivePart = part_type && part_type !== 'بدلة كاملة' ? String(part_type).trim() : null;
-    transferredItemName = effectivePart ? `${invItem.name} (${effectivePart})` : invItem.name;
-    const effectiveSize = String(size || size_name || '').trim();
-    const effectiveColor = String(color || invItem.color || '').trim();
+    const baseName = String(overrideName || invItem.name || '').trim() || invItem.name;
+    const targetCategory = overrideCategory !== undefined && overrideCategory !== null && String(overrideCategory).trim()
+      ? String(overrideCategory).trim()
+      : invItem.category;
+    const targetImage = overrideImageUrl !== undefined && overrideImageUrl !== null && String(overrideImageUrl).trim()
+      ? saveBase64ImageIfPresent(String(overrideImageUrl).trim())
+      : invItem.image_url;
+    const targetGender = overrideGender || invItem.gender || 'both';
 
-    if (transfer_mode === 'full_suit' && !effectiveSize) {
-      // Transfer across all available sizes for this suit in from_branch
+    const effectivePart = part_type && part_type !== 'بدلة كاملة' ? String(part_type).trim() : null;
+    transferredItemName = effectivePart ? `${baseName} (${effectivePart})` : baseName;
+    const effectiveSize = String(size || size_name || '').trim();
+    const explicitColor = color !== undefined && color !== null ? String(color).trim() : '';
+    const effectiveColor = explicitColor || String(invItem.color || '').trim();
+
+    if (Array.isArray(sizes) && sizes.length > 0) {
+      const requestedEntries = sizes
+        .map((s) => ({
+          size_name: String(s?.size_name || s?.size || '').trim(),
+          color_name: String(s?.color_name || s?.color || effectiveColor || '').trim(),
+          quantity: Math.max(0, Number(s?.quantity ?? s?.stock_level ?? s?.stock ?? 0) || 0),
+        }))
+        .filter((s) => s.size_name && s.quantity > 0);
+
+      if (requestedEntries.length === 0) {
+        const err = new Error('يرجى تحديد كمية صالحة لمقاس واحد على الأقل للتحويل للتأجير');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const allSizesRes = await tx.query(
+        'SELECT id, size_name, color_name, size_id, stock_level FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2 ORDER BY id ASC FOR UPDATE',
+        [inventory_id, from_branch]
+      );
+      const branchSizes = allSizesRes.rows;
+
+      if (branchSizes.length > 0) {
+        const remainingMap = new Map(branchSizes.map((r) => [r.id, Math.max(0, Number(r.stock_level || 0))]));
+        for (const entry of requestedEntries) {
+          const sizeMatched = branchSizes.filter(
+            (r) => String(r.size_name || '').trim().toLowerCase() === entry.size_name.toLowerCase()
+          );
+          let matchingRows = sizeMatched;
+          if (entry.color_name) {
+            const exactColorRows = sizeMatched.filter(
+              (r) => String(r.color_name || '').trim().toLowerCase() === entry.color_name.toLowerCase()
+            );
+            matchingRows = exactColorRows.length > 0
+              ? exactColorRows
+              : sizeMatched.filter((r) => !String(r.color_name || '').trim());
+          }
+          const avail = matchingRows.reduce((sum, r) => sum + (remainingMap.get(r.id) || 0), 0);
+          if (avail < entry.quantity) {
+            const label = entry.color_name ? `${entry.size_name} / ${entry.color_name}` : entry.size_name;
+            const err = new Error(`رصيد المقاس (${label}) في الفرع هو (${avail} قطعة) فقط، ولا يكفي لتحويل (${entry.quantity} قطعة)`);
+            err.statusCode = 400;
+            throw err;
+          }
+          let left = entry.quantity;
+          for (const r of matchingRows) {
+            if (left <= 0) break;
+            const cur = remainingMap.get(r.id) || 0;
+            const take = Math.min(cur, left);
+            remainingMap.set(r.id, cur - take);
+            left -= take;
+          }
+          entry.sizeId = matchingRows[0]?.size_id || null;
+        }
+      } else {
+        const stockRes = await tx.query(
+          'SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE',
+          [inventory_id, from_branch]
+        );
+        const currentStock = stockRes.rows.length > 0 ? Number(stockRes.rows[0].stock_level) : 0;
+        const totalRequested = requestedEntries.reduce((sum, e) => sum + e.quantity, 0);
+        if (currentStock < totalRequested) {
+          const err = new Error(`الرصيد المتوفر بالمخزن (${currentStock} قطعة) غير كافٍ لتحويل (${totalRequested} قطعة)`);
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      for (const entry of requestedEntries) {
+        const seed = invItem.barcode && entry.sizeId ? normalizeBarcodeInput(`${invItem.barcode}${entry.sizeId}`) : null;
+        const moved = await moveVariantToRental(tx, {
+          invItem,
+          transferredItemName,
+          targetCategory,
+          targetImage,
+          targetGender,
+          effectiveRentalPrice,
+          fromBranch: from_branch,
+          toBranch: to_branch,
+          moveQty: entry.quantity,
+          sizeCut: entry.size_name,
+          colorName: entry.color_name,
+          suggestedBarcodeSeed: seed,
+        });
+        createdItems.push(moved);
+      }
+    } else if (transfer_mode === 'full_suit' && !effectiveSize) {
       const sizesRes = await tx.query(
-        'SELECT * FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2 AND stock_level > 0 ORDER BY id ASC',
+        'SELECT * FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2 AND stock_level > 0 ORDER BY id ASC FOR UPDATE',
         [inventory_id, from_branch]
       );
       if (sizesRes.rows.length > 0) {
         for (const sr of sizesRes.rows) {
-          const moveQty = Math.min(Number(sr.stock_level || 0), quantity);
+          const srStock = Number(sr.stock_level || 0);
+          const moveQty = transfer_all ? srStock : Math.min(srStock, quantity);
           if (moveQty <= 0) continue;
 
-          // Find or create in rental_inventory
           const sName = sr.size_name || invItem.size_cut;
           const sColor = sr.color_name || effectiveColor;
-          const rInvRes = await tx.query(
-            'SELECT id, price FROM rental_inventory WHERE name = $1 AND category = $2 AND size_cut = $3 AND color = $4 AND is_deleted = FALSE',
-            [transferredItemName, invItem.category, sName, sColor]
-          );
-          let rId;
-          if (rInvRes.rows.length > 0) {
-            rId = rInvRes.rows[0].id;
-            if (effectiveRentalPrice > 0 && Number(rInvRes.rows[0].price) === 0) {
-              await tx.query('UPDATE rental_inventory SET price = $1 WHERE id = $2', [effectiveRentalPrice, rId]);
-            }
-          } else {
-            let newBarcode = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}${sr.size_id || 9}`) : null;
-            try {
-              newBarcode = await getAvailableBarcode(tx, newBarcode);
-            } catch {
-              newBarcode = await generateUniqueBarcode(tx, { prefix: 'RENT' });
-            }
-            const insRes = await tx.query(
-              `INSERT INTO rental_inventory (name, category, size_cut, color, barcode, price, image_url, gender)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-              [transferredItemName, invItem.category, sName, sColor, newBarcode, effectiveRentalPrice, invItem.image_url, invItem.gender || 'both']
-            );
-            rId = insRes.rows[0].id;
-          }
-
-          // Deduct from sales inventory
-          await adjustInventoryStock(tx, {
-            inventoryId: inventory_id,
-            branchId: from_branch,
-            quantityDelta: -moveQty,
-            size: sName,
-            color: sColor,
+          const seed = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}${sr.size_id || 9}`) : null;
+          const moved = await moveVariantToRental(tx, {
+            invItem,
+            transferredItemName,
+            targetCategory,
+            targetImage,
+            targetGender,
+            effectiveRentalPrice,
+            fromBranch: from_branch,
+            toBranch: to_branch,
+            moveQty,
+            sizeCut: sName,
+            colorName: sColor,
+            suggestedBarcodeSeed: seed,
           });
-
-          // Add to rental inventory
-          await tx.query(
-            `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (rental_inventory_id, branch_id)
-             DO UPDATE SET stock_level = rental_inventory_branches.stock_level + $3`,
-            [rId, to_branch, moveQty]
-          );
-
-          const createdOrUpdatedRentalItem = await tx.query('SELECT * FROM rental_inventory WHERE id = $1', [rId]);
-          await queueSyncOperation(tx, null, 'rental_inventory', 'transfer_from_sales', rId, from_branch, {
-            inventory_id,
-            product_barcode: invItem.barcode,
-            from_branch,
-            to_branch,
-            quantity: moveQty,
-            size: sName,
-            color: sColor,
-            rental_item: createdOrUpdatedRentalItem.rows[0] || {
-              id: rId,
-              name: transferredItemName,
-              category: invItem.category,
-              size_cut: sName,
-              color: sColor,
-              price: effectiveRentalPrice,
-              image_url: invItem.image_url,
-              gender: invItem.gender || 'both',
-            },
-          });
+          createdItems.push(moved);
+        }
+        if (createdItems.length === 0) {
+          const err = new Error('لا توجد كميات متوفرة للتحويل في الفرع المحدد');
+          err.statusCode = 400;
+          throw err;
         }
       } else {
-        // Fallback when no inventory_sizes rows exist
         const stockRes = await tx.query(
           'SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE',
           [inventory_id, from_branch]
         );
         const currentStock = stockRes.rows.length > 0 ? Number(stockRes.rows[0].stock_level) : 0;
-        if (currentStock < quantity) {
-          const err = new Error(`الرصيد المتوفر بالمخزن (${currentStock} قطعة) غير كافٍ لتحويل (${quantity} قطعة)`);
+        const moveQty = transfer_all ? currentStock : quantity;
+        if (moveQty <= 0 || currentStock < moveQty) {
+          const err = new Error(`الرصيد المتوفر بالمخزن (${currentStock} قطعة) غير كافٍ لتحويل (${moveQty || quantity} قطعة)`);
           err.statusCode = 400;
           throw err;
         }
-
-        let rentalItemId;
-        const rentalInvRes = await tx.query(
-          'SELECT id, price FROM rental_inventory WHERE name = $1 AND category = $2 AND size_cut = $3 AND color = $4 AND is_deleted = FALSE',
-          [transferredItemName, invItem.category, invItem.size_cut, effectiveColor]
-        );
-        if (rentalInvRes.rows.length > 0) {
-          rentalItemId = rentalInvRes.rows[0].id;
-        } else {
-          let newBarcode = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}9`) : null;
-          try {
-            newBarcode = await getAvailableBarcode(tx, newBarcode);
-          } catch {
-            newBarcode = await generateUniqueBarcode(tx, { prefix: 'RENT' });
-          }
-          const newRentalRes = await tx.query(
-            `INSERT INTO rental_inventory (name, category, size_cut, color, barcode, price, image_url, gender) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-            [transferredItemName, invItem.category, invItem.size_cut, effectiveColor, newBarcode, effectiveRentalPrice, invItem.image_url, invItem.gender || 'both']
-          );
-          rentalItemId = newRentalRes.rows[0].id;
-        }
-        await adjustInventoryStock(tx, {
-          inventoryId: inventory_id,
-          branchId: from_branch,
-          quantityDelta: -quantity,
-          size: invItem.size_cut,
-          color: effectiveColor,
+        const seed = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}9`) : null;
+        const moved = await moveVariantToRental(tx, {
+          invItem,
+          transferredItemName,
+          targetCategory,
+          targetImage,
+          targetGender,
+          effectiveRentalPrice,
+          fromBranch: from_branch,
+          toBranch: to_branch,
+          moveQty,
+          sizeCut: invItem.size_cut,
+          colorName: effectiveColor,
+          suggestedBarcodeSeed: seed,
         });
-        await tx.query(
-          `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level) 
-           VALUES ($1, $2, $3)
-           ON CONFLICT (rental_inventory_id, branch_id) 
-           DO UPDATE SET stock_level = rental_inventory_branches.stock_level + $3`,
-          [rentalItemId, to_branch, quantity]
-        );
-
-        const createdOrUpdatedRentalItem = await tx.query('SELECT * FROM rental_inventory WHERE id = $1', [rentalItemId]);
-        await queueSyncOperation(tx, null, 'rental_inventory', 'transfer_from_sales', rentalItemId, from_branch, {
-          inventory_id,
-          product_barcode: invItem.barcode,
-          from_branch,
-          to_branch,
-          quantity,
-          size: invItem.size_cut,
-          color: effectiveColor,
-          rental_item: createdOrUpdatedRentalItem.rows[0] || {
-            id: rentalItemId,
-            name: transferredItemName,
-            category: invItem.category,
-            size_cut: invItem.size_cut,
-            color: effectiveColor,
-            price: effectiveRentalPrice,
-            image_url: invItem.image_url,
-            gender: invItem.gender || 'both',
-          },
-        });
+        createdItems.push(moved);
       }
     } else {
-      // Specific size or part piece transfer
       const targetSize = effectiveSize || invItem.size_cut;
 
-      // Check stock
       if (effectiveSize) {
-        const sizeStockRes = await tx.query(
-          'SELECT stock_level FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2 AND LOWER(TRIM(size_name)) = LOWER(TRIM($3)) FOR UPDATE',
-          [inventory_id, from_branch, effectiveSize]
-        );
-        const sizeStock = sizeStockRes.rows.length > 0 ? Number(sizeStockRes.rows[0].stock_level) : 0;
+        let sizeSql = 'SELECT stock_level FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2 AND LOWER(TRIM(size_name)) = LOWER(TRIM($3))';
+        const sizeParams = [inventory_id, from_branch, effectiveSize];
+        if (explicitColor) {
+          sizeParams.push(explicitColor);
+          sizeSql += ` AND LOWER(TRIM(COALESCE(color_name, ''))) = LOWER(TRIM($${sizeParams.length}))`;
+        }
+        sizeSql += ' FOR UPDATE';
+        const sizeStockRes = await tx.query(sizeSql, sizeParams);
+        const sizeStock = sizeStockRes.rows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
         if (sizeStock < quantity) {
-          const err = new Error(`رصيد المقاس (${effectiveSize}) في الفرع هو (${sizeStock} قطعة) فقط، ولا يكفي لتحويل (${quantity} قطعة)`);
+          const label = explicitColor ? `${effectiveSize} / ${explicitColor}` : effectiveSize;
+          const err = new Error(`رصيد المقاس (${label}) في الفرع هو (${sizeStock} قطعة) فقط، ولا يكفي لتحويل (${quantity} قطعة)`);
           err.statusCode = 400;
           throw err;
         }
@@ -664,95 +847,44 @@ async function transferFromSales(body, user) {
         }
       }
 
-      // Find or create in rental_inventory
-      let rentalItemId;
-      const rentalInvRes = await tx.query(
-        'SELECT id, price FROM rental_inventory WHERE name = $1 AND category = $2 AND size_cut = $3 AND color = $4 AND is_deleted = FALSE',
-        [transferredItemName, invItem.category, targetSize, effectiveColor]
-      );
-
-      if (rentalInvRes.rows.length > 0) {
-        rentalItemId = rentalInvRes.rows[0].id;
-        if (effectiveRentalPrice > 0 && Number(rentalInvRes.rows[0].price) === 0) {
-          await tx.query('UPDATE rental_inventory SET price = $1 WHERE id = $2', [effectiveRentalPrice, rentalItemId]);
-        }
-      } else {
-        let newBarcode = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}${effectiveSize || '9'}`) : null;
-        try {
-          newBarcode = await getAvailableBarcode(tx, newBarcode);
-        } catch {
-          newBarcode = await generateUniqueBarcode(tx, { prefix: 'RENT' });
-        }
-        const newRentalRes = await tx.query(
-          `INSERT INTO rental_inventory (name, category, size_cut, color, barcode, price, image_url, gender) 
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-          [transferredItemName, invItem.category, targetSize, effectiveColor, newBarcode, effectiveRentalPrice, invItem.image_url, invItem.gender || 'both']
-        );
-        rentalItemId = newRentalRes.rows[0].id;
-
-        await tx.query(
-          `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
-           SELECT $1, id, 0 FROM branches
-           ON CONFLICT DO NOTHING`,
-          [rentalItemId]
-        );
-      }
-
-      // Deduct from sales inventory
-      await adjustInventoryStock(tx, {
-        inventoryId: inventory_id,
-        branchId: from_branch,
-        quantityDelta: -quantity,
-        size: targetSize,
-        color: effectiveColor,
+      const seed = invItem.barcode ? normalizeBarcodeInput(`${invItem.barcode}${effectiveSize || '9'}`) : null;
+      const moved = await moveVariantToRental(tx, {
+        invItem,
+        transferredItemName,
+        targetCategory,
+        targetImage,
+        targetGender,
+        effectiveRentalPrice,
+        fromBranch: from_branch,
+        toBranch: to_branch,
+        moveQty: quantity,
+        sizeCut: targetSize,
+        colorName: effectiveColor,
+        suggestedBarcodeSeed: seed,
       });
-
-      // Add to rental inventory
-      await tx.query(
-        `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level) 
-         VALUES ($1, $2, $3)
-         ON CONFLICT (rental_inventory_id, branch_id) 
-         DO UPDATE SET stock_level = rental_inventory_branches.stock_level + $3`,
-        [rentalItemId, to_branch, quantity]
-      );
-
-      const createdOrUpdatedRentalItem = await tx.query('SELECT * FROM rental_inventory WHERE id = $1', [rentalItemId]);
-      await queueSyncOperation(tx, null, 'rental_inventory', 'transfer_from_sales', rentalItemId, from_branch, {
-        inventory_id,
-        product_barcode: invItem.barcode,
-        from_branch,
-        to_branch,
-        quantity,
-        size: targetSize,
-        color: effectiveColor,
-        rental_item: createdOrUpdatedRentalItem.rows[0] || {
-          id: rentalItemId,
-          name: transferredItemName,
-          category: invItem.category,
-          size_cut: targetSize,
-          color: effectiveColor,
-          price: effectiveRentalPrice,
-          image_url: invItem.image_url,
-          gender: invItem.gender || 'both',
-        },
-      });
+      createdItems.push(moved);
     }
 
     if (user) {
+      const totalLoggedQty = createdItems.reduce((sum, it) => sum + Number(it.transferred_qty || 0), 0) || quantity;
       await logActivity(
         user.id,
         user.username,
         'تحويل للمخزون التأجيري',
-        `تم تحويل ${quantity} قطعة من "${transferredItemName}" ${effectiveSize ? `(مقاس ${effectiveSize})` : ''} لمخزون التأجير`,
+        `تم تحويل ${totalLoggedQty} قطعة من "${transferredItemName}" ${effectiveSize ? `(مقاس ${effectiveSize})` : ''} لمخزون التأجير`,
         'RentalInventory',
         from_branch
       );
     }
   });
 
+  const totalTransferred = createdItems.reduce((sum, it) => sum + Number(it.transferred_qty || 0), 0);
+
   return {
     success: true,
-    message: `تم تحويل ${quantity} قطعة من "${transferredItemName}" إلى مخزون التأجير بنجاح! ✨`,
+    message: `تم تحويل ${totalTransferred || quantity} قطعة من "${transferredItemName}" إلى مخزون التأجير بنجاح! ✨`,
+    created_items: createdItems,
+    total_transferred: totalTransferred,
   };
 }
 

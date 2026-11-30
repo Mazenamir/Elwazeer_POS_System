@@ -272,12 +272,13 @@ export function Barcodes() {
         if (chosenSizeOption === '__ALL_SEPARATE__') {
           // Print copies for EACH individual size separately
           pSizes.forEach((sz) => {
+            const sizeBarcode = String(sz.barcode || barcodeValue).trim();
             for (let i = 0; i < copies; i++) {
               queue.push({
                 key: `${p.id}-${sz.size_name}-${i}-${Date.now()}`,
                 id: p.id,
                 name: p.name || 'منتج بدون اسم',
-                barcode: barcodeValue,
+                barcode: sizeBarcode,
                 color: sz.color_name || p.color || '',
                 size: sz.size_name, // SINGLE SIZE ONLY!
                 category: p.category || '',
@@ -291,13 +292,14 @@ export function Barcodes() {
           // Print copies ONLY for the specifically chosen size
           const targetObj = pSizes.find((s) => s.size_name === chosenSizeOption);
           const sizeColor = targetObj?.color_name || p.color || '';
+          const sizeBarcode = String(targetObj?.barcode || barcodeValue).trim();
 
           for (let i = 0; i < copies; i++) {
             queue.push({
               key: `${p.id}-${chosenSizeOption}-${i}-${Date.now()}`,
               id: p.id,
               name: p.name || 'منتج بدون اسم',
-              barcode: barcodeValue,
+              barcode: sizeBarcode,
               color: sizeColor,
               size: chosenSizeOption, // ONLY THIS EXACT SIZE!
               category: p.category || '',

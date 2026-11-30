@@ -110,6 +110,11 @@ export function extractProductSizes(product) {
           size_name: sizeName,
           color_name: colorName,
           stock_level: Math.max(0, Number(s.stock_level ?? s.stock ?? 0) || 0),
+          barcode: s.barcode ? String(s.barcode).trim() : '',
+          name: s.name ? String(s.name).trim() : '',
+          category: s.category ? String(s.category).trim() : '',
+          price: s.price !== undefined && s.price !== null ? Number(s.price) : undefined,
+          rental_price: s.rental_price !== undefined && s.rental_price !== null ? Number(s.rental_price) : undefined,
         };
       })
       .filter((s) => s.size_name.length > 0);
