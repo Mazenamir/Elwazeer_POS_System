@@ -485,50 +485,6 @@ total: 0,
     }
   }, []);
 
-  const effectiveSuppliersList = useMemo(
-    () => (allSupplierOptions.length > 0 ? allSupplierOptions : suppliers),
-    [allSupplierOptions, suppliers]
-  );
-
-  const formatSupplierOption = useCallback((s) => {
-    const gc = String(s.gender_category || '').trim();
-    const genderBadge =
-      gc === 'حريمي' || gc === 'women'
-        ? 'حريمي 👗'
-        : gc === 'رجالي' || gc === 'men'
-        ? 'رجالي 👔'
-        : gc === 'كلاهما' || gc === 'مشترك' || gc === 'both'
-        ? 'كلاهما 🚻'
-        : '';
-    const companyText = s.company_name || s.company;
-    const parts = [s.name];
-    if (companyText) parts.push(`(${companyText})`);
-    if (genderBadge) parts.push(`• ${genderBadge}`);
-    return {
-      value: String(s.id),
-      label: parts.join(' '),
-    };
-  }, []);
-
-  const allFormattedSupplierOptions = useMemo(
-    () => effectiveSuppliersList.map(formatSupplierOption),
-    [effectiveSuppliersList, formatSupplierOption]
-  );
-
-  const filteredProductSupplierOptions = useMemo(() => {
-    return effectiveSuppliersList
-      .filter((s) => {
-        if (pSupplierGenderFilter === 'all') return true;
-        const gc = String(s.gender_category || '').trim();
-        const isBoth = gc === 'كلاهما' || gc === 'مشترك' || gc === 'both';
-        if (isBoth) return true;
-        if (pSupplierGenderFilter === 'رجالي') return gc === 'رجالي' || gc === 'men';
-        if (pSupplierGenderFilter === 'حريمي') return gc === 'حريمي' || gc === 'women';
-        return true;
-      })
-      .map(formatSupplierOption);
-  }, [effectiveSuppliersList, pSupplierGenderFilter, formatSupplierOption]);
-
   useEffect(() => {
     fetchDropdownOptions();
   }, [fetchDropdownOptions]);
@@ -648,6 +604,50 @@ total: 0,
 
   // SUPPLIERS STATE
   const [suppliers, setSuppliers] = useState([]);
+
+  const effectiveSuppliersList = useMemo(
+    () => (allSupplierOptions.length > 0 ? allSupplierOptions : suppliers),
+    [allSupplierOptions, suppliers]
+  );
+
+  const formatSupplierOption = useCallback((s) => {
+    const gc = String(s.gender_category || '').trim();
+    const genderBadge =
+      gc === 'حريمي' || gc === 'women'
+        ? 'حريمي 👗'
+        : gc === 'رجالي' || gc === 'men'
+        ? 'رجالي 👔'
+        : gc === 'كلاهما' || gc === 'مشترك' || gc === 'both'
+        ? 'كلاهما 🚻'
+        : '';
+    const companyText = s.company_name || s.company;
+    const parts = [s.name];
+    if (companyText) parts.push(`(${companyText})`);
+    if (genderBadge) parts.push(`• ${genderBadge}`);
+    return {
+      value: String(s.id),
+      label: parts.join(' '),
+    };
+  }, []);
+
+  const allFormattedSupplierOptions = useMemo(
+    () => effectiveSuppliersList.map(formatSupplierOption),
+    [effectiveSuppliersList, formatSupplierOption]
+  );
+
+  const filteredProductSupplierOptions = useMemo(() => {
+    return effectiveSuppliersList
+      .filter((s) => {
+        if (pSupplierGenderFilter === 'all') return true;
+        const gc = String(s.gender_category || '').trim();
+        const isBoth = gc === 'كلاهما' || gc === 'مشترك' || gc === 'both';
+        if (isBoth) return true;
+        if (pSupplierGenderFilter === 'رجالي') return gc === 'رجالي' || gc === 'men';
+        if (pSupplierGenderFilter === 'حريمي') return gc === 'حريمي' || gc === 'women';
+        return true;
+      })
+      .map(formatSupplierOption);
+  }, [effectiveSuppliersList, pSupplierGenderFilter, formatSupplierOption]);
   const [loadingSuppliers, setLoadingSuppliers] = useState(false);
   const [supplierSearch, setSupplierSearch] = useState(initialTab === 'suppliers' ? initialSearch : '');
   const [supplierSort, setSupplierSort] = useState('latest');
