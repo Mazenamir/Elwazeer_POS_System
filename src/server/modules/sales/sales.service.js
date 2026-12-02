@@ -12,6 +12,28 @@ const { adjustInventoryStock } = require('../inventory/inventory.helpers');
 const { resolveEffectiveBranchId, validateBranchAccess, hasBranchAccess } = require('../../middleware/branchScope.middleware');
 const { isBranchScopedUser } = require('../../../shared/constants/permissions');
 
+function buildVariantBarcodeSql(itemAlias = 'oi', branchExpr = 'o.branch_id', hasColor = true) {
+  const colorFilter = hasColor
+    ? `AND (
+          NULLIF(TRIM(COALESCE(${itemAlias}.color, '')), '') IS NULL
+          OR LOWER(TRIM(COALESCE(sz.color_name, ''))) = LOWER(TRIM(COALESCE(${itemAlias}.color, '')))
+        )`
+    : '';
+  return `COALESCE(
+    (
+      SELECT NULLIF(TRIM(sz.barcode), '')
+      FROM inventory_sizes sz
+      WHERE sz.inventory_id = ${itemAlias}.inventory_id
+        AND LOWER(TRIM(COALESCE(sz.size_name, ''))) = LOWER(TRIM(COALESCE(${itemAlias}.size, '')))
+        ${colorFilter}
+        AND NULLIF(TRIM(sz.barcode), '') IS NOT NULL
+      ORDER BY CASE WHEN sz.branch_id = ${branchExpr} THEN 0 ELSE 1 END, sz.id
+      LIMIT 1
+    ),
+    i.barcode
+  )`;
+}
+
 async function getInvoiceCounterResetFilter(dbOrTx, branchId) {
   try {
     const res = await dbOrTx.query(
@@ -74,8 +96,8 @@ async function listOrders(query = {}, user = null, req = null) {
              'id', i.id,
              'name', i.name,
               'category', i.category,
-              'barcode', i.barcode,
-              'color', i.color,
+              'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
+              'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
               'size', COALESCE(oi.size, i.size_cut),
               'image_url', i.image_url,
               'quantity', oi.quantity, 
@@ -909,7 +931,8 @@ async function getOrderDetails(id, user) {
   }
 
   const { rows: itemRows } = await db.query(
-    `SELECT oi.*, i.name, i.barcode, i.category, i.size_cut, i.color,
+    `SELECT oi.*, i.name, ${buildVariantBarcodeSql('oi', String(Number(order.branch_id || 1)), true)} as barcode,
+            i.category, i.size_cut, COALESCE(NULLIF(TRIM(oi.color), ''), i.color) as color,
             COALESCE(SUM(ret.returned_qty), 0)::int as returned_quantity
      FROM order_items oi
      LEFT JOIN inventory i ON oi.inventory_id = i.id
@@ -1415,8 +1438,8 @@ async function searchOrders(queryStr, branchId, user) {
                 'id', i.id,
                 'name', i.name,
                 'category', i.category,
-                'barcode', i.barcode,
-                'color', i.color,
+                'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
+                'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
                 'size', COALESCE(oi.size, i.size_cut),
                 'image_url', i.image_url,
                 'quantity', oi.quantity, 
@@ -1478,8 +1501,8 @@ async function searchOrders(queryStr, branchId, user) {
               'id', i.id,
               'name', i.name,
               'category', i.category,
-               'barcode', i.barcode,
-               'color', i.color,
+               'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
+               'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
                'size', COALESCE(oi.size, i.size_cut),
                'image_url', i.image_url,
                'quantity', oi.quantity, 
@@ -1829,7 +1852,7 @@ async function listReturns(query = {}, user = null, req = null) {
              'id', i.id,
              'name', i.name,
              'category', i.category,
-             'barcode', i.barcode,
+             'barcode', ${buildVariantBarcodeSql('ri', 'r.branch_id', false)},
              'color', i.color,
              'size', COALESCE(ri.size, i.size_cut),
              'image_url', i.image_url,

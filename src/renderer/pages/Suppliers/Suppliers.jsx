@@ -386,6 +386,8 @@ total: 0,
   const [pMinStock, setPMinStock] = useState('5');
   const [pImage, setPImage] = useState('');
   const [pSupplierId, setPSupplierId] = useState('');
+  const [pSupplierGenderFilter, setPSupplierGenderFilter] = useState('all'); // 'all' | 'رجالي' | 'حريمي'
+  const [allSupplierOptions, setAllSupplierOptions] = useState([]);
 
   // Multi-Size Inventory Management (same barcode, multiple sizes with individual quantities)
   const [productSizes, setProductSizes] = useState([
@@ -454,14 +456,15 @@ total: 0,
   const [selectedImageFile, setSelectedImageFile] = useState(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState(null);
 
-  // Fetch dynamic Product Names, Colors, and Sizes from PostgreSQL
+  // Fetch dynamic Product Names, Colors, Sizes, and All Supplier Options from PostgreSQL
   const fetchDropdownOptions = useCallback(async () => {
     try {
       setLoadingDropdowns(true);
-      const [namesRes, colorsRes, sizesRes] = await Promise.all([
+      const [namesRes, colorsRes, sizesRes, suppliersOptRes] = await Promise.all([
         api.get('/inventory/names').catch(() => []),
         api.get('/colors').catch(() => []),
         api.get('/sizes').catch(() => []),
+        api.get('/suppliers/options?all=true').catch(() => []),
       ]);
       if (Array.isArray(namesRes)) {
         setProductNamesList(namesRes);
@@ -472,12 +475,59 @@ total: 0,
       if (Array.isArray(sizesRes)) {
         setSizesList(sizesRes.map((s) => (typeof s === 'object' ? s.name : s)));
       }
+      if (Array.isArray(suppliersOptRes)) {
+        setAllSupplierOptions(suppliersOptRes);
+      }
     } catch (err) {
       console.error('Failed to load dropdown options:', err);
     } finally {
       setLoadingDropdowns(false);
     }
   }, []);
+
+  const effectiveSuppliersList = useMemo(
+    () => (allSupplierOptions.length > 0 ? allSupplierOptions : suppliers),
+    [allSupplierOptions, suppliers]
+  );
+
+  const formatSupplierOption = useCallback((s) => {
+    const gc = String(s.gender_category || '').trim();
+    const genderBadge =
+      gc === 'حريمي' || gc === 'women'
+        ? 'حريمي 👗'
+        : gc === 'رجالي' || gc === 'men'
+        ? 'رجالي 👔'
+        : gc === 'كلاهما' || gc === 'مشترك' || gc === 'both'
+        ? 'كلاهما 🚻'
+        : '';
+    const companyText = s.company_name || s.company;
+    const parts = [s.name];
+    if (companyText) parts.push(`(${companyText})`);
+    if (genderBadge) parts.push(`• ${genderBadge}`);
+    return {
+      value: String(s.id),
+      label: parts.join(' '),
+    };
+  }, []);
+
+  const allFormattedSupplierOptions = useMemo(
+    () => effectiveSuppliersList.map(formatSupplierOption),
+    [effectiveSuppliersList, formatSupplierOption]
+  );
+
+  const filteredProductSupplierOptions = useMemo(() => {
+    return effectiveSuppliersList
+      .filter((s) => {
+        if (pSupplierGenderFilter === 'all') return true;
+        const gc = String(s.gender_category || '').trim();
+        const isBoth = gc === 'كلاهما' || gc === 'مشترك' || gc === 'both';
+        if (isBoth) return true;
+        if (pSupplierGenderFilter === 'رجالي') return gc === 'رجالي' || gc === 'men';
+        if (pSupplierGenderFilter === 'حريمي') return gc === 'حريمي' || gc === 'women';
+        return true;
+      })
+      .map(formatSupplierOption);
+  }, [effectiveSuppliersList, pSupplierGenderFilter, formatSupplierOption]);
 
   useEffect(() => {
     fetchDropdownOptions();
@@ -1063,7 +1113,8 @@ total: 0,
     setSelectedImageFile(null);
     setImagePreviewUrl(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
-    setPSupplierId(suppliers[0]?.id ? String(suppliers[0].id) : '');
+    setPSupplierGenderFilter('all');
+    setPSupplierId(effectiveSuppliersList[0]?.id ? String(effectiveSuppliersList[0].id) : '');
     fetchDropdownOptions();
     setIsRentalProduct(false);
     setShowProductModal(true);
@@ -1132,7 +1183,8 @@ total: 0,
     setSelectedImageFile(null);
     setImagePreviewUrl(p.image_url || null);
     if (fileInputRef.current) fileInputRef.current.value = '';
-    setPSupplierId(p.preferred_supplier_id ? String(p.preferred_supplier_id) : (suppliers[0]?.id ? String(suppliers[0].id) : ''));
+    setPSupplierGenderFilter('all');
+    setPSupplierId(p.preferred_supplier_id ? String(p.preferred_supplier_id) : (effectiveSuppliersList[0]?.id ? String(effectiveSuppliersList[0].id) : ''));
     fetchDropdownOptions();
     setShowProductModal(true);
   };
@@ -2325,6 +2377,7 @@ total: 0,
         setShowSupplierModal(false);
         lastFetchedSupplierQueryRef.current = '';
         fetchSuppliers({ force: true });
+        fetchDropdownOptions();
       } else {
         payload.created_at = sCreatedAt || getCairoDateString();
         await api.post('/suppliers', payload);
@@ -2335,6 +2388,7 @@ total: 0,
         setSupplierPagination((prev) => ({ ...prev, page: 1 }));
         lastFetchedSupplierQueryRef.current = '';
         fetchSuppliers({ search: '', sort: 'latest', page: 1, force: true });
+        fetchDropdownOptions();
       }
     } catch (err) {
       toast.error(err.message || 'فشل حفظ بيانات المورد');
@@ -4049,22 +4103,41 @@ total: 0,
 
             {/* SUPPLIER */}
             <div className="space-y-1.5 sm:col-span-1">
-              <label className="text-xs font-bold text-slate-700">المورد التابع له</label>
-              <select
-                value={pSupplierId}
-                onChange={(e) => setPSupplierId(e.target.value)}
-                className="w-full bg-white border-2 border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600 min-h-[42px]"
-              >
-                {suppliers.length === 0 ? (
-                  <option value="">لا يوجد موردين مسجلين</option>
-                ) : (
-                  suppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} {s.company ? `(${s.company})` : ''}
-                    </option>
-                  ))
-                )}
-              </select>
+              <div className="flex items-center justify-between gap-1.5">
+                <label className="text-xs font-bold text-slate-700">المورد التابع له</label>
+                <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+                  {[
+                    { id: 'all', label: 'الكل' },
+                    { id: 'رجالي', label: '👔 رجالي' },
+                    { id: 'حريمي', label: '👗 حريمي' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPSupplierGenderFilter(opt.id)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-black transition-all cursor-pointer ${
+                        pSupplierGenderFilter === opt.id
+                          ? opt.id === 'حريمي'
+                            ? 'bg-rose-500 text-white shadow-2xs'
+                            : opt.id === 'رجالي'
+                            ? 'bg-blue-600 text-white shadow-2xs'
+                            : 'bg-slate-800 text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <SearchableCombobox
+                value={String(pSupplierId || '')}
+                onChange={(val) => setPSupplierId(val)}
+                options={filteredProductSupplierOptions}
+                placeholder="اختر أو ابحث عن المورد..."
+                searchPlaceholder="ابحث باسم المورد أو الشركة..."
+                isLoading={loadingDropdowns}
+              />
             </div>
 
             {/* CATEGORY / CLASSIFICATION */}
@@ -5371,7 +5444,7 @@ total: 0,
       <SupplierReturnModal
         isOpen={showReturnModal}
         onClose={() => setShowReturnModal(false)}
-        suppliers={suppliers}
+        suppliers={effectiveSuppliersList}
         initialSupplierId={returnSupplierId}
         branches={branches}
         activeBranchId={activeBranchId}
@@ -5395,20 +5468,16 @@ total: 0,
       >
         <form onSubmit={handleSupplySubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="text-xs font-bold text-slate-700">المورد *</label>
-            <select
-              value={supplySupplierId}
-              onChange={(e) => setSupplySupplierId(e.target.value)}
-              className="w-full bg-white border-2 border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600"
+            <SearchableCombobox
+              label="المورد *"
               required
-            >
-              <option value="">اختر المورد...</option>
-              {suppliers.map((s) => (
-                <option key={s.id} value={s.id.toString()}>
-                  {s.name} ({s.company || 'مورد'})
-                </option>
-              ))}
-            </select>
+              value={String(supplySupplierId || '')}
+              onChange={(val) => setSupplySupplierId(val)}
+              options={allFormattedSupplierOptions}
+              placeholder="اختر أو ابحث عن المورد..."
+              searchPlaceholder="ابحث باسم المورد..."
+              isLoading={loadingDropdowns}
+            />
           </div>
 
           <div className="space-y-1.5">

@@ -16,16 +16,28 @@ async function getSupplierOptions(query = {}) {
     params.push(likePattern(query.search));
     where.push(`(s.name ILIKE $${params.length} OR s.phone ILIKE $${params.length} OR s.code ILIKE $${params.length})`);
   }
+  if (query.gender_category && query.gender_category !== 'all') {
+    const gc = String(query.gender_category).trim();
+    if (gc === 'رجالي' || gc === 'men') {
+      where.push(`s.gender_category IN ('رجالي', 'men', 'كلاهما', 'مشترك', 'both')`);
+    } else if (gc === 'حريمي' || gc === 'women') {
+      where.push(`s.gender_category IN ('حريمي', 'women', 'كلاهما', 'مشترك', 'both')`);
+    } else {
+      params.push(gc);
+      where.push(`s.gender_category = $${params.length}`);
+    }
+  }
   if (query.include_archived !== 'true') {
     where.push('COALESCE(s.is_active, TRUE) = TRUE');
   }
 
-  const limit = clampInt(query.limit, 50, 10, 100);
+  const isAll = query.all === 'true' || query.all === true;
+  const limit = isAll ? 2000 : clampInt(query.limit, 50, 10, 500);
   params.push(limit);
   const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const { rows } = await db.query(
-    `SELECT id, name, code, gender_category
+    `SELECT id, name, code, company_name, gender_category
      FROM suppliers s
      ${whereClause}
      ORDER BY name, id

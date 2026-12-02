@@ -1833,6 +1833,8 @@ export function POS() {
         items: currentCart.map((i) => ({
           name: i.name,
           category: i.category,
+          barcode: i.barcode || '',
+          color: i.color || '',
           size: i.size,
           quantity: i.quantity,
           price: i.price,
@@ -2556,6 +2558,10 @@ export function POS() {
           const original = selectedReturnOrder.items.find((oi) => (oi.inventory_id || oi.id) === ri.id);
           return {
             name: original?.name || 'صنف مرتجع',
+            category: original?.category || '',
+            barcode: original?.barcode || '',
+            color: original?.color || '',
+            size: ri.size || original?.size || '',
             quantity: ri.quantity,
             price: ri.price,
           };

@@ -12,6 +12,7 @@ import {
 import Modal from '../ui/Modal';
 import Button from '../ui/Button';
 import Input from '../ui/Input';
+import SearchableCombobox from '../forms/SearchableCombobox';
 import api from '../../services/api/client';
 import { useToast } from '../../context/ToastContext';
 
@@ -458,19 +459,23 @@ export default function SupplierReturnModal({
       <form onSubmit={handleSubmit} className="space-y-4">
         <div className={`grid grid-cols-1 ${!isBranchScoped ? 'sm:grid-cols-2' : ''} gap-3`}>
           <div className="space-y-1.5">
-            <label className="text-xs font-bold text-slate-700">المورد *</label>
-            <select
-              value={supplierId}
-              onChange={(e) => setSupplierId(e.target.value)}
-              className="w-full h-10 bg-white border-2 border-slate-200 rounded-xl px-3 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600"
+            <SearchableCombobox
+              label="المورد *"
               required
-            >
-              {suppliers.map((s) => (
-                <option key={s.id} value={s.id.toString()}>
-                  {s.name} ({s.company || 'مورد'})
-                </option>
-              ))}
-            </select>
+              value={String(supplierId || '')}
+              onChange={(val) => setSupplierId(val)}
+              options={suppliers.map((s) => {
+                const gc = String(s.gender_category || '').trim();
+                const badge = gc === 'حريمي' || gc === 'women' ? 'حريمي 👗' : gc === 'رجالي' || gc === 'men' ? 'رجالي 👔' : gc === 'كلاهما' || gc === 'مشترك' || gc === 'both' ? 'كلاهما 🚻' : '';
+                const comp = s.company_name || s.company;
+                return {
+                  value: String(s.id),
+                  label: `${s.name}${comp ? ` (${comp})` : ''}${badge ? ` • ${badge}` : ''}`,
+                };
+              })}
+              placeholder="اختر أو ابحث عن المورد..."
+              searchPlaceholder="ابحث باسم المورد..."
+            />
           </div>
 
           {!isBranchScoped && (
