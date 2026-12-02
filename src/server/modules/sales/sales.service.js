@@ -12,26 +12,72 @@ const { adjustInventoryStock } = require('../inventory/inventory.helpers');
 const { resolveEffectiveBranchId, validateBranchAccess, hasBranchAccess } = require('../../middleware/branchScope.middleware');
 const { isBranchScopedUser } = require('../../../shared/constants/permissions');
 
-function buildVariantBarcodeSql(itemAlias = 'oi', branchExpr = 'o.branch_id', hasColor = true) {
-  const colorFilter = hasColor
-    ? `AND (
-          NULLIF(TRIM(COALESCE(${itemAlias}.color, '')), '') IS NULL
-          OR LOWER(TRIM(COALESCE(sz.color_name, ''))) = LOWER(TRIM(COALESCE(${itemAlias}.color, '')))
-        )`
-    : '';
-  return `COALESCE(
-    (
-      SELECT NULLIF(TRIM(sz.barcode), '')
-      FROM inventory_sizes sz
-      WHERE sz.inventory_id = ${itemAlias}.inventory_id
-        AND LOWER(TRIM(COALESCE(sz.size_name, ''))) = LOWER(TRIM(COALESCE(${itemAlias}.size, '')))
-        ${colorFilter}
-        AND NULLIF(TRIM(sz.barcode), '') IS NOT NULL
-      ORDER BY CASE WHEN sz.branch_id = ${branchExpr} THEN 0 ELSE 1 END, sz.id
-      LIMIT 1
-    ),
-    i.barcode
-  )`;
+async function enrichOrdersWithVariantDetails(ordersList = []) {
+  try {
+    const orders = Array.isArray(ordersList) ? ordersList : [ordersList];
+    const invIds = new Set();
+    for (const o of orders) {
+      if (!o || !Array.isArray(o.items)) continue;
+      for (const it of o.items) {
+        const id = Number(it?.inventory_id || it?.id);
+        if (Number.isFinite(id) && id > 0) invIds.add(id);
+      }
+    }
+    if (invIds.size === 0) return ordersList;
+
+    const idList = Array.from(invIds);
+    const placeholders = idList.map((_, idx) => `$${idx + 1}`).join(', ');
+    const { rows: sizeRows } = await db.query(
+      `SELECT inventory_id, branch_id, size_name, color_name, barcode
+       FROM inventory_sizes
+       WHERE inventory_id IN (${placeholders})`,
+      idList
+    );
+    if (!sizeRows || sizeRows.length === 0) return ordersList;
+
+    const byInv = new Map();
+    for (const sz of sizeRows) {
+      const k = Number(sz.inventory_id);
+      if (!byInv.has(k)) byInv.set(k, []);
+      byInv.get(k).push(sz);
+    }
+
+    for (const o of orders) {
+      if (!o || !Array.isArray(o.items)) continue;
+      const oBranch = Number(o.branch_id || 0);
+      for (const it of o.items) {
+        const id = Number(it?.inventory_id || it?.id);
+        const candidates = byInv.get(id);
+        if (!candidates || candidates.length === 0) continue;
+
+        const sizeKey = String(it.size || '').trim().toLowerCase();
+        const colorKey = String(it.color || '').trim().toLowerCase();
+
+        // Prefer exact size + branch match, then size match, then any variant with barcode/color
+        let match = null;
+        if (sizeKey) {
+          match =
+            candidates.find((s) => String(s.size_name || '').trim().toLowerCase() === sizeKey && Number(s.branch_id || 0) === oBranch && (!colorKey || String(s.color_name || '').trim().toLowerCase() === colorKey)) ||
+            candidates.find((s) => String(s.size_name || '').trim().toLowerCase() === sizeKey && Number(s.branch_id || 0) === oBranch) ||
+            candidates.find((s) => String(s.size_name || '').trim().toLowerCase() === sizeKey);
+        } else if (candidates.length === 1) {
+          match = candidates[0];
+        }
+
+        if (match) {
+          if (match.barcode && String(match.barcode).trim()) {
+            it.barcode = String(match.barcode).trim();
+          }
+          if ((!it.color || !String(it.color).trim()) && match.color_name && String(match.color_name).trim()) {
+            it.color = String(match.color_name).trim();
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('enrichOrdersWithVariantDetails warning:', err.message);
+  }
+  return ordersList;
 }
 
 async function getInvoiceCounterResetFilter(dbOrTx, branchId) {
@@ -94,10 +140,11 @@ async function listOrders(query = {}, user = null, req = null) {
            b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
            json_agg(json_build_object(
              'id', i.id,
+             'inventory_id', oi.inventory_id,
              'name', i.name,
               'category', i.category,
-              'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
-              'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
+              'barcode', i.barcode,
+              'color', i.color,
               'size', COALESCE(oi.size, i.size_cut),
               'image_url', i.image_url,
               'quantity', oi.quantity, 
@@ -208,16 +255,18 @@ async function listOrders(query = {}, user = null, req = null) {
       items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
       payment_splits: typeof r.payment_splits === 'string' ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })() : r.payment_splits,
     }));
+    await enrichOrdersWithVariantDetails(parsedRows);
     return paginatedPayload(parsedRows, countRes.rows[0]?.total || 0, pagination, 'orders');
   }
 
   selectQuery += ' LIMIT 100';
   const { rows } = await db.query(selectQuery, queryParams);
-  return (rows || []).map((r) => ({
+  const parsedRows = (rows || []).map((r) => ({
     ...r,
     items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
     payment_splits: typeof r.payment_splits === 'string' ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })() : r.payment_splits,
   }));
+  return enrichOrdersWithVariantDetails(parsedRows);
 }
 
 async function createOrder(body, user, req) {
@@ -931,8 +980,7 @@ async function getOrderDetails(id, user) {
   }
 
   const { rows: itemRows } = await db.query(
-    `SELECT oi.*, i.name, ${buildVariantBarcodeSql('oi', String(Number(order.branch_id || 1)), true)} as barcode,
-            i.category, i.size_cut, COALESCE(NULLIF(TRIM(oi.color), ''), i.color) as color,
+    `SELECT oi.*, i.name, i.barcode, i.category, i.size_cut, i.color,
             COALESCE(SUM(ret.returned_qty), 0)::int as returned_quantity
      FROM order_items oi
      LEFT JOIN inventory i ON oi.inventory_id = i.id
@@ -951,11 +999,13 @@ async function getOrderDetails(id, user) {
     [resolvedId]
   );
 
-  return {
+  const resultOrder = {
     ...order,
     payment_splits: typeof order.payment_splits === 'string' ? (() => { try { return JSON.parse(order.payment_splits); } catch { return null; } })() : order.payment_splits,
     items: itemRows,
   };
+  await enrichOrdersWithVariantDetails(resultOrder);
+  return resultOrder;
 }
 
 async function updateOrder(id, body, user, req = null) {
@@ -1436,10 +1486,11 @@ async function searchOrders(queryStr, branchId, user) {
               b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
               json_agg(json_build_object(
                 'id', i.id,
+                'inventory_id', oi.inventory_id,
                 'name', i.name,
                 'category', i.category,
-                'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
-                'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
+                'barcode', i.barcode,
+                'color', i.color,
                 'size', COALESCE(oi.size, i.size_cut),
                 'image_url', i.image_url,
                 'quantity', oi.quantity, 
@@ -1458,11 +1509,12 @@ async function searchOrders(queryStr, branchId, user) {
        LIMIT 50`,
       offParams
     );
-    return (rows || []).map((r) => ({
+    const parsedRows = (rows || []).map((r) => ({
       ...r,
       items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
       payment_splits: typeof r.payment_splits === 'string' ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })() : r.payment_splits,
     }));
+    return enrichOrdersWithVariantDetails(parsedRows);
   }
 
   const cleanQuery = typeof queryStr === 'string' ? queryStr.replace(/^cashier-/i, '').replace(/^#/i, '').trim() : String(queryStr || '');
@@ -1499,10 +1551,11 @@ async function searchOrders(queryStr, branchId, user) {
             b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
             json_agg(json_build_object(
               'id', i.id,
+              'inventory_id', oi.inventory_id,
               'name', i.name,
               'category', i.category,
-               'barcode', ${buildVariantBarcodeSql('oi', 'o.branch_id', true)},
-               'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
+               'barcode', i.barcode,
+               'color', i.color,
                'size', COALESCE(oi.size, i.size_cut),
                'image_url', i.image_url,
                'quantity', oi.quantity, 
@@ -1521,11 +1574,12 @@ async function searchOrders(queryStr, branchId, user) {
      LIMIT 10`,
     params
   );
-  return (rows || []).map((r) => ({
+  const parsedRows = (rows || []).map((r) => ({
     ...r,
     items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
     payment_splits: typeof r.payment_splits === 'string' ? (() => { try { return JSON.parse(r.payment_splits); } catch { return null; } })() : r.payment_splits,
   }));
+  return enrichOrdersWithVariantDetails(parsedRows);
 }
 
 async function createReturn(body, user, req) {
@@ -1850,9 +1904,10 @@ async function listReturns(query = {}, user = null, req = null) {
            b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
            json_agg(json_build_object(
              'id', i.id,
+             'inventory_id', ri.inventory_id,
              'name', i.name,
              'category', i.category,
-             'barcode', ${buildVariantBarcodeSql('ri', 'r.branch_id', false)},
+             'barcode', i.barcode,
              'color', i.color,
              'size', COALESCE(ri.size, i.size_cut),
              'image_url', i.image_url,
@@ -1945,14 +2000,16 @@ async function listReturns(query = {}, user = null, req = null) {
       ...r,
       items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
     }));
+    await enrichOrdersWithVariantDetails(parsedRows);
     return paginatedPayload(parsedRows, countRes.rows[0]?.total || 0, pagination, 'returns');
   }
 
   const { rows } = await db.query(selectQuery, queryParams);
-  return (rows || []).map((r) => ({
+  const parsedRows = (rows || []).map((r) => ({
     ...r,
     items: typeof r.items === 'string' ? (() => { try { return JSON.parse(r.items); } catch { return []; } })() : (Array.isArray(r.items) ? r.items : []),
   }));
+  return enrichOrdersWithVariantDetails(parsedRows);
 }
 
 async function getOrderByBranchInvoice(invoiceNumber, branchId = null, user = null) {
