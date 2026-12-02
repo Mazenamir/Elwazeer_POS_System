@@ -579,7 +579,7 @@ async function runTests() {
   // --------------------------------------------------------------------------
   console.log('\n>>> TEST SUITE 7: Barcode Extraction & Sync Replay Safety');
 
-  // 7.1 extractProductSizes preserves per-size barcode, name, category, and price
+  // 7.1 extractProductSizes preserves per-size barcode for rental batches, stock_level, and price
   let extractOk = false;
   try {
     const { extractProductSizes } = await import('../src/renderer/utils/barcodePrint.js');
@@ -589,6 +589,7 @@ async function runTests() {
       category: 'بدل',
       price: 500,
       barcode: 'PARENTBC',
+      is_rental_batch: true,
       sizes: [
         { id: 101, size_name: '44', color_name: 'أسود', stock_level: 1, barcode: 'RENT-44', price: 500 },
         { id: 102, size_name: '46', color_name: 'أسود', stock_level: 2, barcode: 'RENT-46', price: 550 },
