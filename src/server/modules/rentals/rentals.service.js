@@ -98,8 +98,8 @@ async function listRentalInventory(query = {}, user = null, req = null) {
         ${stockFilter}
     )`);
     where.push(`(
-      (SELECT allowed_gender FROM branches WHERE id = $${branchParamIdx}) = 'both'
-      OR ri.gender = 'both'
+      COALESCE((SELECT allowed_gender FROM branches WHERE id = $${branchParamIdx}), 'both') = 'both'
+      OR COALESCE(ri.gender, 'both') = 'both'
       OR ri.gender = (SELECT allowed_gender FROM branches WHERE id = $${branchParamIdx})
     )`);
   }

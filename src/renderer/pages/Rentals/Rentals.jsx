@@ -40,6 +40,7 @@ import { Card, CardHeader } from '../../components/ui/Card';
 import StatCard from '../../components/ui/StatCard';
 import { printElement } from '../../utils/print';
 import { ThermalReceipt } from '../../components/receipts';
+import SearchableCombobox from '../../components/forms/SearchableCombobox';
 
 
 const STATUS_MAP = {
@@ -324,7 +325,7 @@ export function Rentals() {
   const loadLookups = useCallback(async () => {
     try {
       const branchParam = (activeBranchId && activeBranchId !== 'all') ? `?branch_id=${activeBranchId}` : '';
-      const invUrl = `/rental-inventory${branchParam}`;
+      const invUrl = (activeBranchId && activeBranchId !== 'all') ? `/rental-inventory?all=true&branch_id=${activeBranchId}` : '/rental-inventory?all=true';
       const optUrl = `/employees/active-sellers${branchParam}`;
       const empUrl = `/employees${branchParam}`;
 
@@ -371,10 +372,17 @@ export function Rentals() {
   }, []);
 
   useEffect(() => {
-    if (showCreateModal && (!employees.length || !rentalInventory.length)) {
+    if (showCreateModal) {
       loadLookups();
     }
-  }, [showCreateModal, employees.length, rentalInventory.length, loadLookups]);
+  }, [showCreateModal, loadLookups]);
+
+  const rentalInventoryOptions = useMemo(() => {
+    return (rentalInventory || []).map((item) => ({
+      value: item.id.toString(),
+      label: `#${item.id} - ${item.name}${item.barcode ? ` [باركود: ${item.barcode}]` : ''}${item.category ? ` (${item.category})` : ''}${item.color ? ` (${item.color})` : ''}${item.size_cut ? ` [${item.size_cut}]` : ''} - سعر الإيجار: ${Number(item.rental_price || item.price || 0).toLocaleString()} ج.م`,
+    }));
+  }, [rentalInventory]);
 
   // Search customers on typing (debounced)
   const searchCustomers = (query) => {
@@ -2048,23 +2056,19 @@ export function Rentals() {
             </div>
 
             {/* Selector from Rental Inventory */}
-            <div className="flex gap-2">
-              <select
-                value={selectedInventoryItemId}
-                onChange={(e) => {
-                  setSelectedInventoryItemId(e.target.value);
-                  if (e.target.value) handleAddInventoryItem(e.target.value);
-                }}
-                className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-600"
-              >
-                <option value="">اختر بدلة / قطعة من مخزون التأجير للإضافة...</option>
-                {rentalInventory.map((item) => (
-                  <option key={item.id} value={item.id.toString()}>
-                    #{item.id} - {item.name} {item.barcode ? `[باركود: ${item.barcode}]` : ''} {item.category ? `(${item.category})` : ''} {item.color ? `(${item.color})` : ''}{' '}
-                    {item.size_cut ? `[${item.size_cut}]` : ''} - سعر الإيجار: {Number(item.rental_price || item.price || 0).toLocaleString()} ج.م
-                  </option>
-                ))}
-              </select>
+            <div className="flex gap-2 items-start">
+              <div className="flex-1">
+                <SearchableCombobox
+                  value={selectedInventoryItemId}
+                  onChange={(val) => {
+                    setSelectedInventoryItemId(val);
+                    if (val) handleAddInventoryItem(val);
+                  }}
+                  options={rentalInventoryOptions}
+                  placeholder="اختر أو ابحث عن بدلة / قطعة من مخزون التأجير..."
+                  searchPlaceholder="ابحث بالاسم أو الباركود أو المقاس أو اللون..."
+                />
+              </div>
               <Button
                 type="button"
                 variant="primary"
