@@ -119,20 +119,23 @@ export default function MatrixVariantGenerator({
     return list;
   }, [existingColors, savedCustomColors]);
 
-  // Combine default letter & numeric sizes with DB sizes and locally saved custom sizes
+  // Combine default letter & numeric sizes with clean DB sizes and locally saved custom sizes
   const { allLetterSizes, allNumberSizes } = useMemo(() => {
     const numList = [...NUMBER_SIZES];
     const numSeen = new Set(NUMBER_SIZES.map((s) => s.toLowerCase()));
     const letterList = [...LETTER_SIZES];
     const letterSeen = new Set(LETTER_SIZES.map((s) => s.toLowerCase()));
 
-    const combined = [
-      ...(Array.isArray(existingSizes) ? existingSizes : []),
-      ...savedCustomSizes,
-    ];
+    // Ignore legacy concatenated size_cut strings (e.g. "40,38,36,34,32,31,30,29") from DB
+    const cleanDbSizes = (Array.isArray(existingSizes) ? existingSizes : []).filter((szRaw) => {
+      const s = String(szRaw || '').trim();
+      return s && !/[,،]/.test(s) && s.length <= 15;
+    });
+
+    const combined = [...cleanDbSizes, ...savedCustomSizes];
     combined.forEach((szRaw) => {
       const trimmed = String(szRaw || '').trim();
-      if (!trimmed) return;
+      if (!trimmed || /[,،]/.test(trimmed)) return;
       const key = trimmed.toLowerCase();
       if (/^\d+(\.\d+)?$/.test(trimmed)) {
         if (!numSeen.has(key)) {
