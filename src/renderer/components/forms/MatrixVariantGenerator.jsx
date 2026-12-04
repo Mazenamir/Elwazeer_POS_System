@@ -61,15 +61,39 @@ export const generate12DigitBarcode = () => {
   return `20${ts}${rnd}`;
 };
 
+const CUSTOM_COLORS_STORAGE_KEY = 'elwazeer_custom_colors';
+const CUSTOM_SIZES_STORAGE_KEY = 'elwazeer_custom_sizes';
+
+const readSavedList = (key) => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((v) => String(v || '').trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeSavedList = (key, list) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(list));
+  } catch {}
+};
+
 export default function MatrixVariantGenerator({
   productSizes = [],
   setProductSizes,
   existingColors = [],
   existingSizes = [],
+  onAddCustomColor,
+  onAddCustomSize,
 }) {
   const toast = useToast();
   const [selectedColors, setSelectedColors] = useState([]);
   const [selectedSizes, setSelectedSizes] = useState([]);
+  const [savedCustomColors, setSavedCustomColors] = useState(() => readSavedList(CUSTOM_COLORS_STORAGE_KEY));
+  const [savedCustomSizes, setSavedCustomSizes] = useState(() => readSavedList(CUSTOM_SIZES_STORAGE_KEY));
   const [customColor, setCustomColor] = useState('');
   const [showCustomColorInput, setShowCustomColorInput] = useState(false);
   const [customSize, setCustomSize] = useState('');
@@ -77,21 +101,55 @@ export default function MatrixVariantGenerator({
   const [bulkStockValue, setBulkStockValue] = useState('');
   const [copiedBarcode, setCopiedBarcode] = useState(null);
 
-  // Combine default popular colors with DB colors
+  // Combine default popular colors with DB colors and locally saved custom colors
   const allColorOptions = useMemo(() => {
     const list = [...POPULAR_COLORS];
     const existingNames = new Set(POPULAR_COLORS.map((c) => c.name.toLowerCase()));
-    if (Array.isArray(existingColors)) {
-      existingColors.forEach((colorStr) => {
-        const trimmed = String(colorStr || '').trim();
-        if (trimmed && !existingNames.has(trimmed.toLowerCase())) {
-          list.push({ name: trimmed, hex: '#94A3B8' });
-          existingNames.add(trimmed.toLowerCase());
-        }
-      });
-    }
+    const combined = [
+      ...(Array.isArray(existingColors) ? existingColors : []),
+      ...savedCustomColors,
+    ];
+    combined.forEach((colorStr) => {
+      const trimmed = String(colorStr || '').trim();
+      if (trimmed && !existingNames.has(trimmed.toLowerCase())) {
+        list.push({ name: trimmed, hex: '#94A3B8' });
+        existingNames.add(trimmed.toLowerCase());
+      }
+    });
     return list;
-  }, [existingColors]);
+  }, [existingColors, savedCustomColors]);
+
+  // Combine default letter & numeric sizes with DB sizes and locally saved custom sizes
+  const { allLetterSizes, allNumberSizes } = useMemo(() => {
+    const numList = [...NUMBER_SIZES];
+    const numSeen = new Set(NUMBER_SIZES.map((s) => s.toLowerCase()));
+    const letterList = [...LETTER_SIZES];
+    const letterSeen = new Set(LETTER_SIZES.map((s) => s.toLowerCase()));
+
+    const combined = [
+      ...(Array.isArray(existingSizes) ? existingSizes : []),
+      ...savedCustomSizes,
+    ];
+    combined.forEach((szRaw) => {
+      const trimmed = String(szRaw || '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (/^\d+(\.\d+)?$/.test(trimmed)) {
+        if (!numSeen.has(key)) {
+          numList.push(trimmed);
+          numSeen.add(key);
+        }
+      } else {
+        if (!letterSeen.has(key)) {
+          letterList.push(trimmed);
+          letterSeen.add(key);
+        }
+      }
+    });
+
+    numList.sort((a, b) => Number(a) - Number(b));
+    return { allLetterSizes: letterList, allNumberSizes: numList };
+  }, [existingSizes, savedCustomSizes]);
 
   // Toggle color selection
   const toggleColor = (colorName) => {
@@ -112,12 +170,21 @@ export default function MatrixVariantGenerator({
     setSelectedSizes(presetSizes);
   };
 
-  // Add custom color
+  // Add custom color (persists locally and via API callback)
   const handleAddCustomColor = (e) => {
     e?.preventDefault();
     const clean = customColor.trim();
     if (!clean) return;
-    if (!selectedColors.includes(clean)) {
+    setSavedCustomColors((prev) => {
+      if (prev.some((c) => c.toLowerCase() === clean.toLowerCase())) return prev;
+      const next = [...prev, clean];
+      writeSavedList(CUSTOM_COLORS_STORAGE_KEY, next);
+      return next;
+    });
+    if (typeof onAddCustomColor === 'function') {
+      Promise.resolve(onAddCustomColor(clean)).catch(() => {});
+    }
+    if (!selectedColors.some((c) => c.toLowerCase() === clean.toLowerCase())) {
       setSelectedColors((prev) => [...prev, clean]);
     }
     setCustomColor('');
@@ -125,17 +192,26 @@ export default function MatrixVariantGenerator({
     toast.success(`تمت إضافة وتحديد اللون: ${clean}`);
   };
 
-  // Add custom size
+  // Add custom size (persists locally and via API callback)
   const handleAddCustomSize = (e) => {
     e?.preventDefault();
     const clean = customSize.trim();
     if (!clean) return;
-    if (!selectedSizes.includes(clean)) {
+    setSavedCustomSizes((prev) => {
+      if (prev.some((s) => s.toLowerCase() === clean.toLowerCase())) return prev;
+      const next = [...prev, clean];
+      writeSavedList(CUSTOM_SIZES_STORAGE_KEY, next);
+      return next;
+    });
+    if (typeof onAddCustomSize === 'function') {
+      Promise.resolve(onAddCustomSize(clean)).catch(() => {});
+    }
+    if (!selectedSizes.some((s) => s.toLowerCase() === clean.toLowerCase())) {
       setSelectedSizes((prev) => [...prev, clean]);
     }
     setCustomSize('');
     setShowCustomSizeInput(false);
-    toast.success(`تمت إضافة وتحديد المقاس: ${clean}`);
+    toast.success(`تمت إضافة وتثبيت المقاس: ${clean}`);
   };
 
   // Single-Color Instant Preset Trigger ("أدوس أبيض ينزل لي مقاسات تك تك")
@@ -500,14 +576,14 @@ export default function MatrixVariantGenerator({
         <div className="space-y-1.5 pt-1">
           <span className="text-[11px] font-black text-slate-500 block">مقاسات حروف:</span>
           <div className="flex flex-wrap gap-1.5">
-            {LETTER_SIZES.map((sz) => {
+            {allLetterSizes.map((sz) => {
               const isSelected = selectedSizes.includes(sz);
               return (
                 <button
                   key={sz}
                   type="button"
                   onClick={() => toggleSize(sz)}
-                  className={`w-11 h-8 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center border ${
+                  className={`min-w-[2.75rem] px-2 h-8 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center border ${
                     isSelected
                       ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
                       : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
@@ -524,14 +600,14 @@ export default function MatrixVariantGenerator({
         <div className="space-y-1.5 pt-1">
           <span className="text-[11px] font-black text-slate-500 block">مقاسات أرقام:</span>
           <div className="flex flex-wrap gap-1.5">
-            {NUMBER_SIZES.map((sz) => {
+            {allNumberSizes.map((sz) => {
               const isSelected = selectedSizes.includes(sz);
               return (
                 <button
                   key={sz}
                   type="button"
                   onClick={() => toggleSize(sz)}
-                  className={`w-10 h-8 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center border ${
+                  className={`min-w-[2.5rem] px-2 h-8 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center border ${
                     isSelected
                       ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
                       : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'

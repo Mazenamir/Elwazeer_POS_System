@@ -1313,49 +1313,84 @@ export function Rentals() {
                           <div className="text-xs text-[#777266] font-mono mt-0.5" dir="ltr">{item.customer_phone}</div>
                         </div>
 
-                        {/* Suit Details */}
-                        <div className="mt-3 p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                          <div className="font-bold text-xs text-[#24221F] flex items-center justify-between">
-                            <span>{item.suit_name || 'بدلة تأجير'}</span>
-                            {item.inventory_barcode && (
-                              <span className="font-mono text-[10px] text-slate-500 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                                #{item.inventory_barcode}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap gap-1.5 text-[11px] text-[#565147] font-bold mt-1.5">
-                            {item.color && (
-                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
-                                اللون: {item.color}
-                              </span>
-                            )}
-                            {item.size && (
-                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
-                                المقاس: {item.size}
-                              </span>
-                            )}
-                            {item.fabric && (
-                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
-                                الخامة: {item.fabric}
-                              </span>
-                            )}
-                          </div>
-
-                          {/* Multi-items / Accessories */}
-                          {Array.isArray(item.items) && item.items.length > 1 && (
-                            <div className="mt-2 pt-2 border-t border-slate-200">
-                              <span className="text-[10px] font-bold text-indigo-700">الملحقات المطلوبة:</span>
-                              <div className="flex flex-wrap gap-1 mt-1">
-                                {item.items.map((it, idx) => (
-                                  <span
-                                    key={idx}
-                                    className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 border border-indigo-200 text-indigo-800"
-                                  >
-                                    {it.name || it.product_name}
+                        {/* Suit / Multi-Items Details */}
+                        <div className="mt-3 p-2.5 rounded-xl bg-slate-50 border border-slate-100 space-y-2">
+                          {Array.isArray(item.items) && item.items.length > 0 ? (
+                            item.items.map((it, idx) => {
+                              const itName = it.name || it.product_name || item.suit_name || item.inventory_name || 'بدلة تأجير';
+                              const itColor = it.color || '';
+                              const itSize = it.size || it.size_cut || '';
+                              const itBarcode = it.barcode || '';
+                              return (
+                                <div
+                                  key={idx}
+                                  className={idx > 0 ? 'pt-2 border-t border-slate-200/80' : ''}
+                                >
+                                  <div className="font-bold text-xs text-[#24221F] flex items-center justify-between gap-1.5">
+                                    <span className="flex items-center gap-1.5">
+                                      {item.items.length > 1 && (
+                                        <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black shrink-0">
+                                          {idx + 1}
+                                        </span>
+                                      )}
+                                      <span>{itName}</span>
+                                    </span>
+                                    {itBarcode && (
+                                      <span className="font-mono text-[10px] text-slate-500 bg-white px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
+                                        #{itBarcode}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {(itColor || itSize || it.is_custom) && (
+                                    <div className="flex flex-wrap gap-1.5 text-[11px] text-[#565147] font-bold mt-1">
+                                      {itColor && (
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+                                          اللون: {itColor}
+                                        </span>
+                                      )}
+                                      {itSize && (
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+                                          المقاس: {itSize}
+                                        </span>
+                                      )}
+                                      {it.is_custom && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]">
+                                          ملحق إضافي
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <>
+                              <div className="font-bold text-xs text-[#24221F] flex items-center justify-between">
+                                <span>{item.suit_name || item.inventory_name || 'بدلة تأجير'}</span>
+                                {item.inventory_barcode && (
+                                  <span className="font-mono text-[10px] text-slate-500 bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                                    #{item.inventory_barcode}
                                   </span>
-                                ))}
+                                )}
                               </div>
-                            </div>
+                              <div className="flex flex-wrap gap-1.5 text-[11px] text-[#565147] font-bold mt-1.5">
+                                {(item.color || item.inventory_color) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+                                    اللون: {item.color || item.inventory_color}
+                                  </span>
+                                )}
+                                {(item.size || item.inventory_size) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+                                    المقاس: {item.size || item.inventory_size}
+                                  </span>
+                                )}
+                                {item.fabric && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+                                    الخامة: {item.fabric}
+                                  </span>
+                                )}
+                              </div>
+                            </>
                           )}
                         </div>
 
@@ -1715,50 +1750,80 @@ export function Rentals() {
                         )}
                       </td>
                       <td className="py-3.5">
-                        <div className="font-bold text-[#24221F] flex items-center gap-1.5">
-                          <span>{r.inventory_name || r.items?.[0]?.name || 'قطعة تأجير'}</span>
-                          {Array.isArray(r.items) && r.items.length > 1 && (
-                            <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-black">
-                              +{r.items.length - 1} ملحقات
-                            </span>
-                          )}
-                        </div>
                         {Array.isArray(r.items) && r.items.length > 1 ? (
-                          <div className="flex flex-wrap gap-1 mt-1">
-                            {r.items.map((it, idx) => (
-                              <span
-                                key={idx}
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                  it.is_custom
-                                    ? 'bg-amber-50 border border-amber-200 text-amber-800'
-                                    : 'bg-[#FAF6ED] border border-[#E6DECD] text-[#24221F]'
-                                }`}
-                              >
-                                {it.name || it.product_name}
-                              </span>
-                            ))}
+                          <div className="flex flex-col gap-1.5">
+                            {r.items.map((it, idx) => {
+                              const itName = it.name || it.product_name || 'قطعة تأجير';
+                              const itColor = it.color || '';
+                              const itSize = it.size || it.size_cut || '';
+                              const itBarcode = it.barcode || '';
+                              return (
+                                <div
+                                  key={idx}
+                                  className={`p-1.5 rounded-lg border ${
+                                    it.is_custom
+                                      ? 'bg-amber-50/70 border-amber-200'
+                                      : 'bg-[#FAF6ED]/80 border-[#E6DECD]'
+                                  }`}
+                                >
+                                  <div className="font-bold text-xs text-[#24221F] flex items-center gap-1.5">
+                                    <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black shrink-0">
+                                      {idx + 1}
+                                    </span>
+                                    <span>{itName}</span>
+                                    {it.is_custom && (
+                                      <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-black">
+                                        ملحق
+                                      </span>
+                                    )}
+                                  </div>
+                                  {(itBarcode || itColor || itSize) && (
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-1">
+                                      {itBarcode && (
+                                        <span className="font-mono text-[#777266]">#{itBarcode}</span>
+                                      )}
+                                      {itColor && (
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F]">
+                                          {itColor}
+                                        </span>
+                                      )}
+                                      {itSize && (
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F]">
+                                          {itSize}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         ) : (
-                          <div className="flex items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-0.5">
-                            {r.rental_inventory_id && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD] text-[#24221F] font-mono text-[10px]">
-                                كود: #{r.rental_inventory_id}
-                              </span>
-                            )}
-                            {r.inventory_barcode && (
-                              <span className="font-mono text-[#777266]">#{r.inventory_barcode}</span>
-                            )}
-                            {r.inventory_color && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
-                                {r.inventory_color}
-                              </span>
-                            )}
-                            {r.inventory_size && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
-                                {r.inventory_size}
-                              </span>
-                            )}
-                          </div>
+                          <>
+                            <div className="font-bold text-[#24221F] flex items-center gap-1.5">
+                              <span>{r.inventory_name || r.items?.[0]?.name || 'قطعة تأجير'}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-0.5">
+                              {r.rental_inventory_id && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD] text-[#24221F] font-mono text-[10px]">
+                                  كود: #{r.rental_inventory_id}
+                                </span>
+                              )}
+                              {r.inventory_barcode && (
+                                <span className="font-mono text-[#777266]">#{r.inventory_barcode}</span>
+                              )}
+                              {r.inventory_color && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
+                                  {r.inventory_color}
+                                </span>
+                              )}
+                              {r.inventory_size && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
+                                  {r.inventory_size}
+                                </span>
+                              )}
+                            </div>
+                          </>
                         )}
                       </td>
                       <td className="py-3.5 text-xs text-[#565147]">
@@ -3042,13 +3107,19 @@ export function Rentals() {
             items={
               Array.isArray(selectedReceiptRental.items) && selectedReceiptRental.items.length > 0
                 ? selectedReceiptRental.items.map((it) => ({
-                    name: `${it.item_type && it.item_type !== 'suit' ? `[${it.item_type}] ` : ''}${it.name || it.product_name || 'قطعة تأجير'}${it.size ? ` (${it.size})` : ''}`,
+                    name: `${it.item_type && it.item_type !== 'suit' ? `[${it.item_type}] ` : ''}${it.name || it.product_name || 'قطعة تأجير'}`,
+                    category: it.category || it.product_category || '',
+                    color: it.color || '',
+                    size: it.size || it.size_cut || '',
                     quantity: 1,
                     price: Number(it.price || it.rental_price || 0),
                   }))
                 : [
                     {
                       name: selectedReceiptRental.inventory_name || 'قطعة تأجير',
+                      category: selectedReceiptRental.inventory_category || '',
+                      color: selectedReceiptRental.inventory_color || '',
+                      size: selectedReceiptRental.inventory_size || '',
                       quantity: 1,
                       price: Number(selectedReceiptRental.total_price || 0),
                     },
@@ -3260,6 +3331,9 @@ export function Rentals() {
             items={[
               {
                 name: saleInvoiceData.inventory_name || 'قطعة تأجير محولة لبيع',
+                category: saleInvoiceData.inventory_category || '',
+                color: saleInvoiceData.inventory_color || '',
+                size: saleInvoiceData.inventory_size || '',
                 quantity: 1,
                 price: Number(saleInvoiceData.sell_price || 0),
               },

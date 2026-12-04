@@ -330,21 +330,15 @@ export function ThermalReceipt({
                     : 0;
                 const lineTotal = Math.max(0, unitPrice * qty - discAmt);
 
-                // Build secondary details line: Barcode | Color | Size
+                // Build secondary details line: Category | Color | Size
                 const detailsParts = [];
-                if (item.barcode) detailsParts.push(`باركود: ${item.barcode}`);
+                if (item.category) detailsParts.push(`التصنيف: ${item.category}`);
                 if (item.color) detailsParts.push(`اللون: ${item.color}`);
                 const itemSize = item.size || item.size_cut;
                 if (itemSize) detailsParts.push(`المقاس: ${itemSize}`);
                 const detailsText = detailsParts.join(' | ');
 
-                // Category tag appended if not already inside name
-                const catStr =
-                  item.category &&
-                  !item.name?.toLowerCase().includes(item.category.toLowerCase())
-                    ? ` (${item.category})`
-                    : '';
-                const fullItemName = `${item.name || 'صنف'}${catStr}`;
+                const fullItemName = item.name || 'صنف';
 
                 return (
                   <div key={idx} className="py-0.5">

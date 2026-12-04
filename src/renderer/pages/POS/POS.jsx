@@ -1270,6 +1270,7 @@ export function POS() {
             productId: targetInventoryId,
             size_row_id: selectedSizeObj?.id || null,
             name: product.name,
+            category: product.category || '',
             barcode: chosenBarcode || product.barcode,
             price: Number(product.price || 0),
             color: itemColor,

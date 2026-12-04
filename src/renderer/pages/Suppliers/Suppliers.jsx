@@ -4333,6 +4333,18 @@ total: 0,
                 setProductSizes={setProductSizes}
                 existingColors={colorsList}
                 existingSizes={sizesList}
+                onAddCustomColor={async (colorName) => {
+                  setColorsList((prev) =>
+                    prev.some((c) => c.toLowerCase() === colorName.toLowerCase()) ? prev : [...prev, colorName]
+                  );
+                  await api.post('/colors', { name: colorName });
+                }}
+                onAddCustomSize={async (sizeName) => {
+                  setSizesList((prev) =>
+                    prev.some((s) => s.toLowerCase() === sizeName.toLowerCase()) ? prev : [...prev, sizeName]
+                  );
+                  await api.post('/sizes', { name: sizeName });
+                }}
               />
             </div>
           </div>

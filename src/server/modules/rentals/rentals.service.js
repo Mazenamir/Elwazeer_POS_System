@@ -2563,6 +2563,7 @@ async function getRentalPreparationList(query = {}, user = null) {
 
   const { rows } = await db.query(`
     SELECT r.id,
+           r.rental_group_uuid,
            r.customer_id,
            c.name as customer_name,
            c.phone as customer_phone,
@@ -2597,8 +2598,66 @@ async function getRentalPreparationList(query = {}, user = null) {
     ORDER BY r.is_prepared ASC, r.pickup_date ASC, r.id ASC
   `, params);
 
-  const total = rows.length;
-  const preparedCount = rows.filter(r => r.is_prepared).length;
+  const groupedMap = new Map();
+  for (const row of rows) {
+    const groupKey = row.rental_group_uuid ? String(row.rental_group_uuid) : `single_${row.id}`;
+    let customArr = [];
+    if (row.custom_items) {
+      try {
+        customArr = typeof row.custom_items === 'string' ? JSON.parse(row.custom_items) : row.custom_items;
+      } catch {
+        customArr = [];
+      }
+    }
+
+    const rowItem = row.rental_inventory_id || row.inventory_name
+      ? {
+          id: row.id,
+          rental_id: row.id,
+          rental_inventory_id: row.rental_inventory_id,
+          name: row.inventory_name || 'قطعة تأجير',
+          product_name: row.inventory_name || 'قطعة تأجير',
+          category: row.inventory_category || '',
+          barcode: row.inventory_barcode || '',
+          color: row.inventory_color || '',
+          size: row.inventory_size || '',
+          size_cut: row.inventory_size || '',
+          is_custom: false,
+        }
+      : null;
+
+    if (!groupedMap.has(groupKey)) {
+      groupedMap.set(groupKey, {
+        ...row,
+        suit_name: row.inventory_name || 'بدلة تأجير',
+        color: row.inventory_color || '',
+        size: row.inventory_size || '',
+        prepared_by_name: row.prep_employee_name || null,
+        items: [
+          ...(rowItem ? [rowItem] : []),
+          ...(Array.isArray(customArr) ? customArr : []),
+        ],
+      });
+    } else {
+      const existing = groupedMap.get(groupKey);
+      existing.total_price = Number(existing.total_price || 0) + Number(row.total_price || 0);
+      existing.deposit = Number(existing.deposit || 0) + Number(row.deposit || 0);
+      existing.remaining = Number(existing.remaining || 0) + Number(row.remaining || 0);
+      existing.is_prepared = Boolean(existing.is_prepared && row.is_prepared);
+      if (rowItem) existing.items.push(rowItem);
+      if (Array.isArray(customArr) && customArr.length > 0) {
+        for (const ci of customArr) {
+          if (ci && !existing.items.some((x) => x.is_custom && x.name === ci.name && x.price === ci.price)) {
+            existing.items.push(ci);
+          }
+        }
+      }
+    }
+  }
+
+  const groupedRows = Array.from(groupedMap.values());
+  const total = groupedRows.length;
+  const preparedCount = groupedRows.filter((r) => r.is_prepared).length;
   const unpreparedCount = total - preparedCount;
 
   return {
@@ -2608,7 +2667,7 @@ async function getRentalPreparationList(query = {}, user = null) {
       preparedCount,
       unpreparedCount,
     },
-    items: rows
+    items: groupedRows
   };
 }
 
