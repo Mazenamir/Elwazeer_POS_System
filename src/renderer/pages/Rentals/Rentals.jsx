@@ -166,6 +166,8 @@ export function Rentals() {
   // Customer auto-suggestions
   const [customerSuggestions, setCustomerSuggestions] = useState([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
+  const [selectedCustomerWallet, setSelectedCustomerWallet] = useState(0);
+  const [saveChangeToWallet, setSaveChangeToWallet] = useState(false);
 
   // Return Modal State
   const [showReturnModal, setShowReturnModal] = useState(false);
@@ -198,6 +200,24 @@ export function Rentals() {
   // Thermal Receipt Modal
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [selectedReceiptRental, setSelectedReceiptRental] = useState(null);
+  const [rentalSettings, setRentalSettings] = useState({
+    rental_footer: 'يرجى إحضار هذا الإيصال عند الاستلام والتسليم • شكراً لثقتكم بنا',
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/settings').then((res) => {
+      if (cancelled || !res) return;
+      const data = res.settings || res;
+      if (data && typeof data === 'object') {
+        setRentalSettings((prev) => ({
+          ...prev,
+          ...(data.rental_footer ? { rental_footer: data.rental_footer } : {}),
+        }));
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeBranchId]);
 
   // Sale Conversion Modal State
   const [showSaleConversionModal, setShowSaleConversionModal] = useState(false);
@@ -602,7 +622,16 @@ export function Rentals() {
         ];
       }
 
-      const remaining = Math.max(0, price - paid);
+      const shouldSaveChangeToWallet = Boolean(saveChangeToWallet && paid > price && customerPhone.trim());
+      const remaining = shouldSaveChangeToWallet ? 0 : Math.max(0, price - paid);
+      const usedCustomerCredit = isSplitPayment
+        ? (splitMethod1 === 'customer_credit' ? Number(splitAmount1 || 0) : 0) + (splitMethod2 === 'customer_credit' ? Number(splitAmount2 || 0) : 0)
+        : (finalMethod === 'customer_credit' ? paid : 0);
+      if (usedCustomerCredit > 0 && usedCustomerCredit > selectedCustomerWallet + 0.01) {
+        toast.error(`رصيد محفظة العميل غير كافٍ (المتاح: ${selectedCustomerWallet.toLocaleString()} ج.م)`);
+        setSubmitting(false);
+        return;
+      }
 
       // Separate inventory items from custom accessories
       const invItems = bookingItems.filter((it) => !it.is_custom && it.id);
@@ -631,6 +660,7 @@ export function Rentals() {
         seller_id: sellerId ? Number(sellerId) : null,
         payment_method: finalMethod,
         payment_splits: splitsArray ? JSON.stringify(splitsArray) : null,
+        save_change_to_wallet: shouldSaveChangeToWallet,
         notes: notes.trim(),
       };
 
@@ -642,6 +672,8 @@ export function Rentals() {
       setCustomerName('');
       setCustomerPhone('');
       setNationalId('');
+      setSelectedCustomerWallet(0);
+      setSaveChangeToWallet(false);
       setBookingItems([]);
       setSelectedInventoryItemId('');
       setTotalPrice('');
@@ -2037,6 +2069,7 @@ export function Rentals() {
                       onClick={() => {
                         setCustomerName(c.name);
                         setCustomerPhone(c.phone);
+                        setSelectedCustomerWallet(Number(c.wallet_balance || 0));
                         if (c.national_id) setNationalId(c.national_id);
                         setShowSuggestions(false);
                       }}
@@ -2406,6 +2439,9 @@ export function Rentals() {
                     <option value="bank_transfer">انستاباي / بنكي</option>
                     <option value="card">بطاقة (فيزا)</option>
                     <option value="wallet">فودافون كاش</option>
+                    {selectedCustomerWallet > 0 && (
+                      <option value="customer_credit">رصيد محفظة العميل ({selectedCustomerWallet.toLocaleString()} ج.م)</option>
+                    )}
                     <option value="debt">آجل / متبقي</option>
                   </select>
                 ) : (
@@ -2436,6 +2472,7 @@ export function Rentals() {
                         { id: 'bank_transfer', label: 'انستاباي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${selectedCustomerWallet.toLocaleString()})` }] : []),
                       ].map((m) => (
                         <button
                           key={m.id}
@@ -2484,6 +2521,7 @@ export function Rentals() {
                         { id: 'bank_transfer', label: 'انستاباي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${selectedCustomerWallet.toLocaleString()})` }] : []),
                       ].map((m) => (
                         <button
                           key={m.id}
@@ -2516,6 +2554,26 @@ export function Rentals() {
                 </div>
               </div>
             )}
+            {(() => {
+              const effectivePaidNow = isSplitPayment
+                ? ((Number(splitAmount1) || 0) + (Number(splitAmount2) || 0))
+                : (Number(paidAmount) || 0);
+              const extraPaid = Math.max(0, effectivePaidNow - (Number(totalPrice) || 0));
+              if (extraPaid <= 0 || !customerPhone.trim()) return null;
+              return (
+                <label className="flex items-center gap-2.5 p-3 rounded-2xl bg-emerald-50 border border-emerald-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={saveChangeToWallet}
+                    onChange={(e) => setSaveChangeToWallet(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded"
+                  />
+                  <span className="text-xs font-black text-emerald-900">
+                    ترحيل الباقي ({extraPaid.toLocaleString()} ج.م) إلى محفظة العميل
+                  </span>
+                </label>
+              );
+            })()}
           </div>
 
           {/* Notes */}
@@ -3036,6 +3094,7 @@ export function Rentals() {
               <option value="bank_transfer">انستاباي / تحويل بنكي</option>
               <option value="card">بطاقة (فيزا)</option>
               <option value="wallet">فودافون كاش</option>
+              <option value="customer_credit">رصيد محفظة العميل</option>
             </select>
           </div>
 
@@ -3101,6 +3160,8 @@ export function Rentals() {
             cardAmount={Number(selectedReceiptRental.card_amount || 0)}
             walletAmount={Number(selectedReceiptRental.wallet_amount || 0)}
             bankTransferAmount={Number(selectedReceiptRental.bank_transfer_amount || 0)}
+            customerCreditAmount={Number(selectedReceiptRental.customer_credit_amount || 0)}
+            walletOverpaymentAmount={Number(selectedReceiptRental.wallet_overpayment_amount || 0)}
             branchName={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.name || 'الفرع الرئيسي'}
             storePhone={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.phone || ''}
             storeAddress={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.location || ''}
@@ -3132,7 +3193,7 @@ export function Rentals() {
             remainingAmount={Number(selectedReceiptRental.remaining || 0)}
             pickupDate={selectedReceiptRental.pickup_date}
             returnDate={selectedReceiptRental.return_date}
-            footerMessage="يرجى إحضار هذا الإيصال عند الاستلام والتسليم • شكراً لثقتكم بنا"
+            footerMessage={rentalSettings.rental_footer || 'يرجى إحضار هذا الإيصال عند الاستلام والتسليم • شكراً لثقتكم بنا'}
             onPrint={() => printElement('printable-rental-receipt', `إيصال حجز تأجير #${selectedReceiptRental.id}`)}
             onClose={() => setShowReceiptModal(false)}
           />
@@ -3277,6 +3338,7 @@ export function Rentals() {
               <option value="bank_transfer">انستاباي / تحويل بنكي</option>
               <option value="card">بطاقة (فيزا)</option>
               <option value="wallet">فودافون كاش</option>
+              <option value="customer_credit">رصيد محفظة العميل</option>
             </select>
           </div>
 

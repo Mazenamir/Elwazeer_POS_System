@@ -8,6 +8,7 @@ const { parsePagination, appendPagination, paginatedPayload } = require('../../.
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { resolveOrderId, resolveBranchInvoiceOrder } = require('./sales.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
+const { applyWalletMutationPg } = require('../customers/customers.service');
 const { adjustInventoryStock } = require('../inventory/inventory.helpers');
 const { resolveEffectiveBranchId, validateBranchAccess, hasBranchAccess } = require('../../middleware/branchScope.middleware');
 const { isBranchScopedUser } = require('../../../shared/constants/permissions');
@@ -568,7 +569,9 @@ async function createOrder(body, user, req) {
     let p_card = 0;
     let p_wallet = 0;
     let p_bank = 0;
+    let p_customer_credit = 0;
     let cleanSplits = null;
+    const saveChangeToWallet = Boolean(body?.save_change_to_wallet);
 
     if (Array.isArray(parsedSplits) && parsedSplits.length > 0) {
       cleanSplits = [];
@@ -584,6 +587,7 @@ async function createOrder(body, user, req) {
         else if (normM === 'card') p_card = roundCurrency(p_card + amt);
         else if (normM === 'bank_transfer') p_bank = roundCurrency(p_bank + amt);
         else if (normM === 'wallet') p_wallet = roundCurrency(p_wallet + amt);
+        else if (normM === 'customer_credit') p_customer_credit = roundCurrency(p_customer_credit + amt);
       }
 
       if (cleanSplits.length > 1) {
@@ -606,6 +610,8 @@ async function createOrder(body, user, req) {
         p_bank = roundedPaid;
       } else if (normM === 'wallet') {
         p_wallet = roundedPaid;
+      } else if (normM === 'customer_credit') {
+        p_customer_credit = roundedPaid;
       } else if (normM === 'debt') {
         finalPaymentMethod = 'debt';
         if (roundedPaid > 0) {
@@ -614,9 +620,26 @@ async function createOrder(body, user, req) {
       }
     }
 
-    const effectivePaid = cleanSplits && cleanSplits.length > 0 ? roundCurrency(p_cash + p_card + p_wallet + p_bank) : roundedPaid;
+    if (p_customer_credit > 0 && !customerId) {
+      const err = new Error('يجب اختيار عميل مسجل للدفع من رصيد محفظة العميل');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const effectivePaid = cleanSplits && cleanSplits.length > 0 ? roundCurrency(p_cash + p_card + p_wallet + p_bank + p_customer_credit) : roundedPaid;
     const effectiveChange = roundCurrency(Math.max(0, effectivePaid - finalTotalAmount));
-    if (cleanSplits && cleanSplits.length > 0) {
+    if (effectiveChange > 0 && saveChangeToWallet) {
+      if (!customerId) {
+        const err = new Error('يجب اختيار عميل مسجل لترحيل الباقي إلى محفظته');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (p_customer_credit > 0 && effectiveChange > (effectivePaid - p_customer_credit)) {
+        const err = new Error('لا يمكن ترحيل باقي يتجاوز المبلغ المدفوع فعلياً');
+        err.statusCode = 400;
+        throw err;
+      }
+    } else if (cleanSplits && cleanSplits.length > 0) {
       if (effectiveChange > 0 && effectiveChange > p_cash) {
         const err = new Error('لا يمكن صرف باقي نقدي يتجاوز المبلغ النقدي المستلم');
         err.statusCode = 400;
@@ -627,7 +650,9 @@ async function createOrder(body, user, req) {
       err.statusCode = 400;
       throw err;
     }
-    const netCash = roundCurrency(Math.max(0, p_cash - effectiveChange));
+    const walletOverpayment = (effectiveChange > 0 && saveChangeToWallet) ? effectiveChange : 0;
+    const reportedChange = (effectiveChange > 0 && saveChangeToWallet) ? 0 : effectiveChange;
+    const netCash = (effectiveChange > 0 && saveChangeToWallet) ? p_cash : roundCurrency(Math.max(0, p_cash - effectiveChange));
     const netPaid = roundCurrency(Math.min(effectivePaid, finalTotalAmount));
     const paymentSplitsJson = cleanSplits && cleanSplits.length > 1 ? JSON.stringify(cleanSplits) : null;
 
@@ -639,21 +664,70 @@ async function createOrder(body, user, req) {
         customer_id, total_amount, order_date, branch_id, payment_method,
         seller_id, paid_amount, change_amount, invoice_discount, invoice_discount_type,
         branch_invoice_number, offline_uuid,
-        cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits,
+        cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, payment_splits,
         total_cost_price, profit, order_source
       ) 
-       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'cashier')
+       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'cashier')
        RETURNING id, branch_invoice_number, order_date`,
       [
         customerId, finalTotalAmount, b_id, finalPaymentMethod,
-        sellerId, netPaid, effectiveChange, invDiscountVal, invDiscountType,
+        sellerId, netPaid, reportedChange, invDiscountVal, invDiscountType,
         nextBranchInvoiceNumber, orderOfflineUuid,
-        netCash, p_card, p_wallet, p_bank, paymentSplitsJson,
+        netCash, p_card, p_wallet, p_bank, p_customer_credit, walletOverpayment, paymentSplitsJson,
         calculatedTotalCost, orderProfit
       ]
     );
     const newOrderId = orderResult.rows[0].id;
     const newOrderDate = orderResult.rows[0].order_date || null;
+
+    let customerWalletAfter = null;
+    if (p_customer_credit > 0 && customerId) {
+      const debitTx = await applyWalletMutationPg(tx, {
+        customerId,
+        type: 'payment',
+        direction: 'debit',
+        amount: p_customer_credit,
+        paymentMethod: 'customer_credit',
+        referenceType: 'order',
+        referenceId: newOrderId,
+        referenceUuid: orderOfflineUuid,
+        branchId: b_id,
+        createdBy: user?.id || null,
+        notes: `دفع من رصيد المحفظة - فاتورة #${nextBranchInvoiceNumber}`,
+      });
+      customerWalletAfter = debitTx?.balance_after ?? customerWalletAfter;
+      if (debitTx) {
+        await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', debitTx.id, b_id, {
+          ...debitTx,
+          customer_phone: normalizedCustomerPhone,
+          customer_name: normalizedCustomerName,
+        });
+      }
+    }
+
+    if (walletOverpayment > 0 && customerId) {
+      const creditTx = await applyWalletMutationPg(tx, {
+        customerId,
+        type: 'overpayment',
+        direction: 'credit',
+        amount: walletOverpayment,
+        paymentMethod: finalPaymentMethod === 'split' ? 'cash' : finalPaymentMethod,
+        referenceType: 'order',
+        referenceId: newOrderId,
+        referenceUuid: orderOfflineUuid,
+        branchId: b_id,
+        createdBy: user?.id || null,
+        notes: `ترحيل باقي فاتورة #${nextBranchInvoiceNumber} إلى المحفظة`,
+      });
+      customerWalletAfter = creditTx?.balance_after ?? customerWalletAfter;
+      if (creditTx) {
+        await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', creditTx.id, b_id, {
+          ...creditTx,
+          customer_phone: normalizedCustomerPhone,
+          customer_name: normalizedCustomerName,
+        });
+      }
+    }
 
     // 6. Add Items & Update Inventory atomically
     let firstOrderItem = null;
@@ -704,7 +778,7 @@ async function createOrder(body, user, req) {
           branch_id: sellerRes.rows[0]?.branch_id || b_id,
         },
         paid_amount: netPaid,
-        change_amount: effectiveChange,
+        change_amount: reportedChange,
         invoice_discount: invDiscountVal,
         invoice_discount_type: invDiscountType,
         branch_invoice_number: nextBranchInvoiceNumber,
@@ -712,6 +786,8 @@ async function createOrder(body, user, req) {
         card_amount: p_card,
         wallet_amount: p_wallet,
         bank_transfer_amount: p_bank,
+        customer_credit_amount: p_customer_credit,
+        wallet_overpayment_amount: walletOverpayment,
         payment_splits: cleanSplits,
         total_cost_price: calculatedTotalCost,
         profit: orderProfit,
@@ -766,8 +842,13 @@ async function createOrder(body, user, req) {
       card_amount: p_card,
       wallet_amount: p_wallet,
       bank_transfer_amount: p_bank,
+      customer_credit_amount: p_customer_credit,
+      wallet_overpayment_amount: walletOverpayment,
       paid_amount: effectivePaid,
-      change_amount: effectiveChange,
+      change_amount: reportedChange,
+      wallet_credit_added: walletOverpayment,
+      customer_credit_used: p_customer_credit,
+      customer_wallet_balance: customerWalletAfter,
     };
   });
 
@@ -786,6 +867,11 @@ async function createOrder(body, user, req) {
     bank_transfer_amount: orderData.bank_transfer_amount,
     paid_amount: orderData.paid_amount,
     change_amount: orderData.change_amount,
+    wallet_credit_added: orderData.wallet_credit_added,
+    customer_credit_used: orderData.customer_credit_used,
+    customer_wallet_balance: orderData.customer_wallet_balance,
+    customer_credit_amount: orderData.customer_credit_amount,
+    wallet_overpayment_amount: orderData.wallet_overpayment_amount,
   };
 }
 
@@ -806,7 +892,7 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
 
   return await db.transaction(async (tx) => {
     const { rows } = await tx.query(
-      'SELECT id, total_amount, paid_amount, branch_id, status, payment_method, cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits, offline_uuid FROM orders WHERE id = $1 FOR UPDATE',
+      'SELECT id, customer_id, total_amount, paid_amount, branch_id, status, payment_method, cash_amount, card_amount, wallet_amount, bank_transfer_amount, COALESCE(customer_credit_amount, 0) AS customer_credit_amount, payment_splits, offline_uuid FROM orders WHERE id = $1 FOR UPDATE',
       [resolvedId]
     );
     if (rows.length === 0) {
@@ -852,11 +938,20 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
     let newCard = roundCurrency(Number(order.card_amount || 0));
     let newWallet = roundCurrency(Number(order.wallet_amount || 0));
     let newBank = roundCurrency(Number(order.bank_transfer_amount || 0));
+    let newCustomerCredit = roundCurrency(Number(order.customer_credit_amount || 0));
 
     if (normM === 'cash') newCash = roundCurrency(newCash + safeAmount);
     else if (normM === 'card') newCard = roundCurrency(newCard + safeAmount);
     else if (normM === 'bank_transfer') newBank = roundCurrency(newBank + safeAmount);
     else if (normM === 'wallet') newWallet = roundCurrency(newWallet + safeAmount);
+    else if (normM === 'customer_credit') {
+      if (!order.customer_id) {
+        const err = new Error('لا يمكن السداد من محفظة العميل لفاتورة بدون عميل مسجل');
+        err.statusCode = 400;
+        throw err;
+      }
+      newCustomerCredit = roundCurrency(newCustomerCredit + safeAmount);
+    }
 
     let splits = [];
     if (Array.isArray(order.payment_splits)) {
@@ -878,6 +973,7 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
     if (newCard > 0) distinctMethods.add('card');
     if (newBank > 0) distinctMethods.add('bank_transfer');
     if (newWallet > 0) distinctMethods.add('wallet');
+    if (newCustomerCredit > 0) distinctMethods.add('customer_credit');
 
     let newPaymentMethod = order.payment_method;
     if (distinctMethods.size > 1) {
@@ -897,10 +993,11 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
            card_amount = $3, 
            wallet_amount = $4, 
            bank_transfer_amount = $5, 
-           payment_splits = $6, 
-           payment_method = $7 
-       WHERE id = $8`,
-      [newPaidAmount, newCash, newCard, newWallet, newBank, splitsJson, newPaymentMethod, resolvedId]
+           customer_credit_amount = $6,
+           payment_splits = $7, 
+           payment_method = $8 
+       WHERE id = $9`,
+      [newPaidAmount, newCash, newCard, newWallet, newBank, newCustomerCredit, splitsJson, newPaymentMethod, resolvedId]
     );
 
     await tx.query(
@@ -908,6 +1005,25 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
        VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
       [resolvedId, safeAmount, normM, order.branch_id, user?.employee_id || null, `سداد دفعة متبقية للطلب #${resolvedId}`]
     );
+
+    if (normM === 'customer_credit' && order.customer_id) {
+      const debitTx = await applyWalletMutationPg(tx, {
+        customerId: order.customer_id,
+        type: 'payment',
+        direction: 'debit',
+        amount: safeAmount,
+        paymentMethod: 'customer_credit',
+        referenceType: 'order_payment',
+        referenceId: resolvedId,
+        referenceUuid: order.offline_uuid || null,
+        branchId: order.branch_id,
+        createdBy: user?.id || null,
+        notes: `سداد متبقي فاتورة #${resolvedId} من رصيد المحفظة`,
+      });
+      if (debitTx) {
+        await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', debitTx.id, order.branch_id, debitTx);
+      }
+    }
 
     if (user) {
       await logActivity(
@@ -1841,16 +1957,24 @@ async function createReturn(body, user, req) {
 
     // 6. Adjust customer total_spent & wallet_balance
     if (orderRow.customer_id) {
+      await tx.query(
+        'UPDATE customers SET total_spent = GREATEST(0, total_spent - $1) WHERE id = $2',
+        [finalReturnAmount, orderRow.customer_id]
+      );
       if (normRefundMethod === 'customer_credit' || normRefundMethod === 'wallet_credit') {
-        await tx.query(
-          'UPDATE customers SET total_spent = GREATEST(0, total_spent - $1), wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2',
-          [finalReturnAmount, orderRow.customer_id]
-        );
-      } else {
-        await tx.query(
-          'UPDATE customers SET total_spent = GREATEST(0, total_spent - $1) WHERE id = $2',
-          [finalReturnAmount, orderRow.customer_id]
-        );
+        await applyWalletMutationPg(tx, {
+          customerId: orderRow.customer_id,
+          type: 'return_credit',
+          direction: 'credit',
+          amount: finalReturnAmount,
+          paymentMethod: 'return_credit',
+          referenceType: 'return',
+          referenceId: returnId,
+          referenceUuid: returnOfflineUuid,
+          branchId: branch_id,
+          createdBy: user?.id || null,
+          notes: `مرتجع مبيعات (فاتورة #${order_id}) إلى رصيد المحفظة`,
+        });
       }
     }
 

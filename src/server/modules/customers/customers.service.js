@@ -7,6 +7,8 @@ const { queueSyncOperation } = require('../../database/sync.helpers');
 const { getUserAuthorizedBranchIds, hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId } = require('../../middleware/branchScope.middleware');
 const { isBranchScopedUser } = require('../../../shared/constants/permissions');
 
+const roundCurrency = (val) => Math.round((Number(val || 0) + Number.EPSILON) * 100) / 100;
+
 
 async function listCustomers(req, user) {
   if (!req || !req.query) {
@@ -467,10 +469,303 @@ async function getCustomerHistory(id, user, requestedLimit = 200) {
   };
 }
 
+/**
+ * Mutate a customer's wallet_balance in SQLite and insert a ledger row.
+ */
+function applyWalletMutationSqlite(sqlite, {
+  customerId,
+  type,
+  direction,
+  amount,
+  paymentMethod = 'cash',
+  referenceType = null,
+  referenceId = null,
+  referenceUuid = null,
+  branchId = null,
+  createdBy = null,
+  notes = null,
+  offlineUuid = null,
+  pendingSync = 1,
+}) {
+  const safeAmt = roundCurrency(Math.abs(Number(amount || 0)));
+  if (!customerId || safeAmt <= 0) return null;
+  const cust = sqlite.prepare('SELECT id, COALESCE(wallet_balance, 0) AS wallet_balance, offline_uuid, phone, name FROM customers WHERE id = ?').get(Number(customerId));
+  if (!cust) {
+    const err = new Error('العميل غير موجود');
+    err.statusCode = 404;
+    throw err;
+  }
+  const balanceBefore = roundCurrency(cust.wallet_balance || 0);
+  if (direction === 'debit' && balanceBefore + 0.001 < safeAmt) {
+    const err = new Error(`رصيد محفظة العميل غير كافٍ (المتاح: ${balanceBefore.toFixed(2)} ج.م)`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const balanceAfter = direction === 'debit'
+    ? roundCurrency(Math.max(0, balanceBefore - safeAmt))
+    : roundCurrency(balanceBefore + safeAmt);
+
+  sqlite.prepare('UPDATE customers SET wallet_balance = ? WHERE id = ?').run(balanceAfter, Number(customerId));
+  const txUuid = offlineUuid || newUuid();
+  const info = sqlite.prepare(`
+    INSERT INTO customer_wallet_transactions (
+      customer_id, type, direction, amount, balance_before, balance_after,
+      payment_method, reference_type, reference_id, reference_uuid,
+      branch_id, created_by, notes, offline_uuid, pending_sync
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    Number(customerId),
+    type,
+    direction,
+    safeAmt,
+    balanceBefore,
+    balanceAfter,
+    paymentMethod,
+    referenceType,
+    referenceId,
+    referenceUuid,
+    branchId,
+    createdBy,
+    notes,
+    txUuid,
+    pendingSync
+  );
+
+  return {
+    id: info.lastInsertRowid,
+    offline_uuid: txUuid,
+    customer_id: Number(customerId),
+    customer_uuid: cust.offline_uuid || null,
+    customer_phone: cust.phone || null,
+    customer_name: cust.name || null,
+    type,
+    direction,
+    amount: safeAmt,
+    balance_before: balanceBefore,
+    balance_after: balanceAfter,
+    payment_method: paymentMethod,
+    reference_type: referenceType,
+    reference_id: referenceId,
+    reference_uuid: referenceUuid,
+    branch_id: branchId,
+    created_by: createdBy,
+    notes,
+  };
+}
+
+/**
+ * Mutate a customer's wallet_balance in PostgreSQL (inside an active tx) and insert a ledger row.
+ */
+async function applyWalletMutationPg(tx, {
+  customerId,
+  type,
+  direction,
+  amount,
+  paymentMethod = 'cash',
+  referenceType = null,
+  referenceId = null,
+  referenceUuid = null,
+  branchId = null,
+  createdBy = null,
+  notes = null,
+  offlineUuid = null,
+}) {
+  const safeAmt = roundCurrency(Math.abs(Number(amount || 0)));
+  if (!customerId || safeAmt <= 0) return null;
+  const custRes = await tx.query('SELECT id, COALESCE(wallet_balance, 0) AS wallet_balance FROM customers WHERE id = $1 FOR UPDATE', [Number(customerId)]);
+  if (custRes.rows.length === 0) {
+    const err = new Error('العميل غير موجود');
+    err.statusCode = 404;
+    throw err;
+  }
+  const balanceBefore = roundCurrency(custRes.rows[0].wallet_balance || 0);
+  if (direction === 'debit' && balanceBefore + 0.001 < safeAmt) {
+    const err = new Error(`رصيد محفظة العميل غير كافٍ (المتاح: ${balanceBefore.toFixed(2)} ج.م)`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const balanceAfter = direction === 'debit'
+    ? roundCurrency(Math.max(0, balanceBefore - safeAmt))
+    : roundCurrency(balanceBefore + safeAmt);
+
+  await tx.query('UPDATE customers SET wallet_balance = $1 WHERE id = $2', [balanceAfter, Number(customerId)]);
+  const txUuid = offlineUuid || newUuid();
+  const insRes = await tx.query(`
+    INSERT INTO customer_wallet_transactions (
+      customer_id, type, direction, amount, balance_before, balance_after,
+      payment_method, reference_type, reference_id, reference_uuid,
+      branch_id, created_by, notes, offline_uuid
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    RETURNING *
+  `, [
+    Number(customerId),
+    type,
+    direction,
+    safeAmt,
+    balanceBefore,
+    balanceAfter,
+    paymentMethod,
+    referenceType,
+    referenceId,
+    referenceUuid,
+    branchId,
+    createdBy,
+    notes,
+    txUuid,
+  ]);
+  return insRes.rows[0];
+}
+
+async function getCustomerWallet(id, user, limit = 100) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  if (config.IS_BRANCH_MODE) {
+    const cust = db.sqlite.prepare('SELECT id, name, phone, COALESCE(wallet_balance, 0) AS wallet_balance, branch_id FROM customers WHERE id = ?').get(Number(id));
+    if (!cust) {
+      const err = new Error('العميل غير موجود');
+      err.statusCode = 404;
+      throw err;
+    }
+    const transactions = db.sqlite.prepare(`
+      SELECT cwt.*, b.name AS branch_name, u.username AS created_by_name
+      FROM customer_wallet_transactions cwt
+      LEFT JOIN branches b ON cwt.branch_id = b.id
+      LEFT JOIN users u ON cwt.created_by = u.id
+      WHERE cwt.customer_id = ?
+      ORDER BY cwt.created_at DESC, cwt.id DESC
+      LIMIT ?
+    `).all(Number(id), safeLimit);
+    return {
+      customer: cust,
+      wallet_balance: roundCurrency(cust.wallet_balance || 0),
+      transactions,
+    };
+  }
+
+  const custRes = await db.query('SELECT id, name, phone, COALESCE(wallet_balance, 0) AS wallet_balance, branch_id FROM customers WHERE id = $1', [Number(id)]);
+  if (custRes.rows.length === 0) {
+    const err = new Error('العميل غير موجود');
+    err.statusCode = 404;
+    throw err;
+  }
+  const txRes = await db.query(`
+    SELECT cwt.*, b.name AS branch_name, u.username AS created_by_name
+    FROM customer_wallet_transactions cwt
+    LEFT JOIN branches b ON cwt.branch_id = b.id
+    LEFT JOIN users u ON cwt.created_by = u.id
+    WHERE cwt.customer_id = $1
+    ORDER BY cwt.created_at DESC, cwt.id DESC
+    LIMIT $2
+  `, [Number(id), safeLimit]);
+
+  return {
+    customer: custRes.rows[0],
+    wallet_balance: roundCurrency(custRes.rows[0].wallet_balance || 0),
+    transactions: txRes.rows,
+  };
+}
+
+async function topUpCustomerWallet(id, payload, user) {
+  const amount = roundCurrency(Number(payload.amount || 0));
+  if (amount <= 0) {
+    const err = new Error('مبلغ الشحن يجب أن يكون أكبر من صفر');
+    err.statusCode = 400;
+    throw err;
+  }
+  const allowedMethods = new Set(['cash', 'card', 'bank_transfer', 'wallet']);
+  const paymentMethod = allowedMethods.has(payload.payment_method) ? payload.payment_method : 'cash';
+  const branchId = resolveEffectiveBranchId(user, payload.branch_id) || user?.branch_id || 1;
+  const notes = payload.notes ? String(payload.notes).trim() : 'شحن رصيد محفظة العميل';
+
+  if (config.IS_BRANCH_MODE) {
+    let createdTx = null;
+    db.sqlite.transaction(() => {
+      createdTx = applyWalletMutationSqlite(db.sqlite, {
+        customerId: Number(id),
+        type: 'deposit',
+        direction: 'credit',
+        amount,
+        paymentMethod,
+        referenceType: 'manual',
+        branchId,
+        createdBy: user?.id || null,
+        notes,
+      });
+    })();
+    queueSyncOperation('customer_wallet_transaction', 'create', createdTx.id, createdTx, branchId);
+    return { success: true, wallet_balance: createdTx.balance_after, transaction: createdTx };
+  }
+
+  return db.transaction(async (tx) => {
+    const createdTx = await applyWalletMutationPg(tx, {
+      customerId: Number(id),
+      type: 'deposit',
+      direction: 'credit',
+      amount,
+      paymentMethod,
+      referenceType: 'manual',
+      branchId,
+      createdBy: user?.id || null,
+      notes,
+    });
+    return { success: true, wallet_balance: roundCurrency(createdTx.balance_after), transaction: createdTx };
+  });
+}
+
+async function adjustCustomerWallet(id, payload, user) {
+  const amount = roundCurrency(Number(payload.amount || 0));
+  if (amount <= 0) {
+    const err = new Error('المبلغ يجب أن يكون أكبر من صفر');
+    err.statusCode = 400;
+    throw err;
+  }
+  const direction = payload.direction === 'debit' ? 'debit' : 'credit';
+  const branchId = resolveEffectiveBranchId(user, payload.branch_id) || user?.branch_id || 1;
+  const notes = payload.notes ? String(payload.notes).trim() : (direction === 'debit' ? 'تسوية / خصم إداري من المحفظة' : 'تسوية / إضافة إدارية للمحفظة');
+
+  if (config.IS_BRANCH_MODE) {
+    let createdTx = null;
+    db.sqlite.transaction(() => {
+      createdTx = applyWalletMutationSqlite(db.sqlite, {
+        customerId: Number(id),
+        type: 'admin_adjustment',
+        direction,
+        amount,
+        paymentMethod: 'admin_adjustment',
+        referenceType: 'manual',
+        branchId,
+        createdBy: user?.id || null,
+        notes,
+      });
+    })();
+    queueSyncOperation('customer_wallet_transaction', 'create', createdTx.id, createdTx, branchId);
+    return { success: true, wallet_balance: createdTx.balance_after, transaction: createdTx };
+  }
+
+  return db.transaction(async (tx) => {
+    const createdTx = await applyWalletMutationPg(tx, {
+      customerId: Number(id),
+      type: 'admin_adjustment',
+      direction,
+      amount,
+      paymentMethod: 'admin_adjustment',
+      referenceType: 'manual',
+      branchId,
+      createdBy: user?.id || null,
+      notes,
+    });
+    return { success: true, wallet_balance: roundCurrency(createdTx.balance_after), transaction: createdTx };
+  });
+}
+
 module.exports = {
   listCustomers,
   createCustomer,
   updateCustomer,
   deleteCustomer,
   getCustomerHistory,
+  getCustomerWallet,
+  topUpCustomerWallet,
+  adjustCustomerWallet,
+  applyWalletMutationSqlite,
+  applyWalletMutationPg,
 };

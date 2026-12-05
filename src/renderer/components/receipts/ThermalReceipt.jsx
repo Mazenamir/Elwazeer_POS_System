@@ -27,6 +27,9 @@ export function ThermalReceipt({
   bankTransferAmount = 0,
   cardAmount = 0,
   walletAmount = 0,
+  customerCreditAmount = 0,
+  walletOverpaymentAmount = 0,
+  customerWalletBalance = null,
   branchName = '',
   branchId = null,
   branchLogo = '',
@@ -480,6 +483,12 @@ export function ThermalReceipt({
                       <span dir="ltr" className="font-black text-black pl-1">{Number(walletAmount).toFixed(2)} ج.م</span>
                     </div>
                   )}
+                  {Number(customerCreditAmount) > 0 && (
+                    <div className="flex justify-between items-center text-black font-bold">
+                      <span>مدفوع من رصيد المحفظة:</span>
+                      <span dir="ltr" className="font-black text-black pl-1">{Number(customerCreditAmount).toFixed(2)} ج.م</span>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -498,6 +507,18 @@ export function ThermalReceipt({
                 <span dir="ltr" className="pl-1">{numChange.toFixed(2)} ج.م</span>
               </div>
             ))}
+          {Number(walletOverpaymentAmount) > 0 && (
+            <div className="flex justify-between items-center text-black font-bold">
+              <span>مُرحّل إلى محفظة العميل:</span>
+              <span dir="ltr" className="pl-1">+{Number(walletOverpaymentAmount).toFixed(2)} ج.م</span>
+            </div>
+          )}
+          {customerWalletBalance !== null && customerWalletBalance !== undefined && (
+            <div className="flex justify-between items-center text-black font-bold">
+              <span>رصيد محفظة العميل الحالي:</span>
+              <span dir="ltr" className="pl-1">{Number(customerWalletBalance).toFixed(2)} ج.م</span>
+            </div>
+          )}
         </div>
 
         {/* BARCODE, VERIFICATION BADGE & POLICY */}

@@ -10,6 +10,7 @@ const { normalizeBarcodeInput, getAvailableBarcode, assertBarcodeAvailable, gene
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { getRentalAvailability, getRentalGroupRows, getOrCreateSalesInventoryForRental } = require('./rentals.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
+const { applyWalletMutationPg } = require('../customers/customers.service');
 const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId, isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
 const { saveBase64ImageIfPresent } = require('../../middleware/upload.middleware');
 
@@ -1263,6 +1264,8 @@ async function createRental(body, user, req) {
   let paymentSplitsJson = null;
 
   const totalPaid = Math.max(0, Number(paid_amount !== undefined ? paid_amount : (deposit || 0)));
+  const saveChangeToWallet = Boolean(body?.save_change_to_wallet);
+  let customerCreditAmount = 0;
 
   if (payment_method === 'split') {
     let splits = payment_splits;
@@ -1279,6 +1282,7 @@ async function createRental(body, user, req) {
         else if (normM === 'card') cardAmount += amt;
         else if (normM === 'wallet') walletAmount += amt;
         else if (normM === 'bank_transfer') bankTransferAmount += amt;
+        else if (normM === 'customer_credit') customerCreditAmount += amt;
       }
       paymentSplitsJson = JSON.stringify(cleanSplits);
     }
@@ -1288,6 +1292,7 @@ async function createRental(body, user, req) {
     else if (normM === 'card') cardAmount = totalPaid;
     else if (normM === 'wallet') walletAmount = totalPaid;
     else if (normM === 'bank_transfer') bankTransferAmount = totalPaid;
+    else if (normM === 'customer_credit') customerCreditAmount = totalPaid;
   }
 
   const rentalOfflineUuid = newUuid(offline_uuid);
@@ -1429,13 +1434,18 @@ async function createRental(body, user, req) {
       const itemId = rentalItemIds[index];
       const itemOfflineUuid = index === 0 ? rentalOfflineUuid : newUuid();
       const itemTotal = index === 0 ? Math.max(0, roundCurrency(Number(total_price || 0))) : 0;
-      const itemDeposit = index === 0 ? Math.max(0, roundCurrency(Number(deposit || 0))) : 0;
-      const itemPaid = index === 0 ? Math.max(0, roundCurrency(totalPaid)) : 0;
+      const rawPaid = index === 0 ? Math.max(0, roundCurrency(totalPaid)) : 0;
+      const itemWalletOverpayment = (index === 0 && saveChangeToWallet && rawPaid > itemTotal)
+        ? roundCurrency(rawPaid - itemTotal)
+        : 0;
+      const itemPaid = index === 0 ? (itemWalletOverpayment > 0 ? itemTotal : rawPaid) : 0;
+      const itemDeposit = index === 0 ? Math.max(0, roundCurrency(Number(deposit !== undefined ? Math.min(Number(deposit || 0), itemPaid) : itemPaid))) : 0;
       const itemRemaining = index === 0 ? Math.max(0, roundCurrency(Number(remaining !== undefined ? remaining : (itemTotal - itemPaid)))) : 0;
       const itemCash = index === 0 ? cashAmount : 0;
       const itemCard = index === 0 ? cardAmount : 0;
       const itemWallet = index === 0 ? walletAmount : 0;
       const itemBank = index === 0 ? bankTransferAmount : 0;
+      const itemCustomerCredit = index === 0 ? customerCreditAmount : 0;
       const itemSplits = index === 0 ? paymentSplitsJson : null;
       const itemCustom = index === 0 && customItemsList.length > 0 ? JSON.stringify(customItemsList) : null;
 
@@ -1445,15 +1455,15 @@ async function createRental(body, user, req) {
            total_price, national_id, deposit, remaining, paid_amount,
            id_card_guarantee, notes, status, daily_fine, seller_id,
            payment_method, payment_splits, cash_amount, card_amount,
-           wallet_amount, bank_transfer_amount, custom_items,
+           wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, custom_items,
            rental_group_uuid, offline_uuid, booking_date
          ) VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8, $9, $10,
            $11, $12, 'booked', $13, $14,
            $15, $16, $17, $18,
-           $19, $20, $21,
-           $22, $23, $24
+           $19, $20, $21, $22, $23,
+           $24, $25, $26
          ) RETURNING *`,
         [
           customerId,
@@ -1476,6 +1486,8 @@ async function createRental(body, user, req) {
           itemCard,
           itemWallet,
           itemBank,
+          itemCustomerCredit,
+          itemWalletOverpayment,
           itemCustom,
           rentalGroupUuid,
           itemOfflineUuid,
@@ -1483,6 +1495,52 @@ async function createRental(body, user, req) {
         ]
       );
       createdRentals.push(rows[0]);
+
+      if (index === 0 && itemCustomerCredit > 0 && customerId) {
+        const debitTx = await applyWalletMutationPg(tx, {
+          customerId,
+          type: 'payment',
+          direction: 'debit',
+          amount: itemCustomerCredit,
+          paymentMethod: 'customer_credit',
+          referenceType: 'rental',
+          referenceId: rows[0].id,
+          referenceUuid: itemOfflineUuid,
+          branchId: b_id,
+          createdBy: user?.id || null,
+          notes: `دفع من رصيد المحفظة - حجز إيجار #${rows[0].id}`,
+        });
+        if (debitTx) {
+          await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', debitTx.id, b_id, {
+            ...debitTx,
+            customer_phone,
+            customer_name: normalizedCustomerName,
+          });
+        }
+      }
+
+      if (index === 0 && itemWalletOverpayment > 0 && customerId) {
+        const creditTx = await applyWalletMutationPg(tx, {
+          customerId,
+          type: 'overpayment',
+          direction: 'credit',
+          amount: itemWalletOverpayment,
+          paymentMethod: payment_method === 'split' ? 'cash' : (payment_method || 'cash'),
+          referenceType: 'rental',
+          referenceId: rows[0].id,
+          referenceUuid: itemOfflineUuid,
+          branchId: b_id,
+          createdBy: user?.id || null,
+          notes: `ترحيل باقي حجز إيجار #${rows[0].id} إلى المحفظة`,
+        });
+        if (creditTx) {
+          await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', creditTx.id, b_id, {
+            ...creditTx,
+            customer_phone,
+            customer_name: normalizedCustomerName,
+          });
+        }
+      }
 
       await queueSyncOperation(tx, req, 'rental', 'create', rows[0].id, b_id, {
         offline_uuid: itemOfflineUuid,
@@ -1507,6 +1565,8 @@ async function createRental(body, user, req) {
           card_amount: itemCard,
           wallet_amount: itemWallet,
           bank_transfer_amount: itemBank,
+          customer_credit_amount: itemCustomerCredit,
+          wallet_overpayment_amount: itemWalletOverpayment,
           custom_items: itemCustom,
           rental_group_uuid: rentalGroupUuid,
           booking_date: bookingDate,
@@ -1973,13 +2033,16 @@ async function settleRentalPayment(id, body, user, req) {
     let currentCard = Number(r0.card_amount || 0);
     let currentWallet = Number(r0.wallet_amount || 0);
     let currentBank = Number(r0.bank_transfer_amount || 0);
+    let currentCustomerCredit = Number(r0.customer_credit_amount || 0);
+    let addedCustomerCredit = 0;
 
     // If older record had no breakdown initialized, seed it from prevPaid
-    if (currentCash === 0 && currentCard === 0 && currentWallet === 0 && currentBank === 0 && prevPaid > 0) {
+    if (currentCash === 0 && currentCard === 0 && currentWallet === 0 && currentBank === 0 && currentCustomerCredit === 0 && prevPaid > 0) {
       const oldMethod = normalizePaymentMethod(r0.payment_method || 'cash');
       if (oldMethod === 'card') currentCard = prevPaid;
       else if (oldMethod === 'bank_transfer') currentBank = prevPaid;
       else if (oldMethod === 'wallet') currentWallet = prevPaid;
+      else if (oldMethod === 'customer_credit') currentCustomerCredit = prevPaid;
       else currentCash = prevPaid;
     }
 
@@ -1990,6 +2053,10 @@ async function settleRentalPayment(id, body, user, req) {
         if (m === 'card') currentCard += a;
         else if (m === 'bank_transfer') currentBank += a;
         else if (m === 'wallet') currentWallet += a;
+        else if (m === 'customer_credit') {
+          currentCustomerCredit += a;
+          addedCustomerCredit += a;
+        }
         else currentCash += a;
       }
     } else {
@@ -1997,7 +2064,30 @@ async function settleRentalPayment(id, body, user, req) {
       if (normMethod === 'card') currentCard += pay;
       else if (normMethod === 'bank_transfer') currentBank += pay;
       else if (normMethod === 'wallet') currentWallet += pay;
+      else if (normMethod === 'customer_credit') {
+        currentCustomerCredit += pay;
+        addedCustomerCredit += pay;
+      }
       else currentCash += pay;
+    }
+
+    if (addedCustomerCredit > 0 && r0.customer_id) {
+      const debitTx = await applyWalletMutationPg(tx, {
+        customerId: r0.customer_id,
+        type: 'payment',
+        direction: 'debit',
+        amount: addedCustomerCredit,
+        paymentMethod: 'customer_credit',
+        referenceType: 'rental_payment',
+        referenceId: r0.id,
+        referenceUuid: r0.offline_uuid || null,
+        branchId: r0.branch_id,
+        createdBy: user?.id || null,
+        notes: `سداد متبقي إيجار #${r0.id} من رصيد المحفظة`,
+      });
+      if (debitTx) {
+        await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', debitTx.id, r0.branch_id, debitTx);
+      }
     }
 
     const positiveBuckets = [];
@@ -2005,6 +2095,7 @@ async function settleRentalPayment(id, body, user, req) {
     if (currentCard > 0) positiveBuckets.push({ method: 'card', amount: roundCurrency(currentCard) });
     if (currentBank > 0) positiveBuckets.push({ method: 'bank_transfer', amount: roundCurrency(currentBank) });
     if (currentWallet > 0) positiveBuckets.push({ method: 'wallet', amount: roundCurrency(currentWallet) });
+    if (currentCustomerCredit > 0) positiveBuckets.push({ method: 'customer_credit', amount: roundCurrency(currentCustomerCredit) });
 
     let finalSplitsJson = null;
     if (positiveBuckets.length > 1) {
@@ -2028,6 +2119,7 @@ async function settleRentalPayment(id, body, user, req) {
            card_amount = CASE WHEN id = $1 THEN $6 ELSE card_amount END,
            wallet_amount = CASE WHEN id = $1 THEN $7 ELSE wallet_amount END,
            bank_transfer_amount = CASE WHEN id = $1 THEN $8 ELSE bank_transfer_amount END,
+           customer_credit_amount = CASE WHEN id = $1 THEN $12 ELSE customer_credit_amount END,
            payment_method = CASE WHEN id = $1 THEN $9 ELSE payment_method END,
            payment_splits = CASE WHEN id = $1 THEN $10 ELSE payment_splits END,
            notes = TRIM(COALESCE(notes, '') || ' ' || $3)
@@ -2044,6 +2136,7 @@ async function settleRentalPayment(id, body, user, req) {
         finalPaymentMethod,
         finalSplitsJson,
         rentals.map((r) => r.id),
+        currentCustomerCredit,
       ]
     );
 

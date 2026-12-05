@@ -19,6 +19,9 @@ import {
   X,
   CreditCard,
   ShoppingBag,
+  Wallet,
+  PlusCircle,
+  MinusCircle,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -72,6 +75,18 @@ export function Customers() {
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [historyData, setHistoryData] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
+
+  // Wallet Modal
+  const [showWalletModal, setShowWalletModal] = useState(false);
+  const [walletCustomer, setWalletCustomer] = useState(null);
+  const [walletData, setWalletData] = useState({ wallet_balance: 0, transactions: [] });
+  const [walletLoading, setWalletLoading] = useState(false);
+  const [walletActionMode, setWalletActionMode] = useState('topup'); // 'topup' | 'adjust'
+  const [walletAmount, setWalletAmount] = useState('');
+  const [walletPayMethod, setWalletPayMethod] = useState('cash');
+  const [walletAdjustDir, setWalletAdjustDir] = useState('credit');
+  const [walletNotes, setWalletNotes] = useState('');
+  const [walletSubmitting, setWalletSubmitting] = useState(false);
 
   // Load Customers
   const fetchCustomers = useCallback(async (silent = false) => {
@@ -230,6 +245,63 @@ export function Customers() {
     }
   };
 
+  const openWallet = async (customer) => {
+    setWalletCustomer(customer);
+    setWalletActionMode('topup');
+    setWalletAmount('');
+    setWalletPayMethod('cash');
+    setWalletAdjustDir('credit');
+    setWalletNotes('');
+    setShowWalletModal(true);
+    setWalletLoading(true);
+    try {
+      const data = await api.get(`/customers/${customer.id}/wallet`);
+      setWalletData({
+        wallet_balance: Number(data?.wallet_balance ?? customer.wallet_balance ?? 0),
+        transactions: Array.isArray(data?.transactions) ? data.transactions : [],
+      });
+    } catch (err) {
+      toast.error('فشل تحميل بيانات محفظة العميل');
+    } finally {
+      setWalletLoading(false);
+    }
+  };
+
+  const handleWalletSubmit = async (e) => {
+    e.preventDefault();
+    if (!walletCustomer) return;
+    const amt = Number(walletAmount || 0);
+    if (!amt || amt <= 0) {
+      toast.error('يرجى إدخال مبلغ صحيح أكبر من صفر');
+      return;
+    }
+    setWalletSubmitting(true);
+    try {
+      const endpoint = walletActionMode === 'adjust'
+        ? `/customers/${walletCustomer.id}/wallet/adjust`
+        : `/customers/${walletCustomer.id}/wallet/topup`;
+      const payload = walletActionMode === 'adjust'
+        ? { amount: amt, direction: walletAdjustDir, notes: walletNotes, branch_id: activeBranchId }
+        : { amount: amt, payment_method: walletPayMethod, notes: walletNotes, branch_id: activeBranchId };
+      const data = await api.post(endpoint, payload);
+      const newBal = Number(data?.wallet_balance ?? 0);
+      toast.success(walletActionMode === 'adjust' ? 'تمت تسوية الرصيد بنجاح' : 'تم شحن المحفظة بنجاح');
+      setWalletAmount('');
+      setWalletNotes('');
+      setWalletCustomer((prev) => (prev ? { ...prev, wallet_balance: newBal } : prev));
+      const refreshed = await api.get(`/customers/${walletCustomer.id}/wallet`);
+      setWalletData({
+        wallet_balance: Number(refreshed?.wallet_balance ?? newBal),
+        transactions: Array.isArray(refreshed?.transactions) ? refreshed.transactions : [],
+      });
+      fetchCustomers(true);
+    } catch (err) {
+      toast.error(err.message || 'فشل تنفيذ العملية');
+    } finally {
+      setWalletSubmitting(false);
+    }
+  };
+
   // Export to CSV
   const exportToCSV = () => {
     if (customers.length === 0) {
@@ -338,6 +410,7 @@ export function Customers() {
                   <th className="pb-3">الرقم القومي</th>
                   <th className="pb-3">الحالة</th>
                   <th className="pb-3">إجمالي التعاملات</th>
+                  <th className="pb-3">رصيد المحفظة</th>
                   <th className="pb-3">تاريخ الانضمام</th>
                   <th className="pb-3 pl-2">إجراءات</th>
                 </tr>
@@ -376,11 +449,27 @@ export function Customers() {
                     <td className="py-3.5 font-black text-[#24221F]">
                       {Number(c.total_spent || 0).toLocaleString()} ج.م
                     </td>
+                    <td className="py-3.5">
+                      {Number(c.wallet_balance || 0) > 0 ? (
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {Number(c.wallet_balance).toLocaleString()} ج.م
+                        </span>
+                      ) : (
+                        <span className="text-xs text-[#777266] font-mono">0 ج.م</span>
+                      )}
+                    </td>
                     <td className="py-3.5 text-xs text-[#777266]" dir="ltr">
                       {c.join_date ? new Date(c.join_date).toLocaleDateString('ar-EG') : '-'}
                     </td>
                     <td className="py-3.5 pl-2">
                       <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => openWallet(c)}
+                          className="p-1.5 text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50 rounded-lg transition-colors"
+                          title="محفظة العميل وكشف الرصيد"
+                        >
+                          <Wallet className="w-4 h-4" />
+                        </button>
                         <button
                           onClick={() => openHistory(c)}
                           className="p-1.5 text-[#777266] hover:text-[#151515] hover:bg-[#FAF6ED] rounded-lg transition-colors"
@@ -596,12 +685,177 @@ export function Customers() {
         </form>
       </Modal>
 
+      {/* CUSTOMER WALLET MODAL */}
+      <Modal
+        isOpen={showWalletModal}
+        onClose={() => setShowWalletModal(false)}
+        title={`محفظة العميل: ${walletCustomer?.name || ''}`}
+        subtitle={`الهاتف: ${walletCustomer?.phone || '-'} | الرصيد المتاح: ${Number(walletData?.wallet_balance || 0).toLocaleString()} ج.م`}
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-5">
+          <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-emerald-700">الرصيد الحالي في المحفظة</p>
+              <p className="text-2xl font-black text-emerald-900 mt-0.5">{Number(walletData?.wallet_balance || 0).toLocaleString()} ج.م</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {(isAdmin || hasPermission('customers.wallet.topup') || hasPermission('customers.edit')) && (
+                <button
+                  type="button"
+                  onClick={() => setWalletActionMode('topup')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                    walletActionMode === 'topup'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-emerald-700 border-emerald-200'
+                  }`}
+                >
+                  <PlusCircle className="w-3.5 h-3.5" />
+                  <span>شحن رصيد</span>
+                </button>
+              )}
+              {(isAdmin || hasPermission('customers.wallet.adjust')) && (
+                <button
+                  type="button"
+                  onClick={() => setWalletActionMode('adjust')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                    walletActionMode === 'adjust'
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'bg-white text-amber-700 border-amber-200'
+                  }`}
+                >
+                  <MinusCircle className="w-3.5 h-3.5" />
+                  <span>تسوية إدارية</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {((walletActionMode === 'topup' && (isAdmin || hasPermission('customers.wallet.topup') || hasPermission('customers.edit')))
+            || (walletActionMode === 'adjust' && (isAdmin || hasPermission('customers.wallet.adjust')))) && (
+            <form onSubmit={handleWalletSubmit} className="p-4 rounded-2xl bg-[#FAF6ED] border border-[#E6DECD] space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#565147] mb-1">المبلغ (ج.م) *</label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={walletAmount}
+                    onChange={(e) => setWalletAmount(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6DECD] bg-white text-sm font-bold"
+                  />
+                </div>
+                {walletActionMode === 'topup' ? (
+                  <div>
+                    <label className="block text-xs font-bold text-[#565147] mb-1">وسيلة التحصيل (تدخل الدرج/البنك)</label>
+                    <select
+                      value={walletPayMethod}
+                      onChange={(e) => setWalletPayMethod(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-[#E6DECD] bg-white text-sm font-bold"
+                    >
+                      <option value="cash">كاش (نقدي)</option>
+                      <option value="card">فيزا / بطاقة</option>
+                      <option value="bank_transfer">انستاباي / تحويل بنكي</option>
+                      <option value="wallet">محفظة إلكترونية</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold text-[#565147] mb-1">نوع التسوية</label>
+                    <select
+                      value={walletAdjustDir}
+                      onChange={(e) => setWalletAdjustDir(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-[#E6DECD] bg-white text-sm font-bold"
+                    >
+                      <option value="credit">إضافة رصيد (+)</option>
+                      <option value="debit">خصم / سحب رصيد (-)</option>
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-bold text-[#565147] mb-1">ملاحظات</label>
+                  <input
+                    type="text"
+                    value={walletNotes}
+                    onChange={(e) => setWalletNotes(e.target.value)}
+                    placeholder="سبب الشحن أو التسوية..."
+                    className="w-full px-3 py-2 rounded-xl border border-[#E6DECD] bg-white text-sm"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <Button type="submit" disabled={walletSubmitting}>
+                  {walletSubmitting ? 'جاري التنفيذ...' : (walletActionMode === 'topup' ? 'تأكيد شحن المحفظة' : 'تأكيد التسوية الإدارية')}
+                </Button>
+              </div>
+            </form>
+          )}
+
+          <div>
+            <h4 className="text-sm font-black text-[#24221F] mb-2">سجل حركات المحفظة</h4>
+            {walletLoading ? (
+              <div className="py-12 text-center text-xs font-bold text-slate-400">جاري تحميل الحركات...</div>
+            ) : !walletData.transactions || walletData.transactions.length === 0 ? (
+              <p className="text-xs text-[#777266] bg-[#FAF6ED] p-4 rounded-2xl text-center font-bold border border-[#E6DECD]">
+                لا توجد حركات مسجلة في محفظة هذا العميل حتى الآن
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-[#E6DECD] rounded-2xl max-h-80">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-[#FAF6ED] border-b border-[#E6DECD] font-bold text-[#777266] sticky top-0">
+                    <tr>
+                      <th className="p-2.5">التاريخ</th>
+                      <th className="p-2.5">النوع</th>
+                      <th className="p-2.5">المبلغ</th>
+                      <th className="p-2.5">الرصيد بعد</th>
+                      <th className="p-2.5">الوسيلة / الملاحظات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E6DECD]/70">
+                    {walletData.transactions.map((tx) => {
+                      const isCredit = tx.direction === 'credit';
+                      const typeLabel = tx.type === 'return_credit'
+                        ? 'مرتجع للمحفظة'
+                        : tx.type === 'overpayment'
+                        ? 'ترحيل باقي فاتورة'
+                        : tx.type === 'payment'
+                        ? 'سداد فاتورة/إيجار'
+                        : tx.type === 'admin_adjustment'
+                        ? 'تسوية إدارية'
+                        : 'شحن رصيد';
+                      return (
+                        <tr key={tx.id} className="hover:bg-[#FAF6ED]/50">
+                          <td className="p-2.5 text-[#777266] whitespace-nowrap" dir="ltr">
+                            {tx.created_at ? new Date(tx.created_at).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) : '-'}
+                          </td>
+                          <td className="p-2.5 font-bold text-[#24221F]">{typeLabel}</td>
+                          <td className={`p-2.5 font-black whitespace-nowrap ${isCredit ? 'text-emerald-700' : 'text-rose-700'}`} dir="ltr">
+                            {isCredit ? '+' : '-'}{Number(tx.amount || 0).toLocaleString()} ج.م
+                          </td>
+                          <td className="p-2.5 font-bold text-[#24221F] whitespace-nowrap">
+                            {Number(tx.balance_after || 0).toLocaleString()} ج.م
+                          </td>
+                          <td className="p-2.5 text-[#565147]">{tx.notes || tx.payment_method || '-'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+
       {/* CUSTOMER HISTORY MODAL */}
       <Modal
         isOpen={showHistoryModal}
         onClose={() => setShowHistoryModal(false)}
         title={`سجل تعاملات: ${selectedCustomer?.name || ''}`}
-        subtitle={`الهاتف: ${selectedCustomer?.phone || ''} | إجمالي المشتريات: ${Number(selectedCustomer?.total_spent || 0).toLocaleString()} ج.م`}
+        subtitle={`الهاتف: ${selectedCustomer?.phone || ''} | إجمالي المشتريات: ${Number(selectedCustomer?.total_spent || 0).toLocaleString()} ج.م | رصيد المحفظة: ${Number(selectedCustomer?.wallet_balance || 0).toLocaleString()} ج.م`}
         maxWidth="max-w-3xl"
       >
         {historyLoading ? (

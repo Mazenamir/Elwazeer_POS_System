@@ -1129,6 +1129,38 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   try { sqlite.exec('ALTER TABLE returns ADD COLUMN refund_method TEXT DEFAULT \'cash\''); } catch {}
   try { sqlite.exec('ALTER TABLE rentals ADD COLUMN actual_pickup_date TEXT'); } catch {}
   try { sqlite.exec('ALTER TABLE customers ADD COLUMN wallet_balance REAL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE orders ADD COLUMN customer_credit_amount REAL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE orders ADD COLUMN wallet_overpayment_amount REAL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE rentals ADD COLUMN customer_credit_amount REAL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE rentals ADD COLUMN wallet_overpayment_amount REAL DEFAULT 0'); } catch {}
+  try {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS customer_wallet_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        amount REAL NOT NULL,
+        balance_before REAL DEFAULT 0,
+        balance_after REAL DEFAULT 0,
+        payment_method TEXT DEFAULT 'cash',
+        reference_type TEXT,
+        reference_id INTEGER,
+        reference_uuid TEXT,
+        branch_id INTEGER,
+        created_by INTEGER,
+        notes TEXT,
+        offline_uuid TEXT UNIQUE,
+        pending_sync INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_cwt_customer_date ON customer_wallet_transactions(customer_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cwt_branch_date ON customer_wallet_transactions(branch_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cwt_reference ON customer_wallet_transactions(reference_type, reference_id);
+    `);
+  } catch (err) {
+    console.warn('Could not create customer_wallet_transactions table in SQLite:', err.message);
+  }
   try { sqlite.exec('ALTER TABLE employees ADD COLUMN end_date TEXT'); } catch {}
   try { sqlite.exec('ALTER TABLE employees ADD COLUMN commission_rate REAL DEFAULT 0'); } catch {}
   try { sqlite.exec("ALTER TABLE employee_transactions ADD COLUMN payment_method TEXT DEFAULT 'cash'"); } catch {}

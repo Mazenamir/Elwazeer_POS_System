@@ -2605,6 +2605,29 @@ async function getDailyReport(query = {}, user = null) {
     else if (m === 'bank_transfer' || m === 'instapay' || m === 'bank') bankCollected += amt;
     else if (m === 'wallet' || m === 'vodafone') walletCollected += amt;
   });
+  // Include manual customer wallet top-ups (type = 'deposit') in drawer/bank collections
+  try {
+    const cwtParams = [date];
+    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $2' : '';
+    if (reportBranchId) cwtParams.push(reportBranchId);
+    const cwtRes = await db.query(`
+      SELECT COALESCE(payment_method, 'cash') AS payment_method, COALESCE(SUM(amount), 0) AS total
+      FROM customer_wallet_transactions
+      WHERE type = 'deposit'
+        AND direction = 'credit'
+        AND ${sqlDate('created_at')} = $1${cwtBranchFilter}
+      GROUP BY COALESCE(payment_method, 'cash')
+    `, cwtParams);
+    for (const row of (cwtRes.rows || [])) {
+      const m = normalizePaymentMethod(row.payment_method || 'cash');
+      const amt = Number(row.total || 0);
+      if (m === 'cash') cashCollected += amt;
+      else if (m === 'card') cardCollected += amt;
+      else if (m === 'bank_transfer') bankCollected += amt;
+      else if (m === 'wallet') walletCollected += amt;
+    }
+  } catch {}
+
   cashCollected = Math.round(cashCollected * 100) / 100;
   cardCollected = Math.round(cardCollected * 100) / 100;
   bankCollected = Math.round(bankCollected * 100) / 100;
@@ -3972,6 +3995,7 @@ async function getExtendedDailyReport(query = {}, user = null) {
         else if (m === 'card' || m === 'visa') cardCollected += a;
         else if (m === 'bank_transfer' || m === 'bank' || m === 'instapay') bankCollected += a;
         else if (m === 'wallet') walletCollected += a;
+        else if (m === 'customer_credit' || m === 'store_credit') { /* pre-paid customer wallet; do not add to drawer */ }
         else cashCollected += a;
       });
     } else if ((Number(inv.cash_amount || 0) + Number(inv.card_amount || 0) + Number(inv.bank_transfer_amount || 0) + Number(inv.wallet_amount || 0)) > 0) {
@@ -3986,11 +4010,34 @@ async function getExtendedDailyReport(query = {}, user = null) {
       if (['cash', 'نقدي', 'كاش'].includes(pm) || ['cash', 'نقدي', 'كاش'].includes(rawPm)) cashCollected += amount;
       else if (['visa', 'card', 'فيزا', 'بطاقة'].includes(pm) || ['visa', 'card', 'credit', 'فيزا'].includes(rawPm)) cardCollected += amount;
       else if (['bank_transfer', 'instapay', 'انستاباي', 'تحويل بنكي', 'bank'].includes(pm) || ['bank_transfer', 'instapay', 'bank', 'انستاباي'].includes(rawPm)) bankCollected += amount;
-      else if (['wallet', 'محفظة', 'فودافون', 'customer_credit', 'store_credit', 'credit', 'رصيد_عميل', 'رصيد عميل'].includes(pm) || ['wallet', 'vodafone'].includes(rawPm)) walletCollected += amount;
-      else if (['deposit', 'تأمين', 'خصم من التأمين', 'debt', 'آجل', 'مديونية'].includes(pm) || ['deposit', 'debt'].includes(rawPm)) { /* non-cash; do not inflate drawer */ }
+      else if (['wallet', 'محفظة', 'فودافون'].includes(pm) || ['wallet', 'vodafone'].includes(rawPm)) walletCollected += amount;
+      else if (['customer_credit', 'store_credit', 'credit', 'رصيد_عميل', 'رصيد عميل', 'deposit', 'تأمين', 'خصم من التأمين', 'debt', 'آجل', 'مديونية'].includes(pm) || ['customer_credit', 'deposit', 'debt'].includes(rawPm)) { /* non-cash; do not inflate drawer */ }
       else cashCollected += amount;
     }
   });
+
+  // Include manual customer wallet top-ups (type = 'deposit') in drawer/bank collections
+  try {
+    const cwtParams = [date];
+    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $2' : '';
+    if (reportBranchId) cwtParams.push(reportBranchId);
+    const cwtRes = await db.query(`
+      SELECT COALESCE(payment_method, 'cash') AS payment_method, COALESCE(SUM(amount), 0) AS total
+      FROM customer_wallet_transactions
+      WHERE type = 'deposit'
+        AND direction = 'credit'
+        AND ${sqlDate('created_at')} = $1${cwtBranchFilter}
+      GROUP BY COALESCE(payment_method, 'cash')
+    `, cwtParams);
+    for (const row of (cwtRes.rows || [])) {
+      const m = normalizePaymentMethod(row.payment_method || 'cash');
+      const amt = Number(row.total || 0);
+      if (m === 'cash') cashCollected += amt;
+      else if (m === 'card') cardCollected += amt;
+      else if (m === 'bank_transfer') bankCollected += amt;
+      else if (m === 'wallet') walletCollected += amt;
+    }
+  } catch {}
 
   cashCollected = Math.round(cashCollected * 100) / 100;
   cardCollected = Math.round(cardCollected * 100) / 100;

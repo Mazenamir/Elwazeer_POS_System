@@ -697,6 +697,54 @@ async function applyOperation(operation) {
       return;
     }
 
+    if (operation.entity_type === 'customer_wallet_transaction') {
+      const customerId = await resolveCustomerId(tx, payload.customer_id, payload.customer_uuid, payload.customer_phone, payload.customer_name, payload.branch_id || operation.branch_id || 1);
+      if (!customerId) return;
+      const txUuid = payload.offline_uuid || operation.operation_uuid || newUuid();
+      const existingTx = await tx.query('SELECT id FROM customer_wallet_transactions WHERE offline_uuid = $1 LIMIT 1', [txUuid]);
+      if (existingTx.rows.length > 0) return { success: true, id: existingTx.rows[0].id };
+
+      const direction = payload.direction === 'debit' ? 'debit' : 'credit';
+      const amount = roundCurrency(Math.abs(Number(payload.amount || 0)));
+      if (amount <= 0) return;
+
+      const custRes = await tx.query('SELECT COALESCE(wallet_balance, 0) AS wallet_balance FROM customers WHERE id = $1 FOR UPDATE', [customerId]);
+      const balanceBefore = roundCurrency(Number(custRes.rows[0]?.wallet_balance || 0));
+      const balanceAfter = direction === 'debit'
+        ? roundCurrency(Math.max(0, balanceBefore - amount))
+        : roundCurrency(balanceBefore + amount);
+
+      await tx.query('UPDATE customers SET wallet_balance = $1 WHERE id = $2', [balanceAfter, customerId]);
+      const createdBy = await resolveUserId(tx, payload.created_by);
+      const inserted = await tx.query(
+        `INSERT INTO customer_wallet_transactions (
+          customer_id, type, direction, amount, balance_before, balance_after,
+          payment_method, reference_type, reference_id, reference_uuid,
+          branch_id, created_by, notes, offline_uuid, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamp, CURRENT_TIMESTAMP))
+        ON CONFLICT (offline_uuid) DO NOTHING
+        RETURNING id`,
+        [
+          customerId,
+          payload.type || (direction === 'debit' ? 'payment' : 'deposit'),
+          direction,
+          amount,
+          balanceBefore,
+          balanceAfter,
+          payload.payment_method || 'cash',
+          payload.reference_type || 'manual',
+          payload.reference_id || null,
+          payload.reference_uuid || null,
+          payload.branch_id || operation.branch_id || 1,
+          createdBy,
+          payload.notes || null,
+          txUuid,
+          payload.created_at || null,
+        ]
+      );
+      return { success: true, id: inserted.rows[0]?.id || null };
+    }
+
     if (operation.entity_type === 'expense') {
       const normExpenseMethod = normalizePaymentMethod(payload.payment_method || 'cash');
       const createdBy = await resolveUserId(tx, payload.created_by);
@@ -1280,7 +1328,7 @@ async function applyOperation(operation) {
       if (orderOfflineUuid) {
         exists = await tx.query('SELECT * FROM orders WHERE offline_uuid = $1', [orderOfflineUuid]);
       }
-      if (!exists.rows.length && (orderData.id || operation.entity_id)) {
+      if (!exists.rows.length && operation.action !== 'create' && (orderData.id || operation.entity_id)) {
         exists = await tx.query('SELECT * FROM orders WHERE id = $1', [orderData.id || operation.entity_id]);
       }
       if (exists.rows.length) {
@@ -1670,9 +1718,31 @@ async function applyOperation(operation) {
       }
       if (orderCustomer && orderCustomer.customer_id && finalReturnAmount > 0) {
         if (normRefundMethod === 'customer_credit' || normRefundMethod === 'wallet_credit') {
+          const custBefore = await tx.query('SELECT COALESCE(wallet_balance, 0) AS wallet_balance FROM customers WHERE id = $1 FOR UPDATE', [orderCustomer.customer_id]);
+          const bBefore = roundCurrency(Number(custBefore.rows[0]?.wallet_balance || 0));
+          const bAfter = roundCurrency(bBefore + finalReturnAmount);
           await tx.query(
-            'UPDATE customers SET total_spent = GREATEST(0, total_spent - $1), wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2',
-            [finalReturnAmount, orderCustomer.customer_id]
+            'UPDATE customers SET total_spent = GREATEST(0, total_spent - $1), wallet_balance = $2 WHERE id = $3',
+            [finalReturnAmount, bAfter, orderCustomer.customer_id]
+          );
+          await tx.query(
+            `INSERT INTO customer_wallet_transactions (
+              customer_id, type, direction, amount, balance_before, balance_after,
+              payment_method, reference_type, reference_id, reference_uuid,
+              branch_id, notes, offline_uuid
+            ) VALUES ($1, 'return_credit', 'credit', $2, $3, $4, 'return_credit', 'return', $5, $6, $7, $8, $9)
+            ON CONFLICT (offline_uuid) DO NOTHING`,
+            [
+              orderCustomer.customer_id,
+              finalReturnAmount,
+              bBefore,
+              bAfter,
+              returnId,
+              returnOfflineUuid,
+              branchId,
+              `مرتجع مبيعات (فاتورة #${resolvedOrderId}) إلى رصيد المحفظة`,
+              returnOfflineUuid,
+            ]
           );
         } else {
           await tx.query(
@@ -3877,7 +3947,14 @@ async function runSync(requestedLimit = 50) {
       }
 
       const text = await response.text();
-      if (!response.ok) throw new Error(text.slice(0, 500));
+      if (!response.ok) {
+        const httpErr = new Error(text.slice(0, 500) || `HTTP ${response.status}`);
+        httpErr.statusCode = response.status;
+        if ([408, 429, 502, 503, 504].includes(response.status)) {
+          httpErr.isTransient = true;
+        }
+        throw httpErr;
+      }
       await db.query("UPDATE sync_queue SET status = 'synced', synced_at = CURRENT_TIMESTAMP, last_error = NULL WHERE id = $1", [op.id]);
       if (op.entity_id) {
         const pendingTableMap = {
@@ -3902,8 +3979,11 @@ async function runSync(requestedLimit = 50) {
       result.synced += 1;
     } catch (err) {
       if (err.isAuthError) throw err;
-      const isNetworkErr = err.name === 'AbortError' || err.name === 'TimeoutError'
-        || err.code === 'ECONNREFUSED' || err.code === 'ENOTFOUND' || err.message?.includes('fetch failed');
+      const errCode = err.code || err.cause?.code || '';
+      const isNetworkErr = Boolean(err.isTransient)
+        || err.name === 'AbortError' || err.name === 'TimeoutError'
+        || ['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'].includes(errCode)
+        || err.message?.includes('fetch failed');
       if (isNetworkErr) {
         await db.query("UPDATE sync_queue SET last_error = $2 WHERE id = $1", [op.id, err.message]);
         result.failed += 1;
@@ -4077,6 +4157,7 @@ async function exportCatalogForBranch(branchId = null) {
     supplyRecordsRes,
     wornProductsRes,
     stockTransfersRes,
+    customerWalletTxRes,
   ] = await Promise.all([
     usersPromise,
     db.query('SELECT id, name, location, type, is_main_warehouse, phone, logo_url, invoice_logo_height, invoice_logo_spacing, invoice_logo_filter, invoice_logo_bg_enabled, invoice_logo_bg_start, invoice_logo_bg_end, allowed_gender, rentals_enabled, cashier_footer, rental_footer FROM branches'),
@@ -4151,6 +4232,8 @@ async function exportCatalogForBranch(branchId = null) {
              COALESCE(invoice_discount_type, 'amount') AS invoice_discount_type, branch_invoice_number,
              COALESCE(cash_amount, 0) AS cash_amount, COALESCE(card_amount, 0) AS card_amount,
              COALESCE(wallet_amount, 0) AS wallet_amount, COALESCE(bank_transfer_amount, 0) AS bank_transfer_amount,
+             COALESCE(customer_credit_amount, 0) AS customer_credit_amount,
+             COALESCE(wallet_overpayment_amount, 0) AS wallet_overpayment_amount,
              payment_splits, offline_uuid, COALESCE(order_source, 'pos') AS order_source
       FROM orders
     `),
@@ -4191,6 +4274,8 @@ async function exportCatalogForBranch(branchId = null) {
              COALESCE(is_prepared, FALSE) AS is_prepared, prepared_at, prepared_by, prep_notes,
              COALESCE(cash_amount, 0) AS cash_amount, COALESCE(card_amount, 0) AS card_amount,
              COALESCE(wallet_amount, 0) AS wallet_amount, COALESCE(bank_transfer_amount, 0) AS bank_transfer_amount,
+             COALESCE(customer_credit_amount, 0) AS customer_credit_amount,
+             COALESCE(wallet_overpayment_amount, 0) AS wallet_overpayment_amount,
              payment_splits, custom_items
       FROM rentals
     `),
@@ -4221,6 +4306,12 @@ async function exportCatalogForBranch(branchId = null) {
              sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
              notes, COALESCE(priority, 'normal') AS priority, offline_uuid
       FROM stock_transfers
+    `),
+    db.query(`
+      SELECT id, customer_id, type, direction, amount, COALESCE(balance_before, 0) AS balance_before,
+             COALESCE(balance_after, 0) AS balance_after, COALESCE(payment_method, 'cash') AS payment_method,
+             reference_type, reference_id, reference_uuid, branch_id, created_by, notes, offline_uuid, created_at
+      FROM customer_wallet_transactions
     `),
   ]);
 
@@ -4264,6 +4355,7 @@ async function exportCatalogForBranch(branchId = null) {
     supply_records: supplyRecordsRes.rows,
     worn_products: wornProductsRes.rows,
     stock_transfers: stockTransfersRes.rows,
+    customer_wallet_transactions: customerWalletTxRes.rows,
   };
 }
 
@@ -4291,7 +4383,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           'orders', 'order_items', 'order_payments', 'returns', 'return_items',
           'rentals', 'rental_payments', 'tailoring_orders', 'tailoring_payments', 'alterations',
           'expenses', 'attendance', 'employee_payroll_adjustments', 'employee_transactions', 'stock_transfers',
-          'supplier_transactions', 'supply_records', 'worn_products', 'sync_queue', 'notification_reads'
+          'supplier_transactions', 'supply_records', 'worn_products', 'customer_wallet_transactions', 'sync_queue', 'notification_reads'
         ];
         for (const t of tablesToWipe) {
           try { sqlite.exec(`DELETE FROM ${t};`); } catch {}
@@ -5311,6 +5403,81 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       } catch {}
     }
 
+    // 14a2. Customer Wallet Transactions
+    if (Array.isArray(catalog.customer_wallet_transactions)) {
+      ensureCol('customer_wallet_transactions', 'pending_sync', 'INTEGER DEFAULT 1');
+      const pendingCwt = getPendingSyncTracker('customer_wallet_transaction');
+      try {
+        const unsyncedCwt = sqlite.prepare('SELECT id, offline_uuid FROM customer_wallet_transactions WHERE pending_sync = 1').all();
+        for (const r of unsyncedCwt) {
+          if (r.id) pendingCwt.ids.add(Number(r.id));
+          if (r.offline_uuid) pendingCwt.uuids.add(String(r.offline_uuid));
+        }
+      } catch {}
+      const cleanStaleCwtStmt = sqlite.prepare('DELETE FROM customer_wallet_transactions WHERE offline_uuid = ? AND id != ?');
+      const cwtStmt = sqlite.prepare(`
+        INSERT INTO customer_wallet_transactions (
+          id, customer_id, type, direction, amount, balance_before, balance_after,
+          payment_method, reference_type, reference_id, reference_uuid, branch_id,
+          created_by, notes, offline_uuid, pending_sync, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, COALESCE(?, CURRENT_TIMESTAMP))
+        ON CONFLICT(id) DO UPDATE SET
+          customer_id = excluded.customer_id,
+          type = excluded.type,
+          direction = excluded.direction,
+          amount = excluded.amount,
+          balance_before = excluded.balance_before,
+          balance_after = excluded.balance_after,
+          payment_method = excluded.payment_method,
+          reference_type = excluded.reference_type,
+          reference_id = excluded.reference_id,
+          reference_uuid = excluded.reference_uuid,
+          branch_id = excluded.branch_id,
+          created_by = excluded.created_by,
+          notes = excluded.notes,
+          offline_uuid = COALESCE(excluded.offline_uuid, customer_wallet_transactions.offline_uuid),
+          pending_sync = 0,
+          created_at = COALESCE(excluded.created_at, customer_wallet_transactions.created_at)
+      `);
+      const incomingCwtIds = new Set();
+      for (const cwt of catalog.customer_wallet_transactions) {
+        incomingCwtIds.add(Number(cwt.id));
+        if (pendingCwt.ids.has(Number(cwt.id)) || (cwt.offline_uuid && pendingCwt.uuids.has(String(cwt.offline_uuid)))) continue;
+        if (cwt.offline_uuid) cleanStaleCwtStmt.run(cwt.offline_uuid, cwt.id);
+        cwtStmt.run(
+          cwt.id,
+          cwt.customer_id,
+          cwt.type,
+          cwt.direction,
+          Number(cwt.amount || 0),
+          Number(cwt.balance_before || 0),
+          Number(cwt.balance_after || 0),
+          cwt.payment_method || 'cash',
+          cwt.reference_type || null,
+          cwt.reference_id || null,
+          cwt.reference_uuid || null,
+          cwt.branch_id || null,
+          cwt.created_by || null,
+          cwt.notes || null,
+          cwt.offline_uuid || null,
+          toSqliteTimestamp(cwt.created_at)
+        );
+      }
+      try {
+        const localCwts = sqlite.prepare('SELECT id, offline_uuid, pending_sync FROM customer_wallet_transactions').all();
+        const delCwtStmt = sqlite.prepare('DELETE FROM customer_wallet_transactions WHERE id = ?');
+        for (const row of localCwts) {
+          const isPending = Number(row.pending_sync) === 1
+            || pendingCwt.ids.has(Number(row.id))
+            || (row.offline_uuid && pendingCwt.uuids.has(String(row.offline_uuid)));
+          if (!isPending && !incomingCwtIds.has(Number(row.id))) {
+            delCwtStmt.run(row.id);
+          }
+        }
+      } catch {}
+    }
+
     // 14b. Employee Payroll Adjustments
     if (Array.isArray(catalog.employee_payroll_adjustments)) {
       ensureCol('employee_payroll_adjustments', 'basic_salary_override', 'REAL');
@@ -5635,6 +5802,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       ensureCol('orders', 'card_amount', 'REAL DEFAULT 0');
       ensureCol('orders', 'wallet_amount', 'REAL DEFAULT 0');
       ensureCol('orders', 'bank_transfer_amount', 'REAL DEFAULT 0');
+      ensureCol('orders', 'customer_credit_amount', 'REAL DEFAULT 0');
+      ensureCol('orders', 'wallet_overpayment_amount', 'REAL DEFAULT 0');
       ensureCol('orders', 'payment_splits', 'TEXT');
       ensureCol('orders', 'pending_sync', 'INTEGER DEFAULT 1');
       ensureCol('order_items', 'size', 'TEXT');
@@ -5642,16 +5811,23 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       ensureCol('order_payments', 'pending_sync', 'INTEGER DEFAULT 1');
 
       const pendingOrders = getPendingSyncTracker(['order', 'sale']);
+      try {
+        const localPendingOrds = sqlite.prepare('SELECT id, offline_uuid FROM orders WHERE pending_sync = 1').all();
+        for (const lo of localPendingOrds) {
+          if (lo.id) pendingOrders.ids.add(Number(lo.id));
+          if (lo.offline_uuid) pendingOrders.uuids.add(String(lo.offline_uuid));
+        }
+      } catch {}
       const findOrdByUuidStmt = sqlite.prepare('SELECT id FROM orders WHERE offline_uuid = ? AND id != ?');
       const ordStmt = sqlite.prepare(`
         INSERT INTO orders (
           id, customer_id, seller_id, order_date, total_amount, paid_amount, change_amount,
           status, branch_id, payment_method, total_cost_price, profit,
           invoice_discount, invoice_discount_type, branch_invoice_number,
-          cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits,
+          cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, payment_splits,
           offline_uuid, order_source, pending_sync
         )
-        VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         ON CONFLICT(id) DO UPDATE SET
           customer_id = excluded.customer_id,
           seller_id = excluded.seller_id,
@@ -5671,6 +5847,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           card_amount = excluded.card_amount,
           wallet_amount = excluded.wallet_amount,
           bank_transfer_amount = excluded.bank_transfer_amount,
+          customer_credit_amount = excluded.customer_credit_amount,
+          wallet_overpayment_amount = excluded.wallet_overpayment_amount,
           payment_splits = excluded.payment_splits,
           offline_uuid = COALESCE(excluded.offline_uuid, orders.offline_uuid),
           order_source = excluded.order_source,
@@ -5709,6 +5887,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           Number(ord.card_amount || 0),
           Number(ord.wallet_amount || 0),
           Number(ord.bank_transfer_amount || 0),
+          Number(ord.customer_credit_amount || 0),
+          Number(ord.wallet_overpayment_amount || 0),
           toSqliteJson(ord.payment_splits),
           ord.offline_uuid || null,
           ord.order_source || 'pos'
@@ -5905,6 +6085,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       ensureCol('rentals', 'card_amount', 'REAL DEFAULT 0');
       ensureCol('rentals', 'wallet_amount', 'REAL DEFAULT 0');
       ensureCol('rentals', 'bank_transfer_amount', 'REAL DEFAULT 0');
+      ensureCol('rentals', 'customer_credit_amount', 'REAL DEFAULT 0');
+      ensureCol('rentals', 'wallet_overpayment_amount', 'REAL DEFAULT 0');
       ensureCol('rentals', 'payment_splits', 'TEXT');
       ensureCol('rentals', 'custom_items', 'TEXT');
       ensureCol('rentals', 'pending_sync', 'INTEGER DEFAULT 1');
@@ -5912,6 +6094,13 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
       ensureCol('rental_payments', 'pending_sync', 'INTEGER DEFAULT 1');
 
       const pendingRentals = getPendingSyncTracker(['rental', 'rental_status']);
+      try {
+        const localPendingRents = sqlite.prepare('SELECT id, offline_uuid FROM rentals WHERE pending_sync = 1').all();
+        for (const lr of localPendingRents) {
+          if (lr.id) pendingRentals.ids.add(Number(lr.id));
+          if (lr.offline_uuid) pendingRentals.uuids.add(String(lr.offline_uuid));
+        }
+      } catch {}
       const findRentByUuidStmt = sqlite.prepare('SELECT id FROM rentals WHERE offline_uuid = ? AND id != ?');
       const rentStmt = sqlite.prepare(`
         INSERT INTO rentals (
@@ -5920,7 +6109,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           total_price, deposit_amount, deposit, paid_amount, remaining_amount, remaining,
           status, notes, daily_fine, fine_amount, payment_method, national_id, id_card_guarantee,
           sale_order_id, offline_uuid, rental_group_uuid, is_prepared, prepared_at, prepared_by, prep_notes,
-          cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits, custom_items, pending_sync
+          cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, payment_splits, custom_items, pending_sync
         )
         VALUES (
           ?, ?, ?, ?, ?, ?,
@@ -5928,7 +6117,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, 0
+          ?, ?, ?, ?, ?, ?, ?, ?, 0
         )
         ON CONFLICT(id) DO UPDATE SET
           customer_id = excluded.customer_id,
@@ -5965,6 +6154,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           card_amount = excluded.card_amount,
           wallet_amount = excluded.wallet_amount,
           bank_transfer_amount = excluded.bank_transfer_amount,
+          customer_credit_amount = excluded.customer_credit_amount,
+          wallet_overpayment_amount = excluded.wallet_overpayment_amount,
           payment_splits = excluded.payment_splits,
           custom_items = excluded.custom_items,
           pending_sync = 0
@@ -6017,6 +6208,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
           Number(r.card_amount || 0),
           Number(r.wallet_amount || 0),
           Number(r.bank_transfer_amount || 0),
+          Number(r.customer_credit_amount || 0),
+          Number(r.wallet_overpayment_amount || 0),
           toSqliteJson(r.payment_splits),
           toSqliteJson(r.custom_items)
         );

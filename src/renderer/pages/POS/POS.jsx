@@ -334,6 +334,8 @@ export function POS() {
   const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [selectedCustomerWallet, setSelectedCustomerWallet] = useState(0);
+  const [saveChangeToWallet, setSaveChangeToWallet] = useState(false);
   const debouncedCustomerPhone = useDebounce(customerPhone, 300);
   const [sellerId, setSellerId] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('cash'); // 'cash' | 'bank_transfer' | 'card' | 'wallet' | 'debt'
@@ -446,6 +448,7 @@ export function POS() {
   });
   const [editItemSearchQuery, setEditItemSearchQuery] = useState('');
   const [editItemSearchResults, setEditItemSearchResults] = useState([]);
+  const [editPendingProduct, setEditPendingProduct] = useState(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
 
   // Returns Tab State
@@ -1593,6 +1596,7 @@ export function POS() {
     if (!debouncedCustomerPhone || debouncedCustomerPhone.length < 2) {
       setCustomerSuggestions([]);
       setShowSuggestions(false);
+      setSelectedCustomerWallet(0);
       return;
     }
     let isCurrent = true;
@@ -1604,6 +1608,8 @@ export function POS() {
         const list = Array.isArray(data) ? data : (data?.customers || data?.data || data?.items || []);
         setCustomerSuggestions(list);
         setShowSuggestions(list.length > 0);
+        const exact = list.find((c) => String(c.phone || '').trim() === debouncedCustomerPhone.trim());
+        setSelectedCustomerWallet(exact ? Number(exact.wallet_balance || 0) : 0);
       } catch {
         if (isCurrent) setCustomerSuggestions([]);
       }
@@ -1702,6 +1708,7 @@ export function POS() {
     let pBank = 0;
     let pCard = 0;
     let pWallet = 0;
+    let pCustomerCredit = 0;
 
     if (isSplitPayment) {
       const a1 = Math.max(0, Number(splitAmount1) || 0);
@@ -1719,13 +1726,15 @@ export function POS() {
       else if (splitMethod1 === 'bank_transfer') pBank += a1;
       else if (splitMethod1 === 'card') pCard += a1;
       else if (splitMethod1 === 'wallet') pWallet += a1;
+      else if (splitMethod1 === 'customer_credit') pCustomerCredit += a1;
 
       if (splitMethod2 === 'cash') pCash += a2;
       else if (splitMethod2 === 'bank_transfer') pBank += a2;
       else if (splitMethod2 === 'card') pCard += a2;
       else if (splitMethod2 === 'wallet') pWallet += a2;
+      else if (splitMethod2 === 'customer_credit') pCustomerCredit += a2;
 
-      finalPaid = pCash + pBank + pCard + pWallet;
+      finalPaid = pCash + pBank + pCard + pWallet + pCustomerCredit;
       const splitsArray = [];
       if (a1 > 0) splitsArray.push({ method: splitMethod1, amount: a1 });
       if (a2 > 0) splitsArray.push({ method: splitMethod2, amount: a2 });
@@ -1740,21 +1749,30 @@ export function POS() {
       else if (paymentMethod === 'bank_transfer') pBank = finalPaid;
       else if (paymentMethod === 'card') pCard = finalPaid;
       else if (paymentMethod === 'wallet') pWallet = finalPaid;
+      else if (paymentMethod === 'customer_credit') pCustomerCredit = finalPaid;
       else if (paymentMethod === 'debt' && finalPaid > 0) {
         // Any upfront deposit on a deferred invoice goes into drawer cash
         pCash = finalPaid;
       }
     }
 
+    if (pCustomerCredit > 0 && pCustomerCredit > selectedCustomerWallet + 0.01) {
+      toast.error(`رصيد محفظة العميل غير كافٍ (المتاح: ${selectedCustomerWallet.toLocaleString()} ج.م)`);
+      return;
+    }
+
     const change = Math.max(0, finalPaid - grandTotal);
-    if (isSplitPayment) {
-      if (change > 0 && change > pCash) {
-        toast.error('لا يمكن صرف باقي نقدي يتجاوز المبلغ النقدي المستلم من العميل');
+    const shouldSaveChangeToWallet = Boolean(saveChangeToWallet && change > 0 && customerPhone.trim());
+    if (!shouldSaveChangeToWallet) {
+      if (isSplitPayment) {
+        if (change > 0 && change > pCash) {
+          toast.error('لا يمكن صرف باقي نقدي يتجاوز المبلغ النقدي المستلم من العميل');
+          return;
+        }
+      } else if (paymentMethod !== 'cash' && change > 0) {
+        toast.error('لا يمكن صرف باقي نقدي لعمليات الدفع غير النقدية');
         return;
       }
-    } else if (paymentMethod !== 'cash' && change > 0) {
-      toast.error('لا يمكن صرف باقي نقدي لعمليات الدفع غير النقدية');
-      return;
     }
     const sellerObj = employees.find((e) => e.id.toString() === sellerId?.toString());
     const chosenBranchId =
@@ -1779,7 +1797,8 @@ export function POS() {
         wallet_amount: pWallet,
         total_amount: grandTotal,
         paid_amount: finalPaid,
-        change_amount: change,
+        change_amount: shouldSaveChangeToWallet ? 0 : change,
+        save_change_to_wallet: shouldSaveChangeToWallet,
         invoice_discount: invoiceDiscountTotal,
         invoice_discount_type: currentDiscount.type,
         items: currentCart.map((i) => {
@@ -1800,7 +1819,13 @@ export function POS() {
 
       const res = await api.post('/orders', payload);
 
-      toast.success('تم تسجيل وحفظ الفاتورة بنجاح! 🎉');
+      if (shouldSaveChangeToWallet && Number(res?.wallet_credit_added || 0) > 0) {
+        toast.success(`تم حفظ الفاتورة وترحيل ${Number(res.wallet_credit_added).toLocaleString()} ج.م لمحفظة العميل! 👛`);
+      } else {
+        toast.success('تم تسجيل وحفظ الفاتورة بنجاح! 🎉');
+      }
+      setSaveChangeToWallet(false);
+      setSelectedCustomerWallet(0);
       setShowCheckoutModal(false);
 
       const actualBranchId = res.branchId || res.branch_id || chosenBranchId || user?.branch_id;
@@ -1824,13 +1849,16 @@ export function POS() {
         discount: totalDiscount,
         total_amount: grandTotal,
         paid_amount: finalPaid,
-        change_amount: change,
+        change_amount: shouldSaveChangeToWallet ? 0 : change,
         payment_method: finalMethod,
         payment_splits: splitsJson,
         cash_amount: pCash,
         bank_transfer_amount: pBank,
         card_amount: pCard,
         wallet_amount: pWallet,
+        customer_credit_amount: pCustomerCredit,
+        wallet_overpayment_amount: res?.wallet_credit_added || 0,
+        customer_wallet_balance: res?.customer_wallet_balance ?? null,
         items: currentCart.map((i) => ({
           name: i.name,
           category: i.category,
@@ -2152,11 +2180,21 @@ export function POS() {
     }));
   };
 
-  const addEditItemFromSearch = (product) => {
-    const prodSize = product.size || product.size_cut || '';
+  const addEditItemFromSearch = (product, selectedSize = null, selectedColor = null) => {
+    if (selectedSize === null && Array.isArray(product.sizes) && product.sizes.length > 0) {
+      setEditPendingProduct(product);
+      setEditItemSearchQuery('');
+      setEditItemSearchResults([]);
+      return;
+    }
+    const prodSize = selectedSize !== null ? String(selectedSize) : (product.size || product.size_cut || '');
+    const prodColor = selectedColor !== null ? String(selectedColor) : (product.color || '');
     setEditOrderData((prev) => {
       const existsIndex = prev.items.findIndex(
-        (i) => Number(i.inventory_id) === Number(product.id) && (i.size || '') === prodSize
+        (i) =>
+          Number(i.inventory_id) === Number(product.id)
+          && (i.size || '') === prodSize
+          && (i.color || '') === prodColor
       );
       if (existsIndex > -1) {
         const copy = [...prev.items];
@@ -2170,7 +2208,7 @@ export function POS() {
           {
             inventory_id: product.id,
             name: product.name,
-            color: product.color || '',
+            color: prodColor,
             size: prodSize,
             size_cut: prodSize,
             quantity: 1,
@@ -2181,6 +2219,7 @@ export function POS() {
         ],
       };
     });
+    setEditPendingProduct(null);
     setEditItemSearchQuery('');
     setEditItemSearchResults([]);
   };
@@ -4206,6 +4245,7 @@ export function POS() {
               <option value="bank_transfer">انستاباي / تحويل بنكي</option>
               <option value="card">بطاقة (فيزا)</option>
               <option value="wallet">فودافون كاش</option>
+              <option value="customer_credit">رصيد محفظة العميل</option>
             </select>
           </div>
 
@@ -4513,10 +4553,66 @@ export function POS() {
                     onClick={() => addEditItemFromSearch(prod)}
                     className="p-2.5 hover:bg-indigo-50 cursor-pointer flex items-center justify-between text-xs font-bold"
                   >
-                    <span>{prod.name} ({prod.color || ''} {prod.size_cut || ''})</span>
+                    <span>
+                      {prod.name}
+                      {Array.isArray(prod.sizes) && prod.sizes.length > 0
+                        ? ` (${prod.sizes.length} مقاس/لون — اضغط للاختيار)`
+                        : ` (${prod.color || ''} ${prod.size_cut || ''})`}
+                    </span>
                     <span className="text-indigo-600">{Number(prod.price).toLocaleString()} ج.م</span>
                   </div>
                 ))}
+              </div>
+            )}
+            {editPendingProduct && (
+              <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-indigo-900">
+                    اختر اللون والمقاس لـ: {editPendingProduct.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditPendingProduct(null)}
+                    className="text-xs font-bold text-slate-500 hover:text-rose-600"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-56 overflow-y-auto">
+                  {(editPendingProduct.sizes || []).map((s, sIdx) => {
+                    const qty = Number(s.stock_level ?? 0);
+                    const outOfStock = qty <= 0;
+                    return (
+                      <button
+                        key={sIdx}
+                        type="button"
+                        disabled={outOfStock}
+                        onClick={() =>
+                          addEditItemFromSearch(
+                            editPendingProduct,
+                            s.size_name || '',
+                            s.color_name || editPendingProduct.color || ''
+                          )
+                        }
+                        className={`p-2 rounded-xl border text-center transition-all flex flex-col items-center gap-1 ${
+                          outOfStock
+                            ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed opacity-60'
+                            : 'bg-white border-indigo-200 hover:border-indigo-600 hover:bg-indigo-50 cursor-pointer'
+                        }`}
+                      >
+                        {(s.color_name || editPendingProduct.color) && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            {s.color_name || editPendingProduct.color}
+                          </span>
+                        )}
+                        <span className="text-sm font-black text-slate-900">{s.size_name || '-'}</span>
+                        <span className={`text-[10px] font-bold ${outOfStock ? 'text-rose-500' : 'text-emerald-600'}`}>
+                          {outOfStock ? 'نفذت الكمية' : `${qty} متوفر`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -4980,11 +5076,19 @@ export function POS() {
                       onClick={() => {
                         setCustomerName(c.name);
                         setCustomerPhone(c.phone);
+                        setSelectedCustomerWallet(Number(c.wallet_balance || 0));
                         setShowSuggestions(false);
                       }}
                       className="p-3 hover:bg-indigo-50 cursor-pointer transition-colors flex items-center justify-between text-xs"
                     >
-                      <span className="font-bold text-slate-800">{c.name}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-800">{c.name}</span>
+                        {Number(c.wallet_balance || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            محفظة: {Number(c.wallet_balance).toLocaleString()} ج.م
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-slate-500">{c.phone}</span>
                     </div>
                   ))}
@@ -5001,6 +5105,40 @@ export function POS() {
               required
             />
           </div>
+
+          {selectedCustomerWallet > 0 && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
+                <Wallet className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  رصيد محفظة العميل المتاح:{' '}
+                  <strong className="font-black text-emerald-900">
+                    {selectedCustomerWallet.toLocaleString()} ج.م
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const usable = Math.min(selectedCustomerWallet, grandTotal);
+                  if (usable >= grandTotal) {
+                    setIsSplitPayment(false);
+                    setPaymentMethod('customer_credit');
+                    setPaidAmount(grandTotal.toString());
+                  } else {
+                    setIsSplitPayment(true);
+                    setSplitMethod1('customer_credit');
+                    setSplitAmount1(usable.toString());
+                    setSplitMethod2('cash');
+                    setSplitAmount2(Math.max(0, grandTotal - usable).toString());
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black transition-colors shrink-0"
+              >
+                استخدام رصيد المحفظة
+              </button>
+            </div>
+          )}
 
           {isAdmin && (!activeBranchId || activeBranchId === 'all') && (
             <div className="space-y-1.5">
@@ -5069,31 +5207,39 @@ export function POS() {
             </div>
 
             {!isSplitPayment ? (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 {[
                   { id: 'cash', label: 'نقدي (كاش بالدرج)', icon: DollarSign },
                   { id: 'bank_transfer', label: 'انستاباي / بنكي', icon: Building2 },
                   { id: 'card', label: 'بطاقة (فيزا)', icon: CreditCard },
                   { id: 'wallet', label: 'فودافون كاش', icon: Phone },
+                  { id: 'customer_credit', label: `محفظة العميل${selectedCustomerWallet > 0 ? ` (${selectedCustomerWallet.toLocaleString()})` : ''}`, icon: Wallet, disabled: selectedCustomerWallet <= 0 },
                   { id: 'debt', label: 'آجل (مديونية)', icon: Clock },
                 ].map((m) => (
                   <button
                     key={m.id}
                     type="button"
+                    disabled={m.disabled}
                     onClick={() => {
                       setPaymentMethod(m.id);
                       if (m.id === 'debt') {
                         setPaidAmount('0');
+                      } else if (m.id === 'customer_credit') {
+                        setPaidAmount(Math.min(selectedCustomerWallet, grandTotal).toString());
                       } else if (paymentMethod === 'debt' || Number(paidAmount) === 0) {
                         setPaidAmount(grandTotal.toString());
                       }
                     }}
-                    className={`flex flex-col items-center justify-center p-2.5 rounded-2xl border-2 font-bold text-xs transition-all cursor-pointer ${
-                      paymentMethod === m.id
+                    className={`flex flex-col items-center justify-center p-2.5 rounded-2xl border-2 font-bold text-xs transition-all ${
+                      m.disabled
+                        ? 'opacity-40 cursor-not-allowed border-slate-100 bg-slate-50 text-slate-400'
+                        : paymentMethod === m.id
                         ? m.id === 'debt'
-                          ? 'border-amber-600 bg-amber-50 text-amber-800 shadow-sm'
-                          : 'border-indigo-600 bg-indigo-50/50 text-indigo-700 shadow-sm'
-                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                          ? 'border-amber-600 bg-amber-50 text-amber-800 shadow-sm cursor-pointer'
+                          : m.id === 'customer_credit'
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-800 shadow-sm cursor-pointer'
+                          : 'border-indigo-600 bg-indigo-50/50 text-indigo-700 shadow-sm cursor-pointer'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer'
                     }`}
                   >
                     <m.icon className="w-4 h-4 mb-1" />
@@ -5144,6 +5290,7 @@ export function POS() {
                         { id: 'bank_transfer', label: 'انستاباي / بنكي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${selectedCustomerWallet.toLocaleString()})` }] : []),
                         { id: 'debt', label: 'آجل (متبقي)' },
                       ].map((m) => (
                         <button
@@ -5210,6 +5357,7 @@ export function POS() {
                         { id: 'bank_transfer', label: 'انستاباي / بنكي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${selectedCustomerWallet.toLocaleString()})` }] : []),
                         { id: 'debt', label: 'آجل (متبقي)' },
                       ].map((m) => (
                         <button
@@ -5274,9 +5422,12 @@ export function POS() {
                   const electronicTotal =
                     (['bank_transfer', 'card', 'wallet'].includes(splitMethod1) ? a1 : 0) +
                     (['bank_transfer', 'card', 'wallet'].includes(splitMethod2) ? a2 : 0);
-                  const totalPaidSplit = grossDrawerCash + electronicTotal;
+                  const customerCreditSplit =
+                    (splitMethod1 === 'customer_credit' ? a1 : 0) +
+                    (splitMethod2 === 'customer_credit' ? a2 : 0);
+                  const totalPaidSplit = grossDrawerCash + electronicTotal + customerCreditSplit;
                   const splitChange = Math.max(0, totalPaidSplit - grandTotal);
-                  const netDrawerCash = Math.max(0, grossDrawerCash - splitChange);
+                  const netDrawerCash = (splitChange > 0 && saveChangeToWallet) ? grossDrawerCash : Math.max(0, grossDrawerCash - splitChange);
                   const remainingDebt = Math.max(0, grandTotal - totalPaidSplit);
 
                   return (
@@ -5301,6 +5452,25 @@ export function POS() {
                           <span>تحصيل إلكتروني (خارج درج الكاشير):</span>
                           <span className="font-black">{electronicTotal.toLocaleString()} ج.م</span>
                         </div>
+                      )}
+                      {customerCreditSplit > 0 && (
+                        <div className="flex justify-between items-center font-bold text-emerald-700">
+                          <span>خصم من محفظة العميل:</span>
+                          <span className="font-black">{customerCreditSplit.toLocaleString()} ج.م</span>
+                        </div>
+                      )}
+                      {splitChange > 0 && customerPhone.trim().length > 0 && (
+                        <label className="flex items-center gap-2 p-2 bg-emerald-50 border border-emerald-200 rounded-xl cursor-pointer font-bold text-emerald-800 mt-1">
+                          <input
+                            type="checkbox"
+                            checked={saveChangeToWallet}
+                            onChange={(e) => setSaveChangeToWallet(e.target.checked)}
+                            className="w-4 h-4 accent-emerald-600 rounded"
+                          />
+                          <span>
+                            حفظ الباقي ({splitChange.toLocaleString()} ج.م) في محفظة العميل
+                          </span>
+                        </label>
                       )}
                       {remainingDebt > 0 && (
                         <div className="flex justify-between items-center font-bold text-amber-700">
@@ -5349,6 +5519,19 @@ export function POS() {
                 placeholder={paymentMethod === 'debt' ? '0 للآجل بالكامل أو أدخل الدفعة المقدمة...' : 'أدخل المبلغ المدفوع...'}
                 className="font-black text-lg text-indigo-600"
               />
+              {Number(paidAmount || 0) > grandTotal && customerPhone.trim().length > 0 && (
+                <label className="flex items-center gap-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl cursor-pointer text-xs font-bold text-emerald-800">
+                  <input
+                    type="checkbox"
+                    checked={saveChangeToWallet}
+                    onChange={(e) => setSaveChangeToWallet(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded"
+                  />
+                  <span>
+                    حفظ الباقي ({(Number(paidAmount || 0) - grandTotal).toLocaleString()} ج.م) كرصيد في محفظة العميل بدلاً من إرجاعه نقداً
+                  </span>
+                </label>
+              )}
               <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="button"
@@ -5447,6 +5630,9 @@ export function POS() {
             bankTransferAmount={completedOrder.bank_transfer_amount}
             cardAmount={completedOrder.card_amount}
             walletAmount={completedOrder.wallet_amount}
+            customerCreditAmount={completedOrder.customer_credit_amount}
+            walletOverpaymentAmount={completedOrder.wallet_overpayment_amount}
+            customerWalletBalance={completedOrder.customer_wallet_balance}
             branchName={
               completedOrder.branch_name ||
               (activeBranchId && activeBranchId !== 'all'

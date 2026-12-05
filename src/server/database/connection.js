@@ -102,6 +102,10 @@ function ensureSqliteCoreColumns(sqlite) {
   ensureSqliteColumn(sqlite, 'return_items', 'size', 'TEXT');
   ensureSqliteColumn(sqlite, 'returns', 'refund_method', "TEXT DEFAULT 'cash'");
   ensureSqliteColumn(sqlite, 'customers', 'wallet_balance', 'REAL DEFAULT 0');
+  ensureSqliteColumn(sqlite, 'orders', 'customer_credit_amount', 'REAL DEFAULT 0');
+  ensureSqliteColumn(sqlite, 'orders', 'wallet_overpayment_amount', 'REAL DEFAULT 0');
+  ensureSqliteColumn(sqlite, 'rentals', 'customer_credit_amount', 'REAL DEFAULT 0');
+  ensureSqliteColumn(sqlite, 'rentals', 'wallet_overpayment_amount', 'REAL DEFAULT 0');
   ensureSqliteColumn(sqlite, 'employees', 'join_date', 'TEXT');
   ensureSqliteColumn(sqlite, 'employees', 'end_date', 'TEXT');
   ensureSqliteColumn(sqlite, 'employees', 'offline_uuid', 'TEXT');
