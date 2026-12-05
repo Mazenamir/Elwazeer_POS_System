@@ -19,6 +19,7 @@ Before making changes, inspect the actual repository, database schema, existing 
 - Preserve existing authentication, RBAC, branch isolation, and synchronization.
 - Review workbook formulas before implementing payroll calculations.
 - Treat bonuses, deductions, and salary payments as separate financial events.
+- Separate `wallet` (Vodafone Cash / electronic wallet) from `customer_credit` (`customers.wallet_balance` store credit tracked via `customer_wallet_transactions`); `customer_credit` payments never add to cash drawer totals.
 - Provide accurate Excel and PDF reports based on real database records.
 - Validate exports against the underlying report data.
 - Test financial workflows against a disposable database.
