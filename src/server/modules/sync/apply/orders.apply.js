@@ -1,6 +1,6 @@
 const { getInitialsFromName, newUuid } = require('../../../../shared/utils/string');
 const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
-const { parsePositiveInt } = require('../../../../shared/utils/numbers');
+const { parsePositiveInt, roundCurrency } = require('../../../../shared/utils/numbers');
 const { logActivity } = require('../../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../../reports/reports.helpers');
 const { adjustInventoryStock, generateUniqueBarcode, normalizeBarcodeInput } = require('../../inventory/inventory.helpers');
@@ -389,9 +389,10 @@ async function applyOrderOperation(tx, operation, payload) {
 
       const finalReturnAmount = Number(payload.total_return_amount || 0);
       const normRefundMethod = normalizePaymentMethod(payload.refund_method || 'cash');
+      const returnOfflineUuid = payload.offline_uuid || operation.operation_uuid || newUuid();
       const returnRes = await tx.query(
         'INSERT INTO returns (order_id, total_return_amount, branch_id, seller_id, offline_uuid, refund_method, return_date) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamp, CURRENT_TIMESTAMP)) RETURNING id',
-        [resolvedOrderId, finalReturnAmount, branchId, sellerId, payload.offline_uuid, normRefundMethod, payload.return_date || null]
+        [resolvedOrderId, finalReturnAmount, branchId, sellerId, returnOfflineUuid, normRefundMethod, payload.return_date || null]
       );
       const returnId = returnRes.rows[0].id;
       for (const item of payload.items || []) {

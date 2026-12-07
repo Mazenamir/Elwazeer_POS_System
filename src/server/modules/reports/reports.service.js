@@ -9,6 +9,7 @@ const {
   stripReportProfit,
   employeeTransactionReportAmountSql,
   employeeTransactionRemainingDeltaSql,
+  normalizePaymentMethod,
   normalizedPaymentMethodSql,
   rowsByBranch,
   getDayRange,
@@ -2607,15 +2608,15 @@ async function getDailyReport(query = {}, user = null) {
   });
   // Include manual customer wallet top-ups (type = 'deposit') in drawer/bank collections
   try {
-    const cwtParams = [date];
-    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $2' : '';
+    const cwtParams = [range.start, range.end];
+    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $3' : '';
     if (reportBranchId) cwtParams.push(reportBranchId);
     const cwtRes = await db.query(`
       SELECT COALESCE(payment_method, 'cash') AS payment_method, COALESCE(SUM(amount), 0) AS total
       FROM customer_wallet_transactions
       WHERE type = 'deposit'
         AND direction = 'credit'
-        AND ${sqlDate('created_at')} = $1${cwtBranchFilter}
+        AND created_at >= $1::date AND created_at < $2::date${cwtBranchFilter}
       GROUP BY COALESCE(payment_method, 'cash')
     `, cwtParams);
     for (const row of (cwtRes.rows || [])) {
@@ -4018,15 +4019,15 @@ async function getExtendedDailyReport(query = {}, user = null) {
 
   // Include manual customer wallet top-ups (type = 'deposit') in drawer/bank collections
   try {
-    const cwtParams = [date];
-    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $2' : '';
+    const cwtParams = [range.start, range.end];
+    const cwtBranchFilter = reportBranchId ? ' AND branch_id = $3' : '';
     if (reportBranchId) cwtParams.push(reportBranchId);
     const cwtRes = await db.query(`
       SELECT COALESCE(payment_method, 'cash') AS payment_method, COALESCE(SUM(amount), 0) AS total
       FROM customer_wallet_transactions
       WHERE type = 'deposit'
         AND direction = 'credit'
-        AND ${sqlDate('created_at')} = $1${cwtBranchFilter}
+        AND created_at >= $1::date AND created_at < $2::date${cwtBranchFilter}
       GROUP BY COALESCE(payment_method, 'cash')
     `, cwtParams);
     for (const row of (cwtRes.rows || [])) {

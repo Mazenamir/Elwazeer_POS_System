@@ -54,11 +54,13 @@ class AutoUpdateManager extends EventEmitter {
     let defaultUpdater = null;
     let defaultApp = null;
     let defaultDialog = null;
+    let defaultShell = null;
 
     try {
       const electron = require('electron');
       defaultApp = electron.app;
       defaultDialog = electron.dialog;
+      defaultShell = electron.shell;
       const electronUpdater = require('electron-updater');
       defaultUpdater = electronUpdater.autoUpdater;
     } catch {
@@ -68,6 +70,8 @@ class AutoUpdateManager extends EventEmitter {
     this.updater = options.updater || defaultUpdater;
     this.app = options.app || defaultApp;
     this.dialog = options.dialog || defaultDialog;
+    this.shell = options.shell || defaultShell;
+    this.spawnFn = options.spawn || spawn;
     this.serverSupervisor = options.serverSupervisor || null;
     this.log = options.log || console.log;
 
@@ -830,27 +834,80 @@ class AutoUpdateManager extends EventEmitter {
       try { this.serverSupervisor.stop(); } catch {}
     }
 
+    const invokeUpdaterFallback = () => {
+      if (this.updater && typeof this.updater.quitAndInstall === 'function') {
+        this.log('[UPDATER] Invoking updater.quitAndInstall()...');
+        this.updater.quitAndInstall(false, true);
+      }
+    };
+
+    const launchViaShellFallback = async (reason) => {
+      this.log(`[UPDATER] Direct installer launch failed (${reason}). Trying shell.openPath fallback...`);
+      if (this.shell && typeof this.shell.openPath === 'function' && this.downloadedFilePath) {
+        try {
+          const openErr = await this.shell.openPath(this.downloadedFilePath);
+          if (!openErr) {
+            if (this.app && typeof this.app.quit === 'function') {
+              this.app.quit();
+            }
+            return;
+          }
+          this.log(`[UPDATER] shell.openPath returned error: ${openErr}`);
+        } catch (shellErr) {
+          this.log(`[UPDATER] shell.openPath threw: ${shellErr.message}`);
+        }
+      }
+      invokeUpdaterFallback();
+    };
+
     if (this.isFallbackDownloaded && this.downloadedFilePath && fs.existsSync(this.downloadedFilePath)) {
       this.log(`[UPDATER] Launching downloaded installer directly: ${this.downloadedFilePath}...`);
       try {
-        const child = spawn(this.downloadedFilePath, ['--updated', '--force-run'], {
+        let settled = false;
+        const child = this.spawnFn(this.downloadedFilePath, ['--updated', '--force-run'], {
           detached: true,
           stdio: 'ignore',
         });
-        child.unref();
-        if (this.app && typeof this.app.quit === 'function') {
-          this.app.quit();
+
+        if (child && typeof child.once === 'function') {
+          child.once('error', (spawnErr) => {
+            if (settled) return;
+            settled = true;
+            launchViaShellFallback(`${spawnErr.code || 'SPAWN_ERROR'}: ${spawnErr.message}`).catch((e) => {
+              this.log(`[UPDATER] Fallback launch error: ${e.message}`);
+            });
+          });
+        }
+
+        if (child && child.pid) {
+          settled = true;
+          try { child.unref(); } catch {}
+          if (this.app && typeof this.app.quit === 'function') {
+            this.app.quit();
+          }
+          return;
+        }
+
+        if (child && typeof child.once === 'function') {
+          child.once('spawn', () => {
+            if (settled) return;
+            settled = true;
+            try { child.unref(); } catch {}
+            if (this.app && typeof this.app.quit === 'function') {
+              this.app.quit();
+            }
+          });
           return;
         }
       } catch (err) {
-        this.log(`[UPDATER] Direct installer launch failed: ${err.message}. Trying updater fallback...`);
+        launchViaShellFallback(err.message).catch((e) => {
+          this.log(`[UPDATER] Fallback launch error: ${e.message}`);
+        });
+        return;
       }
     }
 
-    if (this.updater && typeof this.updater.quitAndInstall === 'function') {
-      this.log('[UPDATER] Invoking updater.quitAndInstall()...');
-      this.updater.quitAndInstall(false, true);
-    }
+    invokeUpdaterFallback();
   }
 
   stop() {

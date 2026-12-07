@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { getInitialsFromName, newUuid } = require('../../../../shared/utils/string');
 const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
 const { parsePositiveInt } = require('../../../../shared/utils/numbers');

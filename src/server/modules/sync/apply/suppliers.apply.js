@@ -17,6 +17,7 @@ const {
   resolveSupplierForSync,
   resolveUserId,
   resolveEmployeeForSync,
+  normalizeArabicName,
 } = require('../sync.utils');
 
 async function applySupplierOperation(tx, operation, payload) {

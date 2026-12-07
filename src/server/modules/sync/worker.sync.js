@@ -557,9 +557,18 @@ async function runSyncCycle({ isManual = false, limit = 50 } = {}) {
       } catch {}
 
       if (localResetToken !== serverResetToken) {
-        console.warn(`[Sync] Central Server Reset detected (local: ${localResetToken}, server: ${serverResetToken}). Resetting branch database...`);
-        await wipeBranchLocalData(serverResetToken);
-        const pullRes = await pullCatalogFromCentral({ force: true });
+        console.warn(`[Sync] Central Server Reset detected (local: ${localResetToken}, server: ${serverResetToken}). Performing atomic catalog download + branch reset...`);
+        const pullRes = await pullCatalogFromCentral({
+          force: true,
+          fullReset: true,
+          expectedResetToken: serverResetToken,
+        });
+        try {
+          const authService = require('../auth/auth.service');
+          if (typeof authService.invalidateUserCache === 'function') {
+            authService.invalidateUserCache();
+          }
+        } catch {}
         state.lastCatalogPull = Date.now();
         return {
           ok: true,

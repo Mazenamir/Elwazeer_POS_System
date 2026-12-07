@@ -1,6 +1,6 @@
 const { getInitialsFromName, newUuid } = require('../../../../shared/utils/string');
 const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
-const { parsePositiveInt } = require('../../../../shared/utils/numbers');
+const { parsePositiveInt, roundCurrency } = require('../../../../shared/utils/numbers');
 const { logActivity } = require('../../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../../reports/reports.helpers');
 const { adjustInventoryStock, generateUniqueBarcode, normalizeBarcodeInput } = require('../../inventory/inventory.helpers');
@@ -17,6 +17,7 @@ const {
   resolveSupplierForSync,
   resolveUserId,
   resolveEmployeeForSync,
+  resolveCustomerId,
 } = require('../sync.utils');
 
 async function applyCustomerOperation(tx, operation, payload) {

@@ -1,10 +1,11 @@
 const db = require('../../../database/connection');
 const config = require('../../../config/env');
 const offlineStore = require('../offline.store');
-const { fetchWithTimeout } = require('../sync.utils');
+const { fetchWithTimeout, normalizeArabicName, parseSyncBool } = require('../sync.utils');
 const { state } = require('../sync.state');
 
-async function importCatalogIntoBranch(catalog, targetSqlite = null) {
+async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {}) {
+  const { fullReset = false, expectedResetToken = null } = options || {};
   const baseSqlite = targetSqlite || db.sqlite;
   if (!baseSqlite) {
     return { ok: false, message: 'SQLite database instance not available' };
@@ -13,30 +14,44 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
   const executeImport = (activeSqlite) => {
     const sqlite = activeSqlite;
 
-    // Check for Central Server Reset token during catalog import
-    const serverResetToken = catalog.system_reset_token || (Array.isArray(catalog.settings) ? catalog.settings.find((s) => s.key === 'system_reset_token')?.value : null);
-    if (serverResetToken && serverResetToken !== 'initial') {
+    // Check for Central Server Reset token during catalog import (atomic inside import transaction)
+    const serverResetToken = expectedResetToken || catalog.system_reset_token || (Array.isArray(catalog.settings) ? catalog.settings.find((s) => s.key === 'system_reset_token')?.value : null);
+    let shouldResetLocal = Boolean(fullReset);
+    if (!shouldResetLocal && serverResetToken && serverResetToken !== 'initial') {
       let localResetToken = null;
       try {
         const tokenRow = sqlite.prepare("SELECT value FROM settings WHERE key = 'system_reset_token'").get();
         localResetToken = tokenRow?.value || null;
       } catch {}
-
       if (localResetToken !== serverResetToken) {
-        console.warn(`[Sync] Server Reset token mismatch during catalog import (local: ${localResetToken}, server: ${serverResetToken}). Resetting local tables...`);
-        const tablesToWipe = [
-          'orders', 'order_items', 'order_payments', 'returns', 'return_items',
-          'rentals', 'rental_payments', 'tailoring_orders', 'tailoring_payments', 'alterations',
-          'expenses', 'attendance', 'employee_payroll_adjustments', 'employee_transactions', 'stock_transfers',
-          'supplier_transactions', 'supply_records', 'worn_products', 'customer_wallet_transactions', 'sync_queue', 'notification_reads'
-        ];
-        for (const t of tablesToWipe) {
-          try { sqlite.exec(`DELETE FROM ${t};`); } catch {}
-        }
-        try {
-          const quoted = tablesToWipe.map((t) => `'${t}'`).join(', ');
-          sqlite.exec(`DELETE FROM sqlite_sequence WHERE name IN (${quoted});`);
-        } catch {}
+        shouldResetLocal = true;
+      }
+    }
+
+    if (shouldResetLocal) {
+      console.warn(`[Sync] Atomic branch reset during catalog import (server token: ${serverResetToken}). Resetting local tables...`);
+      const tablesToWipe = [
+        'orders', 'order_items', 'order_payments', 'returns', 'return_items',
+        'rentals', 'rental_payments', 'tailoring_orders', 'tailoring_payments', 'alterations',
+        'expenses', 'attendance', 'employee_payroll_adjustments', 'employee_transactions', 'stock_transfers',
+        'supplier_transactions', 'supply_records', 'worn_products', 'customer_wallet_transactions', 'sync_queue', 'notification_reads',
+        ...(fullReset ? [
+          'inventory_branches', 'inventory_sizes', 'inventory',
+          'rental_inventory_branches', 'rental_inventory',
+          'customers', 'suppliers', 'employees',
+        ] : []),
+      ];
+      for (const t of tablesToWipe) {
+        try { sqlite.exec(`DELETE FROM ${t};`); } catch {}
+      }
+      if (fullReset) {
+        try { sqlite.exec("DELETE FROM users WHERE role != 'admin';"); } catch {}
+      }
+      try {
+        const quoted = tablesToWipe.map((t) => `'${t}'`).join(', ');
+        sqlite.exec(`DELETE FROM sqlite_sequence WHERE name IN (${quoted});`);
+      } catch {}
+      if (serverResetToken) {
         try {
           sqlite.prepare("INSERT INTO settings (key, value) VALUES ('system_reset_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(serverResetToken);
         } catch {}
@@ -2308,7 +2323,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null) {
   }
 }
 
-async function pullCatalogFromCentral({ force = false } = {}) {
+async function pullCatalogFromCentral({ force = false, fullReset = false, expectedResetToken = null } = {}) {
   if (!config.SYNC_SERVER_URL) {
     return { ok: false, error: 'SYNC_SERVER_URL is not configured' };
   }
@@ -2317,7 +2332,7 @@ async function pullCatalogFromCentral({ force = false } = {}) {
   const headers = {
     'Accept': 'application/json',
     ...(config.SYNC_API_KEY ? { 'x-sync-key': config.SYNC_API_KEY } : {}),
-    ...(!force && state.lastCatalogEtag ? { 'If-None-Match': state.lastCatalogEtag } : {}),
+    ...(!force && !fullReset && state.lastCatalogEtag ? { 'If-None-Match': state.lastCatalogEtag } : {}),
   };
 
   console.log(`[Sync] Pulling latest catalog from central: ${url}`);
@@ -2340,7 +2355,7 @@ async function pullCatalogFromCentral({ force = false } = {}) {
 
   const responseEtag = response.headers?.get ? response.headers.get('etag') : null;
   const catalog = await response.json();
-  const importResult = await importCatalogIntoBranch(catalog);
+  const importResult = await importCatalogIntoBranch(catalog, null, { fullReset, expectedResetToken });
   if (responseEtag) {
     state.lastCatalogEtag = responseEtag;
   }

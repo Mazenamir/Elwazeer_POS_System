@@ -480,6 +480,29 @@ async function resolveEmployeeForSync(tx, candidateEmployeeId, employeeRef = nul
   return null;
 }
 
+async function resolveCustomerId(tx, customerId, customerUuid, customerPhone, customerName, branchId = 1) {
+  if (customerUuid) {
+    const byUuid = await tx.query('SELECT id FROM customers WHERE offline_uuid = $1 LIMIT 1', [String(customerUuid)]);
+    if (byUuid.rows.length) return byUuid.rows[0].id;
+  }
+  const cleanPhone = customerPhone ? String(customerPhone).trim() : '';
+  if (cleanPhone) {
+    const byPhone = await tx.query('SELECT id FROM customers WHERE phone = $1 LIMIT 1', [cleanPhone]);
+    if (byPhone.rows.length) return byPhone.rows[0].id;
+  }
+  const cleanName = customerName ? String(customerName).trim() : '';
+  if (cleanName) {
+    const byName = await tx.query('SELECT id FROM customers WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) ORDER BY id ASC LIMIT 1', [cleanName]);
+    if (byName.rows.length) return byName.rows[0].id;
+  }
+  const numericId = toPositiveIntOrNull(customerId);
+  if (numericId && !customerUuid) {
+    const byId = await tx.query('SELECT id FROM customers WHERE id = $1 LIMIT 1', [numericId]);
+    if (byId.rows.length) return byId.rows[0].id;
+  }
+  return null;
+}
+
 module.exports = {
   parseSyncBool,
   toPositiveIntOrNull,
@@ -498,4 +521,5 @@ module.exports = {
   resolveSupplierForSync,
   resolveUserId,
   resolveEmployeeForSync,
+  resolveCustomerId,
 };
