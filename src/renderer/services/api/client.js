@@ -75,7 +75,10 @@ async function request(endpoint, options = {}) {
     headers['x-idempotency-key'] = generateIdempotencyKey();
   }
 
-  const { headers: _discardHeaders, params: _discardParams, ...restOptions } = options;
+  const { headers: _discardHeaders, params: _discardParams, timeoutMs: customTimeoutMs, ...restOptions } = options;
+  const effectiveTimeoutMs = typeof customTimeoutMs === 'number'
+    ? customTimeoutMs
+    : (isBinaryRequest || url.includes('/export') || url.includes('/sync/cycle') || url.includes('/sync/pull') ? 60000 : 20000);
   const config = {
     method,
     headers,
@@ -94,19 +97,46 @@ async function request(endpoint, options = {}) {
 
     while (attempts < maxAttempts) {
       attempts++;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const callerSignal = restOptions.signal;
+      let timeoutId = null;
+      let onCallerAbort = null;
+      if (controller) {
+        if (callerSignal?.aborted) {
+          controller.abort(callerSignal.reason);
+        } else if (callerSignal) {
+          onCallerAbort = () => controller.abort(callerSignal.reason);
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+        if (effectiveTimeoutMs > 0) {
+          timeoutId = setTimeout(() => {
+            const tErr = new Error('انتهت مهلة الاتصال بالخادم');
+            tErr.name = 'TimeoutError';
+            controller.abort(tErr);
+          }, effectiveTimeoutMs);
+        }
+      }
       try {
-        response = await fetch(url, config);
+        response = await fetch(url, controller ? { ...config, signal: controller.signal } : config);
         if ((response.status === 502 || response.status === 503) && attempts < maxAttempts) {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
         break;
       } catch (networkErr) {
-        if (attempts < maxAttempts) {
+        if (callerSignal?.aborted) {
+          throw networkErr;
+        }
+        if (attempts < maxAttempts && networkErr?.name !== 'TimeoutError') {
           await new Promise((r) => setTimeout(r, 600));
           continue;
         }
         throw networkErr;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (callerSignal && onCallerAbort) {
+          callerSignal.removeEventListener('abort', onCallerAbort);
+        }
       }
     }
 

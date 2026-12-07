@@ -8,6 +8,14 @@ function scheduleImmediateSyncPush(entityType = null) {
   if (!config.IS_BRANCH_MODE || !config.SYNC_SERVER_URL || process.env.NODE_ENV === 'test') {
     return;
   }
+  try {
+    const syncService = require('../modules/sync/sync.service');
+    if (typeof syncService.isCircuitOpen === 'function' && syncService.isCircuitOpen()) {
+      // Offline / circuit breaker open: operation is safely persisted in sync_queue
+      // and will be uploaded automatically when the scheduled probe reconnects.
+      return;
+    }
+  } catch {}
   if (entityType === 'stock_transfer') {
     if (urgentTransferTimer) {
       clearTimeout(urgentTransferTimer);
@@ -16,6 +24,7 @@ function scheduleImmediateSyncPush(entityType = null) {
       urgentTransferTimer = null;
       try {
         const syncService = require('../modules/sync/sync.service');
+        if (typeof syncService.isCircuitOpen === 'function' && syncService.isCircuitOpen()) return;
         if (typeof syncService.pushUrgentTransferQueue === 'function') {
           syncService.pushUrgentTransferQueue().catch(() => {});
         } else if (typeof syncService.runSyncCycle === 'function') {
@@ -35,6 +44,7 @@ function scheduleImmediateSyncPush(entityType = null) {
     immediateSyncTimer = null;
     try {
       const syncService = require('../modules/sync/sync.service');
+      if (typeof syncService.isCircuitOpen === 'function' && syncService.isCircuitOpen()) return;
       if (typeof syncService.runSyncCycle === 'function') {
         syncService.runSyncCycle({ isManual: false, limit: 50 }).catch(() => {});
       }

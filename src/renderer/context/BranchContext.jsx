@@ -92,7 +92,7 @@ export function BranchProvider({ children }) {
     try {
       if (!silent) setLoading(true);
       const data = await api.get('/branches');
-      if (Array.isArray(data)) {
+      if (Array.isArray(data) && data.length > 0) {
         setBranches(data);
 
         if (user && user.role !== 'admin') {

@@ -715,6 +715,8 @@ total: 0,
   const [selectedSupplier, setSelectedSupplier] = useState(null);
   const [statementData, setStatementData] = useState(null);
   const [loadingStatement, setLoadingStatement] = useState(false);
+  const statementRequestIdRef = React.useRef(0);
+  const statementAbortRef = React.useRef(null);
 
   // Supplier Payment Transaction Modal
   const [showPaymentModal, setShowPaymentModal] = useState(false);
@@ -2410,18 +2412,33 @@ total: 0,
     }
   };
 
-  // Open Supplier Statement
+  // Open Supplier Statement (race-safe with request ID & AbortController)
   const openStatement = async (supplier) => {
+    if (!supplier?.id) return;
+    if (statementAbortRef.current) {
+      try { statementAbortRef.current.abort(); } catch {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    statementAbortRef.current = controller;
+    const reqId = ++statementRequestIdRef.current;
+
     setSelectedSupplier(supplier);
+    setStatementData(null);
     setShowStatementModal(true);
     setLoadingStatement(true);
     try {
-      const data = await api.get(`/suppliers/${supplier.id}/statement`);
+      const data = await api.get(`/suppliers/${supplier.id}/statement`, controller ? { signal: controller.signal } : {});
+      if (reqId !== statementRequestIdRef.current) return;
       setStatementData(data);
     } catch (err) {
-      console.error('Failed to load statement:', err);
+      if (reqId !== statementRequestIdRef.current) return;
+      if (err?.name !== 'AbortError') {
+        console.error('Failed to load statement:', err);
+      }
     } finally {
-      setLoadingStatement(false);
+      if (reqId === statementRequestIdRef.current) {
+        setLoadingStatement(false);
+      }
     }
   };
 

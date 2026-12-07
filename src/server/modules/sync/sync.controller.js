@@ -12,16 +12,19 @@ async function ping(req, res) {
     notificationsService.recordHeartbeat(branchId, 'online');
   }
 
+  const dbStart = Date.now();
   let dbOk = false;
   try {
     dbOk = await db.isPrimaryDbAvailable();
   } catch {}
+  const dbMs = Date.now() - dbStart;
 
   if (!dbOk) {
     return res.status(503).json({
       ok: false,
       error: 'Database unavailable',
       target: config.IS_SYNC_TARGET,
+      db_ms: dbMs,
       time: new Date().toISOString(),
     });
   }
@@ -36,7 +39,11 @@ async function ping(req, res) {
     ok: true,
     target: config.IS_SYNC_TARGET,
     time: new Date().toISOString(),
+    db_ms: dbMs,
     system_reset_token: systemResetToken,
+    last_mutation_at: typeof syncService.getLastServerMutationAt === 'function'
+      ? syncService.getLastServerMutationAt()
+      : null,
   });
 }
 
@@ -180,8 +187,15 @@ async function getCatalog(req, res, next) {
     if (req.query?.branch_id) {
       notificationsService.recordHeartbeat(req.query.branch_id, 'online');
     }
-    const catalog = await syncService.exportCatalogForBranch(req.query?.branch_id);
-    res.json(catalog);
+    const snapshot = await syncService.exportCatalogWithMeta(req.query?.branch_id);
+    if (snapshot.etag) {
+      res.set('ETag', snapshot.etag);
+      const ifNoneMatch = req.headers['if-none-match'];
+      if (ifNoneMatch && ifNoneMatch.trim() === snapshot.etag) {
+        return res.status(304).end();
+      }
+    }
+    res.type('application/json').send(snapshot.json);
   } catch (err) {
     console.error('Export catalog failed:', err);
     res.status(500).json({ error: err.message });
@@ -203,7 +217,7 @@ async function getTransfersDelta(req, res) {
 
 async function pull(req, res, next) {
   try {
-    const result = await syncService.pullCatalogFromCentral();
+    const result = await syncService.pullCatalogFromCentral({ force: true });
     res.json(result);
   } catch (err) {
     console.error('Pull catalog failed:', err);

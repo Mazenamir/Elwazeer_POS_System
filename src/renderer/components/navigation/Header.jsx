@@ -256,6 +256,8 @@ export function Header({ onToggleMobileMenu }) {
   const notificationMenuRef = React.useRef(null);
   const knownNotificationIdsRef = React.useRef(null);
   const initialNotifLoadedRef = React.useRef(false);
+  const syncStatusInFlightRef = React.useRef(false);
+  const notifInFlightRef = React.useRef(false);
 
   // Sync Diagnostics & Configuration Modal state
   const [showSyncModal, setShowSyncModal] = useState(false);
@@ -288,8 +290,10 @@ export function Header({ onToggleMobileMenu }) {
   }, []);
 
   const fetchSyncStatus = async (suppressEvent = false) => {
+    if (syncStatusInFlightRef.current) return;
+    syncStatusInFlightRef.current = true;
     try {
-      const data = await api.get('/sync/status');
+      const data = await api.get('/sync/status', { timeoutMs: 8000 });
       setSyncStatus(data);
       const syncStamp = [
         data?.last_catalog_imported_at || '',
@@ -302,7 +306,9 @@ export function Header({ onToggleMobileMenu }) {
         }
         lastSyncStampRef.current = syncStamp;
       }
-    } catch {}
+    } catch {} finally {
+      syncStatusInFlightRef.current = false;
+    }
   };
 
   const loadDiagnostics = async () => {
@@ -412,11 +418,13 @@ export function Header({ onToggleMobileMenu }) {
   };
 
   const fetchNotifications = React.useCallback(async (isPolling = false) => {
+    if (notifInFlightRef.current) return;
+    notifInFlightRef.current = true;
     try {
       if (!isPolling && !initialNotifLoadedRef.current) {
         setLoadingNotifications(true);
       }
-      const data = await api.get('/notifications');
+      const data = await api.get('/notifications', { timeoutMs: 10000 });
       initialNotifLoadedRef.current = true;
       const list = data?.notifications || [];
       const unread = data?.unreadCount || 0;
@@ -455,6 +463,7 @@ export function Header({ onToggleMobileMenu }) {
     } catch (err) {
       console.warn('[Header] Failed to fetch notifications:', err);
     } finally {
+      notifInFlightRef.current = false;
       setLoadingNotifications(false);
     }
   }, [toast]);
@@ -524,7 +533,7 @@ export function Header({ onToggleMobileMenu }) {
 
   useEffect(() => {
     fetchSyncStatus();
-    const statusInterval = setInterval(fetchSyncStatus, 4000);
+    const statusInterval = setInterval(fetchSyncStatus, 8000);
     return () => clearInterval(statusInterval);
   }, []);
 
@@ -1261,7 +1270,18 @@ export function Header({ onToggleMobileMenu }) {
                 </div>
 
                 <div className="text-left text-xs font-bold font-mono">
-                  فرع #{diagnostics?.branch_id ?? syncStatus?.branch_id ?? 1}
+                  <div>فرع #{diagnostics?.branch_id ?? syncStatus?.branch_id ?? 1}</div>
+                  {diagnostics?.online && typeof diagnostics?.network_latency_ms === 'number' && (
+                    <div className="text-[10px] opacity-80 mt-0.5" dir="ltr">
+                      Net: {diagnostics.network_latency_ms}ms
+                      {typeof diagnostics?.server_db_ms === 'number' ? ` | DB: ${diagnostics.server_db_ms}ms` : ''}
+                    </div>
+                  )}
+                  {diagnostics?.circuit_breaker?.open && (
+                    <div className="text-[10px] text-amber-700 mt-0.5">
+                      أوفلاين آمن (إعادة فحص خلال {Math.ceil((diagnostics.circuit_breaker.next_retry_in_ms || 0) / 1000)}ث)
+                    </div>
+                  )}
                 </div>
               </div>
 
