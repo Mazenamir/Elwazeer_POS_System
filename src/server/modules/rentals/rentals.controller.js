@@ -228,8 +228,38 @@ async function addRentalItems(req, res, next) {
   }
 }
 
+async function updateRental(req, res, next) {
+  try {
+    const result = await service.updateRental(req.params.id, req.body, req.user, req);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getNextRentalInvoiceNumber(req, res, next) {
+  try {
+    const result = await service.getNextRentalInvoiceNumber(req.query.branch_id, req.user);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function resetRentalInvoiceCounter(req, res, next) {
+  try {
+    const result = await service.resetRentalInvoiceCounter(req.body, req.user, req);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   addRentalItems,
+  updateRental,
+  getNextRentalInvoiceNumber,
+  resetRentalInvoiceCounter,
   listRentalInventory,
   createRentalInventory,
   checkAvailability,

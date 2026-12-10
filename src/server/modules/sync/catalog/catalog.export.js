@@ -173,7 +173,7 @@ async function exportCatalogForBranch(branchId = null) {
       FROM return_items
     `),
     db.query(`
-      SELECT id, customer_id, inventory_id, rental_inventory_id, seller_id, branch_id,
+      SELECT id, customer_id, inventory_id, rental_inventory_id, seller_id, branch_id, branch_invoice_number,
              TO_CHAR(booking_date, 'YYYY-MM-DD') AS booking_date,
              TO_CHAR(pickup_date, 'YYYY-MM-DD') AS pickup_date,
              TO_CHAR(return_date, 'YYYY-MM-DD') AS return_date,
@@ -231,6 +231,18 @@ async function exportCatalogForBranch(branchId = null) {
     `),
   ]);
 
+  let empBranchTransfersRows = [];
+  try {
+    const ebtRes = await db.query(`
+      SELECT id, employee_id, from_branch_id, to_branch_id,
+             TO_CHAR(effective_date, 'YYYY-MM-DD') AS effective_date,
+             notes, transferred_by, created_at
+      FROM employee_branch_transfers
+      ORDER BY id ASC
+    `);
+    empBranchTransfersRows = ebtRes.rows || [];
+  } catch {}
+
   const resetTokenRow = (settingsRes?.rows || []).find((s) => s.key === 'system_reset_token');
   const systemResetToken = resetTokenRow?.value || null;
 
@@ -272,6 +284,7 @@ async function exportCatalogForBranch(branchId = null) {
     worn_products: wornProductsRes.rows,
     stock_transfers: stockTransfersRes.rows,
     customer_wallet_transactions: customerWalletTxRes.rows,
+    employee_branch_transfers: empBranchTransfersRows,
   };
 }
 

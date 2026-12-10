@@ -117,7 +117,7 @@ async function getNextOrderId(branchId, user = null) {
 
   try {
     const resetAt = await getInvoiceCounterResetFilter(db, finalBranchId);
-    let queryStr = "SELECT COALESCE(MAX(CAST(branch_invoice_number AS INTEGER)), 0) + 1 AS next_id FROM orders WHERE branch_id = $1 AND COALESCE(order_source, 'cashier') = 'cashier'";
+    let queryStr = "SELECT COALESCE(MAX(CAST(branch_invoice_number AS INTEGER)), 0) + 1 AS next_id FROM orders WHERE branch_id = $1 AND COALESCE(order_source, 'pos') IN ('cashier', 'pos')";
     const queryParams = [finalBranchId];
     if (resetAt) {
       queryParams.push(resetAt);

@@ -156,6 +156,7 @@ async function getEmployeeOptions(query = {}, user = null) {
     `SELECT e.id, e.name, e.branch_id, a.check_in as today_check_in, a.check_out as today_check_out
      FROM employees e
      LEFT JOIN attendance a ON a.employee_id = e.id AND a.date = $1
+    LEFT JOIN branches ab ON a.branch_id = ab.id
      ${whereClause}
      ORDER BY e.name, e.id
      LIMIT $${params.length}`,
@@ -374,6 +375,8 @@ async function listEmployees(query = {}, user = null, req = null) {
       a.check_in as today_check_in,
       a.check_out as today_check_out,
       a.status as today_attendance_status,
+      a.branch_id as today_attendance_branch_id,
+      ab.name as today_attendance_branch_name,
       COALESCE((
         SELECT SUM(et.amount)
         FROM employee_transactions et
@@ -414,6 +417,7 @@ async function listEmployees(query = {}, user = null, req = null) {
     LEFT JOIN branches b ON e.branch_id = b.id
     LEFT JOIN users u ON u.employee_id = e.id AND u.role != 'admin'
     LEFT JOIN attendance a ON a.employee_id = e.id AND a.date = $1
+    LEFT JOIN branches ab ON a.branch_id = ab.id
     ${selectWhereClause}
     ORDER BY e.id ASC
   `;
@@ -852,10 +856,22 @@ async function transferEmployee(id, targetBranchId, user) {
       err.statusCode = 404;
       throw err;
     }
+    const prevBranchId = emp.rows[0].branch_id || null;
     const updated = await tx.query(
       'UPDATE employees SET branch_id = $1 WHERE id = $2 RETURNING *',
       [targetBranchId, id]
     );
+    if (Number(prevBranchId) !== Number(targetBranchId)) {
+      try {
+        await tx.query(
+          `INSERT INTO employee_branch_transfers (employee_id, from_branch_id, to_branch_id, effective_date, transferred_by)
+           VALUES ($1, $2, $3, CURRENT_DATE, $4)`,
+          [id, prevBranchId, targetBranchId, user?.id || null]
+        );
+      } catch (trErr) {
+        console.warn('Could not log employee_branch_transfers row:', trErr.message);
+      }
+    }
     const userCheck = await tx.query('SELECT id, username FROM users WHERE employee_id = $1', [id]);
     await tx.query('UPDATE users SET branch_id = $1 WHERE employee_id = $2', [targetBranchId, id]);
     if (config.IS_BRANCH_MODE) {
@@ -1400,18 +1416,21 @@ async function getAttendanceReport(id, user) {
 
   const attendanceRes = await db.query(
     `SELECT
-      TO_CHAR(date, 'YYYY-MM-DD') as day,
-      check_in,
-      check_out,
-      status,
-      notes,
-      ROUND(total_hours, 2) as total_hours,
-      late_minutes,
-      early_departure_minutes,
-      overtime_minutes
-     FROM attendance
-     WHERE employee_id = $1
-     ORDER BY date DESC
+      TO_CHAR(a.date, 'YYYY-MM-DD') as day,
+      a.check_in,
+      a.check_out,
+      a.status,
+      a.notes,
+      a.branch_id,
+      ab.name as attendance_branch_name,
+      ROUND(a.total_hours, 2) as total_hours,
+      a.late_minutes,
+      a.early_departure_minutes,
+      a.overtime_minutes
+     FROM attendance a
+     LEFT JOIN branches ab ON a.branch_id = ab.id
+     WHERE a.employee_id = $1
+     ORDER BY a.date DESC
      LIMIT 180`,
     [id]
   );

@@ -18,6 +18,7 @@ const {
   resolveUserId,
   resolveEmployeeForSync,
   resolveCustomerId,
+  resolveBranchIdForSync,
 } = require('../sync.utils');
 
 async function applyCustomerOperation(tx, operation, payload) {
@@ -90,6 +91,7 @@ async function applyCustomerOperation(tx, operation, payload) {
           if (upd.rows.length) return { success: true, id: upd.rows[0].id };
         }
       }
+      const resolvedCustBranchId = await resolveBranchIdForSync(tx, payload.branch_id, operation.branch_id || 1);
       await tx.query(
         `INSERT INTO customers (name, initials, email, phone, national_id, join_date, total_spent, status, branch_id, offline_uuid, wallet_balance)
          VALUES ($1, $2, $3, $4, $5, COALESCE($6::date, CURRENT_DATE), COALESCE($7, 0), COALESCE($8, 'نشط'), $9, $10, COALESCE($11, 0))
@@ -102,7 +104,7 @@ async function applyCustomerOperation(tx, operation, payload) {
            status = EXCLUDED.status,
            branch_id = EXCLUDED.branch_id,
            wallet_balance = COALESCE(EXCLUDED.wallet_balance, customers.wallet_balance)`,
-        [payload.name, payload.initials || getInitialsFromName(payload.name), payload.email || null, payload.phone || null, payload.national_id || null, payload.join_date || null, payload.total_spent || 0, payload.status || 'نشط', payload.branch_id || operation.branch_id || 1, payload.offline_uuid || newUuid(), payload.wallet_balance !== undefined ? Number(payload.wallet_balance) : 0]
+        [payload.name, payload.initials || getInitialsFromName(payload.name), payload.email || null, payload.phone || null, payload.national_id || null, payload.join_date || null, payload.total_spent || 0, payload.status || 'نشط', resolvedCustBranchId, payload.offline_uuid || newUuid(), payload.wallet_balance !== undefined ? Number(payload.wallet_balance) : 0]
       );
       return;
     }
@@ -237,18 +239,18 @@ async function applyCustomerOperation(tx, operation, payload) {
         return { success: true, deleted: true };
       }
 
-      const branchId = payload.branch_id || operation.branch_id || 1;
+      const branchId = await resolveBranchIdForSync(tx, payload.branch_id, operation.branch_id || 1);
       const paidAmount = Number(payload.paid_amount || 0);
       const remainingAmount = Number(payload.remaining_amount || 0);
       const normTailoringMethod = normalizePaymentMethod(payload.payment_method || 'cash');
-      if (!payload.offline_uuid || !payload.invoice_number || !payload.customer_name || !payload.customer_phone
-          || !payload.product_description || !payload.measurements) {
-        throw new Error('Missing tailoring order data');
-      }
       if (!Number.isFinite(paidAmount) || paidAmount < 0 || !Number.isFinite(remainingAmount) || remainingAmount < 0) {
         throw new Error('Invalid tailoring payment amounts');
       }
-      const existing = await tx.query('SELECT id FROM tailoring_orders WHERE offline_uuid = $1', [payload.offline_uuid]);
+
+      const existing = payload.offline_uuid
+        ? await tx.query('SELECT id FROM tailoring_orders WHERE offline_uuid = $1', [payload.offline_uuid])
+        : (payload.id ? await tx.query('SELECT id FROM tailoring_orders WHERE id = $1', [payload.id]) : { rows: [] });
+
       if (existing.rows.length) {
         if (operation.action === 'update') {
           const normMethod = normalizePaymentMethod(payload.payment_method || 'cash');
@@ -256,7 +258,7 @@ async function applyCustomerOperation(tx, operation, payload) {
             `UPDATE tailoring_orders
              SET paid_amount = $1, remaining_amount = $2, payment_method = $3
              WHERE id = $4`,
-            [Number(payload.paid_amount || 0), Number(payload.remaining_amount || 0), normMethod, existing.rows[0].id]
+            [paidAmount, remainingAmount, normMethod, existing.rows[0].id]
           );
           if (Array.isArray(payload.payment_splits) && payload.payment_splits.length > 0) {
             for (const s of payload.payment_splits) {
@@ -266,25 +268,35 @@ async function applyCustomerOperation(tx, operation, payload) {
                 await tx.query(
                   `INSERT INTO tailoring_payments (tailoring_order_id, amount, branch_id, payment_date, is_remainder, payment_method)
                    VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5)`,
-                  [existing.rows[0].id, sAmt, branchId, Number(payload.remaining_amount || 0) === 0, sMethod]
+                  [existing.rows[0].id, sAmt, branchId, remainingAmount === 0, sMethod]
                 );
               }
             }
-          } else if (payload.payment_to_apply > 0) {
+          } else if (Number(payload.payment_to_apply || 0) > 0) {
+            const pApply = Number(payload.payment_to_apply);
             const existingPayment = await tx.query(
               'SELECT id FROM tailoring_payments WHERE tailoring_order_id = $1 AND amount = $2 AND is_remainder = $3 LIMIT 1',
-              [existing.rows[0].id, payload.payment_to_apply, Number(payload.remaining_amount || 0) === 0]
+              [existing.rows[0].id, pApply, remainingAmount === 0]
             );
             if (!existingPayment.rows.length) {
               await tx.query(
                 `INSERT INTO tailoring_payments (tailoring_order_id, amount, branch_id, payment_date, is_remainder, payment_method)
                  VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5)`,
-                [existing.rows[0].id, payload.payment_to_apply, branchId, Number(payload.remaining_amount || 0) === 0, normMethod]
+                [existing.rows[0].id, pApply, branchId, remainingAmount === 0, normMethod]
               );
             }
           }
         }
         return { success: true, order_id: existing.rows[0].id, deduplicated: true };
+      }
+
+      if (operation.action === 'update') {
+        // Order not yet created on central; do not throw fatal error so sync can retry after create arrives
+        return { success: false, not_found: true };
+      }
+
+      if (!payload.offline_uuid || !payload.customer_name || !payload.customer_phone) {
+        throw new Error('Missing tailoring order data');
       }
       await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`tailoring-invoice:${branchId}`]);
       let invoiceNumber = String(payload.invoice_number || '').trim();
@@ -298,7 +310,7 @@ async function applyCustomerOperation(tx, operation, payload) {
         const nextRes = await tx.query(
           `SELECT COALESCE(
              MAX(CAST(invoice_number AS INTEGER)) FILTER (WHERE invoice_number ~ '^[0-9]+$'),
-             -1
+             0
            ) + 1 AS next_number
            FROM tailoring_orders
            WHERE branch_id = $1`,
@@ -306,7 +318,7 @@ async function applyCustomerOperation(tx, operation, payload) {
         );
         invoiceNumber = String(nextRes.rows[0].next_number);
       }
-      const sellerId = await resolveEmployeeForSync(tx, payload.seller_id);
+      const sellerId = await resolveEmployeeForSync(tx, payload.seller_id, payload.seller_ref);
       const createdBy = await resolveUserId(tx, payload.created_by);
       const dueDate = payload.due_date || payload.delivery_date || null;
 
@@ -321,8 +333,8 @@ async function applyCustomerOperation(tx, operation, payload) {
           invoiceNumber,
           payload.customer_name,
           payload.customer_phone,
-          payload.product_description,
-          payload.measurements,
+          payload.product_description || '',
+          payload.measurements || '',
           paidAmount + remainingAmount,
           paidAmount,
           remainingAmount,

@@ -18,11 +18,19 @@ router.delete('/rental-inventory/:id', requirePermission('rental_inventory.items
 
 // Rentals - Specific routes before parameterized :id
 router.get('/rentals/summary', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.getRentalsSummary);
+router.get('/rentals/next-invoice-number', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.getNextRentalInvoiceNumber);
+router.post('/rentals/reset-counter', (req, res, next) => {
+  if (req.user?.role !== 'admin') {
+    return res.status(403).json({ error: 'عفواً، تصفير عداد فواتير الإيجار متاح للمدير (Admin) فقط.' });
+  }
+  next();
+}, controller.resetRentalInvoiceCounter);
 router.get('/rentals/preparation', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.getRentalPreparationList);
 router.get('/rentals/history-ledger', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.getRentalHistoryLedger);
 router.post('/rentals/scan-action', requirePermission('rentals.contracts.edit', 'rentals.contracts.return', 'rentals.contracts.create'), controller.handleScanAction);
 router.get('/rentals', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.listRentals);
 router.post('/rentals', requirePermission('rentals.contracts.create'), controller.createRental);
+router.put('/rentals/:id', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.updateRental);
 router.put('/rentals/:id/prepare', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.setRentalPrepared);
 router.put('/rentals/:id/status', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.updateRentalStatus);
 router.put('/rentals/:id/pickup', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.pickupRental);

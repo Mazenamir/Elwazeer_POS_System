@@ -356,6 +356,7 @@ export function Reports() {
   }, [selectedBranch, currentBranchLabel]);
 
   const [attendanceEditState, setAttendanceEditState] = useState({});
+  const [quickAdvanceForm, setQuickAdvanceForm] = useState({ employee_id: '', amount: '', notes: '', saving: false });
   const [sectionsOpen, setSectionsOpen] = useState({
     revenue: true,
     advances: false,
@@ -364,6 +365,36 @@ export function Reports() {
     attendance: false,
     suppliers: false,
   });
+
+  const handleCreateQuickAdvance = async (e, targetDate) => {
+    e.preventDefault();
+    const empId = Number(quickAdvanceForm.employee_id);
+    const amt = Number(quickAdvanceForm.amount);
+    if (!empId || !Number.isFinite(amt) || amt <= 0) {
+      toast({ title: 'تنبيه', message: 'اختر الموظف وأدخل مبلغ السلفة بشكل صحيح', variant: 'warning' });
+      return;
+    }
+    try {
+      setQuickAdvanceForm((prev) => ({ ...prev, saving: true }));
+      const branchToSend = selectedBranch && selectedBranch !== 'all' ? Number(selectedBranch) : undefined;
+      await client.post('/employee_transactions', {
+        employee_id: empId,
+        type: 'advance',
+        amount: amt,
+        transaction_date: targetDate,
+        notes: quickAdvanceForm.notes?.trim() || 'سلفة من التقرير اليومي',
+        ...(branchToSend ? { branch_id: branchToSend } : {}),
+      });
+      toast({ title: 'تم التسجيل', message: `تم صرف سلفة بقيمة ${amt} ج.م بنجاح`, variant: 'success' });
+      setQuickAdvanceForm({ employee_id: '', amount: '', notes: '', saving: false });
+      const extRes = await reportsService.getExtendedDaily({ date: targetDate, branch_id: selectedBranch });
+      setExpandedDetails((prev) => ({ ...(prev || {}), extended: extRes?.data || extRes }));
+      loadDailyHistory(true);
+    } catch (err) {
+      toast({ title: 'خطأ', message: err.message || 'تعذر تسجيل السلفة', variant: 'danger' });
+      setQuickAdvanceForm((prev) => ({ ...prev, saving: false }));
+    }
+  };
 
   const toggleSection = (sec) => {
     setSectionsOpen((prev) => ({ ...prev, [sec]: !prev[sec] }));
@@ -1871,7 +1902,19 @@ export function Reports() {
                           <Calendar className="w-5 h-5" />
                         </div>
                         <div>
-                          <p className="text-sm font-black text-slate-900">{formatDate(day.date)}</p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-black text-slate-900">{formatDate(day.date)}</p>
+                            {Number(day.revenue || 0) === 0 && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-100 text-slate-600 border border-slate-200">
+                                بدون مبيعات
+                              </span>
+                            )}
+                            {Number(day.attendance_count || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                حضور: {day.attendance_count}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[11px] font-bold text-slate-400">{day.date}</p>
                         </div>
                       </div>
@@ -2071,6 +2114,53 @@ export function Reports() {
                                       </div>
                                     </div>
                                     {sectionsOpen.advances && (
+                                    <div>
+                                    {(isAdmin || hasPermission('employees.advances.create')) && (
+                                      <form
+                                        onSubmit={(e) => handleCreateQuickAdvance(e, day.date)}
+                                        className="p-2.5 bg-amber-50/40 border-b border-amber-100 flex flex-wrap items-center gap-2"
+                                      >
+                                        <select
+                                          value={quickAdvanceForm.employee_id}
+                                          onChange={(e) => setQuickAdvanceForm((prev) => ({ ...prev, employee_id: e.target.value }))}
+                                          className="h-8 px-2 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none focus:border-amber-500 min-w-[140px]"
+                                          required
+                                        >
+                                          <option value="">اختر الموظف...</option>
+                                          {(expandedDetails.extended.attendance || []).map((emp) => (
+                                            <option key={emp.employee_id} value={emp.employee_id}>
+                                              {emp.employee_name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <input
+                                          type="number"
+                                          min="1"
+                                          step="0.01"
+                                          placeholder="المبلغ (ج.م)"
+                                          value={quickAdvanceForm.amount}
+                                          onChange={(e) => setQuickAdvanceForm((prev) => ({ ...prev, amount: e.target.value }))}
+                                          className="h-8 px-2.5 w-28 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none focus:border-amber-500"
+                                          required
+                                        />
+                                        <input
+                                          type="text"
+                                          placeholder="ملاحظة (اختياري)"
+                                          value={quickAdvanceForm.notes}
+                                          onChange={(e) => setQuickAdvanceForm((prev) => ({ ...prev, notes: e.target.value }))}
+                                          className="h-8 px-2.5 flex-1 min-w-[120px] rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800 outline-none focus:border-amber-500"
+                                        />
+                                        <Button
+                                          type="submit"
+                                          size="sm"
+                                          variant="primary"
+                                          isLoading={quickAdvanceForm.saving}
+                                          className="h-8 text-xs py-0 px-3"
+                                        >
+                                          + صرف سلفة
+                                        </Button>
+                                      </form>
+                                    )}
                                     <div className="overflow-x-auto max-h-60">
                                       <table className="w-full text-right text-xs">
                                         <thead className="sticky top-0 bg-slate-50 text-slate-700 font-black border-b border-slate-200 z-10">
@@ -2089,8 +2179,15 @@ export function Reports() {
                                             </tr>
                                           ) : (
                                             expandedDetails.extended.advances?.map((adv, idx) => (
-                                              <tr key={idx} className="hover:bg-slate-50/80">
-                                                <td className="py-2 px-3 text-slate-900 font-black">{adv.employee_name}</td>
+                                              <tr key={adv.employee_id || idx} className="hover:bg-slate-50/80">
+                                                <td className="py-2 px-3 text-slate-900 font-black">
+                                                  <span>{adv.employee_name}</span>
+                                                  {Number(adv.count || 1) > 1 && (
+                                                    <span className="mr-1.5 inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800">
+                                                      {adv.count} سحبات
+                                                    </span>
+                                                  )}
+                                                </td>
                                                 <td className="py-2 px-3 text-rose-600 font-black">{formatCurrency(adv.amount)}</td>
                                                 <td className="py-2 px-3 text-slate-500">{adv.notes || '-'}</td>
                                               </tr>
@@ -2098,6 +2195,7 @@ export function Reports() {
                                           )}
                                         </tbody>
                                       </table>
+                                    </div>
                                     </div>
                                     )}
                                   </div>
@@ -2285,7 +2383,12 @@ export function Reports() {
                                             return (
                                               <tr key={att.employee_id} className="hover:bg-slate-50/80">
                                                 <td className="py-2.5 px-3 text-slate-900 font-black whitespace-nowrap">
-                                                  {att.employee_name}
+                                                  <div>{att.employee_name}</div>
+                                                  {att.status === 'present_other_branch' && (
+                                                    <span className="inline-flex items-center mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-black bg-sky-100 text-sky-800 border border-sky-200">
+                                                      حاضر في فرع {att.attendance_branch_name || `#${att.attendance_branch_id}`}
+                                                    </span>
+                                                  )}
                                                 </td>
                                                 <td className="py-2 px-3">
                                                   <div className="flex items-center gap-1.5">

@@ -614,8 +614,9 @@ function populateDailyAttendanceCells(r, rowIdx, staff) {
 
   const notesStr = String(staff.notes || '');
   const statusStr = String(staff.status || '');
-  const isAbsLeave = statusStr === 'absent' || statusStr === 'leave' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز');
-  const workedMins = isAbsLeave
+  const isOtherBranch = statusStr === 'present_other_branch';
+  const isAbsLeave = !isOtherBranch && (statusStr === 'absent' || statusStr === 'leave' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز'));
+  const workedMins = (isAbsLeave || isOtherBranch)
     ? 0
     : (staff.worked_minutes !== undefined
         ? Number(staff.worked_minutes)
@@ -632,7 +633,9 @@ function populateDailyAttendanceCells(r, rowIdx, staff) {
   } else {
     r.getCell(19).value = '';
   }
-  r.getCell(20).value = staff.notes || (staff.status === 'absent' ? 'غياب' : '');
+  r.getCell(20).value = isOtherBranch
+    ? (staff.notes || `حاضر في فرع ${staff.attendance_branch_name || 'آخر'}`)
+    : (staff.notes || (staff.status === 'absent' ? 'غياب' : (staff.status === 'leave' ? 'إجازة' : '')));
 }
 
 /**
@@ -1180,20 +1183,45 @@ async function generateDailyReportExcel(dailyData, options = {}) {
     styleHeaderRow(stHeader);
 
     const advByEmp = new Map();
+    const advNotesByEmp = new Map();
     salaryAdvances.forEach(adv => {
-      advByEmp.set(adv.employee_name, (advByEmp.get(adv.employee_name) || 0) + Number(adv.amount || 0));
+      const empKey = adv.employee_name || String(adv.employee_id || '');
+      advByEmp.set(empKey, (advByEmp.get(empKey) || 0) + Number(adv.amount || 0));
+      if (adv.notes) {
+        const prevNote = advNotesByEmp.get(empKey);
+        advNotesByEmp.set(empKey, prevNote ? `${prevNote} | ${adv.notes}` : adv.notes);
+      }
+    });
+
+    // Include employees who took an advance without an attendance row so no advance is ever omitted
+    const combinedStaffRows = [...staffAttendance];
+    const seenStaffNames = new Set(combinedStaffRows.map((s) => s.employee_name));
+    salaryAdvances.forEach((adv) => {
+      if (adv.employee_name && !seenStaffNames.has(adv.employee_name)) {
+        seenStaffNames.add(adv.employee_name);
+        combinedStaffRows.push({
+          employee_id: adv.employee_id,
+          employee_name: adv.employee_name,
+          branch_name: adv.branch_name || '-',
+          total_hours: 0,
+          status: 'advance_only',
+          notes: adv.notes || 'سلفة',
+        });
+      }
     });
 
     let totalWorkedMins = 0;
-    staffAttendance.forEach((st, idx) => {
+    combinedStaffRows.forEach((st, idx) => {
       const row = wsStaff.getRow(5 + idx);
       const advAmt = advByEmp.get(st.employee_name) || 0;
+      const advNote = advNotesByEmp.get(st.employee_name) || '';
       const inMin = parseTimeToMinutes(st.check_in_24 || st.check_in);
       const outMin = parseTimeToMinutes(st.check_out_24 || st.check_out);
       const notesStr = String(st.notes || '');
       const statusStr = String(st.status || '');
-      const isAbsLeave = statusStr === 'absent' || statusStr === 'leave' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز');
-      const workedMins = isAbsLeave
+      const isOtherBranch = statusStr === 'present_other_branch';
+      const isAbsLeave = !isOtherBranch && (statusStr === 'absent' || statusStr === 'leave' || statusStr === 'advance_only' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز'));
+      const workedMins = (isAbsLeave || isOtherBranch)
         ? 0
         : (st.worked_minutes !== undefined
             ? Number(st.worked_minutes)
@@ -1202,14 +1230,21 @@ async function generateDailyReportExcel(dailyData, options = {}) {
                 : Math.round(Number(st.total_hours || 0) * 60)));
       totalWorkedMins += workedMins;
 
+      const baseNote = isOtherBranch
+        ? (st.notes || `حاضر في فرع ${st.attendance_branch_name || 'آخر'}`)
+        : (st.notes || (st.status === 'absent' ? 'غياب' : (st.status === 'leave' ? 'إجازة' : '-')));
+      const finalNote = advNote && !String(baseNote).includes(advNote)
+        ? (baseNote === '-' ? advNote : `${baseNote} | ${advNote}`)
+        : baseNote;
+
       row.values = [
         sanitizeFormulaValue(st.employee_name || '-'),
-        sanitizeFormulaValue(st.branch_name || '-'),
+        sanitizeFormulaValue(st.attendance_branch_name || st.branch_name || '-'),
         inMin !== null ? inMin / 1440 : '-',
         outMin !== null ? outMin / 1440 : '-',
         workedMins > 0 ? workedMins / 1440 : 0,
         advAmt,
-        sanitizeFormulaValue(st.notes || (st.status === 'absent' ? 'غياب' : '-')),
+        sanitizeFormulaValue(finalNote),
       ];
       styleDataRow(row, idx % 2 === 1);
       if (inMin !== null) row.getCell(3).numFmt = 'h:mm AM/PM';
@@ -1218,7 +1253,7 @@ async function generateDailyReportExcel(dailyData, options = {}) {
       row.getCell(6).numFmt = '#,##0.00';
     });
 
-    const totStRow = wsStaff.getRow(5 + staffAttendance.length);
+    const totStRow = wsStaff.getRow(5 + combinedStaffRows.length);
     totStRow.values = [
       'الإجمالي',
       '',

@@ -46,12 +46,16 @@ async function repairAndReviveDeadLetterOperations({ force = false } = {}) {
       FROM sync_queue
       WHERE (status IN ('failed', 'dead_letter') OR last_error IS NOT NULL)
         AND (
-          entity_type IN ('product', 'inventory', 'supplier', 'supplier_transaction', 'attendance', 'employee_transaction', 'employee_payroll_adjustment', 'expense', 'worn_product', 'tailoring_order', 'stock_transfer')
+          entity_type IN ('product', 'inventory', 'supplier', 'supplier_transaction', 'attendance', 'employee_transaction', 'employee_payroll_adjustment', 'expense', 'worn_product', 'tailoring_order', 'stock_transfer', 'rental', 'rental_status', 'order', 'sale', 'customer')
           OR last_error LIKE '%inventory_size_id_fkey%'
           OR last_error LIKE '%supplier_transactions_supplier_id_fkey%'
           OR last_error LIKE '%employee_id_fkey%'
+          OR last_error LIKE '%customers_branch_id_fkey%'
+          OR last_error LIKE '%branch_id_fkey%'
           OR last_error LIKE '%invalid input syntax%'
           OR last_error LIKE '%foreign key constraint%'
+          OR last_error LIKE '%tailoring_orders_invoice_number_key%'
+          OR last_error LIKE '%Missing tailoring order data%'
         )
     `);
 

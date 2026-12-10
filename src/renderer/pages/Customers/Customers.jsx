@@ -447,7 +447,17 @@ export function Customers() {
                       </Badge>
                     </td>
                     <td className="py-3.5 font-black text-[#24221F]">
-                      {Number(c.total_spent || 0).toLocaleString()} ج.م
+                      <div>{Number(c.total_spent || 0).toLocaleString()} ج.م</div>
+                      {Number(c.rentals_count || 0) > 0 && (
+                        <div className="text-[10px] font-bold text-indigo-700 mt-0.5">
+                          {Number(c.rentals_count)} عقد إيجار
+                          {Number(c.rental_remaining || 0) > 0 && (
+                            <span className="text-rose-600 mr-1">
+                              (متبقي {Number(c.rental_remaining).toLocaleString()} ج.م)
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5">
                       {Number(c.wallet_balance || 0) > 0 ? (
@@ -927,11 +937,17 @@ export function Customers() {
                     <tbody className="divide-y divide-[#E6DECD]/70 font-medium">
                       {historyData.rentals.map((r) => (
                         <tr key={r.id} className="hover:bg-[#FAF6ED]/50 transition-colors">
-                          <td className="p-3 font-bold text-[#24221F]">#{r.id}</td>
-                          <td className="p-3 font-bold text-[#24221F]">{r.inventory_name || 'قطعة تأجير'}</td>
+                          <td className="p-3 font-bold text-[#24221F]">#{r.branch_invoice_number || r.id}</td>
+                          <td className="p-3 font-bold text-[#24221F]">{r.inventory_name || r.product_name || 'قطعة تأجير'}</td>
                           <td className="p-3 text-[#777266]">{r.pickup_date} إلى {r.return_date}</td>
-                          <td className="p-3 font-black text-[#24221F]">
-                            {Number(r.total_price || 0).toLocaleString()} ج.م
+                          <td className="p-3">
+                            <div className="font-black text-[#24221F]">{Number(r.total_price || 0).toLocaleString()} ج.م</div>
+                            <div className="text-[10px] text-emerald-700 font-bold">
+                              مدفوع: {Number(r.paid_amount ?? r.deposit ?? 0).toLocaleString()} ج.م
+                              {Number(r.remaining || 0) > 0 && (
+                                <span className="text-rose-600 mr-1.5">• متبقي: {Number(r.remaining).toLocaleString()} ج.م</span>
+                              )}
+                            </div>
                           </td>
                           <td className="p-3">
                             {(() => {

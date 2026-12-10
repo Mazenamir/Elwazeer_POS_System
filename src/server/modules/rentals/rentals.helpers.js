@@ -23,6 +23,24 @@ async function getRentalAvailability(queryable, rentalInventoryId, branchId, pic
          SELECT generate_series($3::date, $4::date, '1 day'::interval)::date AS day
        )`;
 
+  const params = [rentalInventoryId, branchId, pickupDate, returnDate];
+  const excludeClauses = [];
+  if (options.excludeGroupUuid) {
+    params.push(String(options.excludeGroupUuid));
+    excludeClauses.push(`AND COALESCE(r.rental_group_uuid::text, '') != $${params.length}`);
+  }
+  if (Array.isArray(options.excludeRentalIds) && options.excludeRentalIds.length > 0) {
+    const cleanIds = options.excludeRentalIds.map((x) => Number(x)).filter((x) => !Number.isNaN(x) && x > 0);
+    if (cleanIds.length > 0) {
+      const idPlaceholders = cleanIds.map((idVal) => {
+        params.push(idVal);
+        return `$${params.length}`;
+      }).join(', ');
+      excludeClauses.push(`AND r.id NOT IN (${idPlaceholders})`);
+    }
+  }
+  const excludeSql = excludeClauses.join('\n       ');
+
   const { rows } = await queryable.query(`
     WITH ${isBranch ? 'RECURSIVE' : ''} stock AS (
       SELECT COALESCE(
@@ -45,6 +63,7 @@ async function getRentalAvailability(queryable, rentalInventoryId, branchId, pic
         ON r.rental_inventory_id = $1
        AND r.branch_id = $2
        AND r.status IN ('booked', 'active')
+       ${excludeSql}
        AND r.pickup_date <= d.day
        AND (
          CASE
@@ -58,7 +77,7 @@ async function getRentalAvailability(queryable, rentalInventoryId, branchId, pic
     SELECT
       COALESCE((SELECT stock_level FROM stock), 0) + COALESCE((SELECT qty FROM active_out), 0) AS total_qty,
       COALESCE((SELECT MAX(reserved_qty) FROM daily_reserved), 0) AS max_reserved_qty
-  `, [rentalInventoryId, branchId, pickupDate, returnDate]);
+  `, params);
 
   const total = Number(rows[0]?.total_qty || 0);
   const reserved = Number(rows[0]?.max_reserved_qty || 0);
@@ -120,8 +139,111 @@ async function getOrCreateSalesInventoryForRental(tx, rentalInventoryId, sellPri
   return createdRes.rows[0].id;
 }
 
+async function recalculateCustomerTotalSpent(tx, customerId) {
+  if (!customerId) return;
+  const parsedId = Number(customerId);
+  if (!parsedId || Number.isNaN(parsedId)) return;
+
+  const { rows } = await tx.query(
+    `SELECT
+       COALESCE((
+         SELECT SUM(COALESCE(o.total_amount, 0))
+         FROM orders o
+         WHERE o.customer_id = $1
+           AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned')
+       ), 0) AS orders_total,
+       COALESCE((
+         SELECT SUM(COALESCE(r.total_price, 0) + COALESCE(r.fine_amount, 0))
+         FROM rentals r
+         WHERE r.customer_id = $1
+           AND COALESCE(r.status, 'booked') != 'cancelled'
+           AND r.sale_order_id IS NULL
+       ), 0) AS rentals_total`,
+    [parsedId]
+  );
+
+  const ordersTotal = Number(rows[0]?.orders_total || 0);
+  const rentalsTotal = Number(rows[0]?.rentals_total || 0);
+  const combinedTotal = Math.max(0, Number((ordersTotal + rentalsTotal).toFixed(2)));
+
+  await tx.query(
+    'UPDATE customers SET total_spent = $1 WHERE id = $2',
+    [combinedTotal, parsedId]
+  );
+}
+
+async function getRentalInvoiceCounterResetFilter(tx, branchId) {
+  const keys = ['rental_invoice_counter_reset_at'];
+  if (branchId !== null && branchId !== undefined && branchId !== '' && branchId !== 'all') {
+    keys.unshift(`rental_invoice_counter_reset_at_${Number(branchId)}`);
+  }
+  try {
+    const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
+    const { rows } = await tx.query(
+      `SELECT key, value FROM settings WHERE key IN (${placeholders})`,
+      keys
+    );
+    let latest = null;
+    for (const row of rows) {
+      if (!row?.value) continue;
+      let parsed = null;
+      try {
+        const obj = JSON.parse(row.value);
+        if (obj && obj.reset_at) {
+          parsed = { reset_at: String(obj.reset_at), after_id: Number(obj.after_id || 0) };
+        }
+      } catch {
+        parsed = { reset_at: String(row.value), after_id: 0 };
+      }
+      if (parsed && (!latest || parsed.reset_at > latest.reset_at)) {
+        latest = parsed;
+      }
+    }
+    return latest;
+  } catch {
+    return null;
+  }
+}
+
+async function allocateNextRentalBranchInvoiceNumber(tx, branchId) {
+  const bId = Number(branchId || 1);
+  const isBranch = Boolean(config.IS_BRANCH_MODE || tx?._isBranchMode || tx?.sqlite);
+  if (!isBranch) {
+    try {
+      await tx.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [4002, bId]);
+    } catch {
+      // Safe fallback if advisory lock is unavailable
+    }
+  }
+
+  const resetInfo = await getRentalInvoiceCounterResetFilter(tx, bId);
+  const params = [bId];
+  let query = `
+    SELECT COALESCE(MAX(CAST(branch_invoice_number AS INTEGER)), 0) + 1 AS next_no
+    FROM rentals
+    WHERE COALESCE(branch_id, 1) = $1
+  `;
+
+  if (resetInfo) {
+    const resetDate = String(resetInfo.reset_at).slice(0, 10);
+    if (resetInfo.after_id > 0) {
+      params.push(resetInfo.after_id);
+      query += ` AND id > $${params.length}`;
+    } else if (resetDate) {
+      params.push(resetDate);
+      query += ` AND booking_date >= $${params.length}`;
+    }
+  }
+
+  const { rows } = await tx.query(query, params);
+  return Number(rows[0]?.next_no || 1);
+}
+
 module.exports = {
   getRentalAvailability,
   getRentalGroupRows,
   getOrCreateSalesInventoryForRental,
+  recalculateCustomerTotalSpent,
+  getRentalInvoiceCounterResetFilter,
+  allocateNextRentalBranchInvoiceNumber,
 };

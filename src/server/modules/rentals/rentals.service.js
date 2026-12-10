@@ -8,10 +8,16 @@ const { clampInt, roundCurrency } = require('../../../shared/utils/numbers');
 const { parsePagination, appendPagination, paginatedPayload } = require('../../../shared/utils/pagination');
 const { normalizeBarcodeInput, getAvailableBarcode, assertBarcodeAvailable, generateUniqueBarcode, adjustInventoryStock, resolveCategoryQuery } = require('../inventory/inventory.helpers');
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
-const { getRentalAvailability, getRentalGroupRows, getOrCreateSalesInventoryForRental } = require('./rentals.helpers');
+const {
+  getRentalAvailability,
+  getRentalGroupRows,
+  getOrCreateSalesInventoryForRental,
+  recalculateCustomerTotalSpent,
+  allocateNextRentalBranchInvoiceNumber,
+} = require('./rentals.helpers');
 const { normalizePaymentMethod } = require('../reports/reports.helpers');
 const { applyWalletMutationPg } = require('../customers/customers.service');
-const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId, isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
+const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId, getUserAuthorizedBranchIds, isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
 const { saveBase64ImageIfPresent } = require('../../middleware/upload.middleware');
 
 function resolveTargetRentalBranch(body, branchStocks, user) {
@@ -894,11 +900,20 @@ async function getRentalsSummary(branchIdOrQuery, user) {
   const params = [];
   const where = [];
 
-  if (user && user.role !== 'admin') {
-    params.push(user.branch_id);
-    where.push(`branch_id = $${params.length}`);
+  if (user && isBranchScopedUser(user)) {
+    const authIds = getUserAuthorizedBranchIds(user);
+    if (branchId && branchId !== 'all' && hasBranchAccess(user, branchId)) {
+      params.push(Number(branchId));
+      where.push(`branch_id = $${params.length}`);
+    } else if (Array.isArray(authIds) && authIds.length > 0) {
+      const ph = authIds.map((bid) => { params.push(Number(bid)); return `$${params.length}`; }).join(', ');
+      where.push(`branch_id IN (${ph})`);
+    } else {
+      params.push(Number(user.branch_id || config.BRANCH_ID || 1));
+      where.push(`branch_id = $${params.length}`);
+    }
   } else if (branchId && branchId !== 'all') {
-    params.push(branchId);
+    params.push(Number(branchId));
     where.push(`branch_id = $${params.length}`);
   }
 
@@ -1007,10 +1022,19 @@ async function listRentals(query = {}, user = null, req = null) {
   const where = ['$1::numeric IS NOT NULL'];
 
   if (user && isBranchScopedUser(user)) {
-    params.push(user.branch_id);
-    where.push(`r.branch_id = $${params.length}`);
+    const authIds = getUserAuthorizedBranchIds(user);
+    if (query.branch_id && query.branch_id !== 'all' && hasBranchAccess(user, query.branch_id)) {
+      params.push(Number(query.branch_id));
+      where.push(`r.branch_id = $${params.length}`);
+    } else if (Array.isArray(authIds) && authIds.length > 0) {
+      const ph = authIds.map((bid) => { params.push(Number(bid)); return `$${params.length}`; }).join(', ');
+      where.push(`r.branch_id IN (${ph})`);
+    } else {
+      params.push(Number(user.branch_id || config.BRANCH_ID || 1));
+      where.push(`r.branch_id = $${params.length}`);
+    }
   } else if (query.branch_id && query.branch_id !== 'all') {
-    params.push(query.branch_id);
+    params.push(Number(query.branch_id));
     where.push(`r.branch_id = $${params.length}`);
   }
 
@@ -1036,11 +1060,11 @@ async function listRentals(query = {}, user = null, req = null) {
   if (query.search) {
     params.push(likePattern(query.search));
     const pIdx = params.length;
-    where.push(`(c.name ILIKE $${pIdx} OR c.phone ILIKE $${pIdx} OR r.id::text ILIKE $${pIdx} OR ri.name ILIKE $${pIdx} OR ri.barcode ILIKE $${pIdx})`);
+    where.push(`(c.name ILIKE $${pIdx} OR c.phone ILIKE $${pIdx} OR r.id::text ILIKE $${pIdx} OR COALESCE(r.branch_invoice_number, r.id)::text ILIKE $${pIdx} OR ri.name ILIKE $${pIdx} OR ri.barcode ILIKE $${pIdx})`);
   }
   if (query.id) {
     params.push(likePattern(query.id));
-    where.push(`r.id::text ILIKE $${params.length}`);
+    where.push(`(r.id::text ILIKE $${params.length} OR COALESCE(r.branch_invoice_number, r.id)::text ILIKE $${params.length})`);
   }
   if (query.name) {
     params.push(likePattern(query.name));
@@ -1054,13 +1078,19 @@ async function listRentals(query = {}, user = null, req = null) {
     params.push(likePattern(query.national_id));
     where.push(`r.national_id ILIKE $${params.length}`);
   }
-  if (query.fromDate) {
-    params.push(query.fromDate);
-    where.push(`r.pickup_date >= $${params.length}::date`);
+  const effectiveFromDate = query.fromDate || query.from_date || query.start_date || null;
+  const effectiveToDate = query.toDate || query.to_date || query.end_date || null;
+  const rawDateField = String(query.dateField || query.date_field || 'pickup_date').trim();
+  const dateColumn = rawDateField === 'return_date'
+    ? 'r.return_date'
+    : (rawDateField === 'booking_date' ? 'r.booking_date' : 'r.pickup_date');
+  if (effectiveFromDate) {
+    params.push(dateOnly(effectiveFromDate));
+    where.push(`${dateColumn} >= $${params.length}::date`);
   }
-  if (query.toDate) {
-    params.push(query.toDate);
-    where.push(`r.pickup_date < ($${params.length}::date + INTERVAL '1 day')`);
+  if (effectiveToDate) {
+    params.push(dateOnly(effectiveToDate));
+    where.push(`${dateColumn} < ($${params.length}::date + INTERVAL '1 day')`);
   }
 
   const whereClause = ` WHERE ${where.join(' AND ')}`;
@@ -1072,6 +1102,7 @@ async function listRentals(query = {}, user = null, req = null) {
   let queryStr = `
     SELECT
       MIN(id) as id,
+      COALESCE(MIN(branch_invoice_number), MIN(id)) as branch_invoice_number,
       rental_group_key,
       MIN(rental_group_uuid::text) as rental_group_uuid,
       MIN(customer_id) as customer_id,
@@ -1337,18 +1368,28 @@ async function createRental(body, user, req) {
 
   let sellerName = null;
   if (seller_id) {
-    const sellerRes = await db.query('SELECT name, branch_id FROM employees WHERE id = $1', [seller_id]);
+    const sellerRes = await db.query('SELECT name, branch_id, branch_scope, branch_ids FROM employees WHERE id = $1', [seller_id]);
     if (sellerRes.rows.length === 0) {
       const err = new Error('Seller not found');
       err.statusCode = 400;
       throw err;
     }
-    if (Number(sellerRes.rows[0].branch_id) !== Number(b_id)) {
+    const sellerRow = sellerRes.rows[0];
+    let sellerAllowed = Number(sellerRow.branch_id) === Number(b_id) || sellerRow.branch_scope === 'all';
+    if (!sellerAllowed && sellerRow.branch_scope === 'selected') {
+      try {
+        const parsedIds = typeof sellerRow.branch_ids === 'string' ? JSON.parse(sellerRow.branch_ids) : sellerRow.branch_ids;
+        if (Array.isArray(parsedIds) && parsedIds.map(Number).includes(Number(b_id))) {
+          sellerAllowed = true;
+        }
+      } catch {}
+    }
+    if (!sellerAllowed) {
       const err = new Error('Seller does not belong to this branch');
       err.statusCode = 400;
       throw err;
     }
-    sellerName = sellerRes.rows[0].name;
+    sellerName = sellerRow.name;
   }
 
   const rental = await db.transaction(async (tx) => {
@@ -1360,9 +1401,10 @@ async function createRental(body, user, req) {
     // Pre-sort rental item IDs ascending to strictly prevent deadlocks (filter out custom null items)
     const sortedItemIds = Array.from(requestedCounts.keys()).filter((id) => id !== null && id !== undefined).sort((a, b) => a - b);
 
+    const inventoryMetaById = new Map();
     if (sortedItemIds.length > 0) {
       const existingItems = await tx.query(
-        'SELECT id FROM rental_inventory WHERE id = ANY($1::int[]) AND is_deleted = FALSE',
+        'SELECT id, name, barcode FROM rental_inventory WHERE id = ANY($1::int[]) AND is_deleted = FALSE',
         [sortedItemIds]
       );
       if (existingItems.rows.length !== sortedItemIds.length) {
@@ -1372,6 +1414,9 @@ async function createRental(body, user, req) {
         err.statusCode = 404;
         throw err;
       }
+      existingItems.rows.forEach((row) => {
+        inventoryMetaById.set(Number(row.id), { name: row.name, barcode: row.barcode });
+      });
     }
 
     for (const itemId of sortedItemIds) {
@@ -1428,10 +1473,12 @@ async function createRental(body, user, req) {
     // 2. Create one booked row per item. Financial totals live on the first row only
     const cairoNow = await getDatabaseCairoNow(tx);
     const bookingDate = body?.booking_date || cairoNow.iso_local || new Date().toISOString();
+    const branchInvoiceNumber = await allocateNextRentalBranchInvoiceNumber(tx, b_id);
 
     const createdRentals = [];
     for (let index = 0; index < rentalItemIds.length; index += 1) {
       const itemId = rentalItemIds[index];
+      const itemMeta = itemId ? inventoryMetaById.get(Number(itemId)) : null;
       const itemOfflineUuid = index === 0 ? rentalOfflineUuid : newUuid();
       const itemTotal = index === 0 ? Math.max(0, roundCurrency(Number(total_price || 0))) : 0;
       const rawPaid = index === 0 ? Math.max(0, roundCurrency(totalPaid)) : 0;
@@ -1451,24 +1498,25 @@ async function createRental(body, user, req) {
 
       const { rows } = await tx.query(
         `INSERT INTO rentals (
-           customer_id, rental_inventory_id, branch_id, pickup_date, return_date,
+           customer_id, rental_inventory_id, branch_id, branch_invoice_number, pickup_date, return_date,
            total_price, national_id, deposit, remaining, paid_amount,
            id_card_guarantee, notes, status, daily_fine, seller_id,
            payment_method, payment_splits, cash_amount, card_amount,
            wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, custom_items,
            rental_group_uuid, offline_uuid, booking_date
          ) VALUES (
-           $1, $2, $3, $4, $5,
-           $6, $7, $8, $9, $10,
-           $11, $12, 'booked', $13, $14,
-           $15, $16, $17, $18,
-           $19, $20, $21, $22, $23,
-           $24, $25, $26
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10, $11,
+           $12, $13, 'booked', $14, $15,
+           $16, $17, $18, $19,
+           $20, $21, $22, $23, $24,
+           $25, $26, $27
          ) RETURNING *`,
         [
           customerId,
           itemId,
           b_id,
+          branchInvoiceNumber,
           cleanPickupDate,
           cleanReturnDate,
           itemTotal,
@@ -1547,7 +1595,10 @@ async function createRental(body, user, req) {
         customer: { name: normalizedCustomerName, phone: customer_phone, national_id, branch_id: b_id },
         rental: {
           rental_inventory_id: itemId,
+          rental_inventory_barcode: itemMeta?.barcode || null,
+          rental_inventory_name: itemMeta?.name || null,
           branch_id: b_id,
+          branch_invoice_number: branchInvoiceNumber,
           pickup_date: cleanPickupDate,
           return_date: cleanReturnDate,
           total_price: itemTotal,
@@ -1574,12 +1625,14 @@ async function createRental(body, user, req) {
       });
     }
 
+    await recalculateCustomerTotalSpent(tx, customerId);
+
     if (user) {
       await logActivity(
         user.id,
         user.username,
         'حجز إيجار جديد',
-        `حجز ${createdRentals.length} منتج للعميل ${customer_name} (بداية من الحجز #${createdRentals[0].id})`,
+        `حجز ${createdRentals.length} منتج للعميل ${customer_name} (فاتورة فرع #${branchInvoiceNumber} / #${createdRentals[0].id})`,
         'Rental',
         b_id
       );
@@ -1678,6 +1731,7 @@ async function cancelRental(id, user, req) {
     }
 
     await tx.query("UPDATE rentals SET status = 'cancelled' WHERE id = ANY($1::int[])", [rentals.map((r) => r.id)]);
+    await recalculateCustomerTotalSpent(tx, rentals[0].customer_id);
 
     if (user) {
       await logActivity(
@@ -1972,6 +2026,8 @@ async function returnRental(id, bodyOrFine, user, req) {
         : {}),
     });
 
+    await recalculateCustomerTotalSpent(tx, rentals[0].customer_id);
+
     if (user) {
       await logActivity(
         user.id,
@@ -2163,6 +2219,8 @@ async function settleRentalPayment(id, body, user, req) {
       settled_payment_notes: noteMsg,
       seller_id: user?.employee_id || rentals[0].seller_id || null,
     });
+
+    await recalculateCustomerTotalSpent(tx, rentals[0].customer_id);
 
     if (user) {
       await logActivity(
@@ -3143,6 +3201,8 @@ async function addRentalItems(id, body, user) {
       added_inventory_items: addedInventoryItemsSync,
     });
 
+    await recalculateCustomerTotalSpent(tx, primaryRow.customer_id);
+
     if (user) {
       await logActivity(
         user.id,
@@ -3166,8 +3226,535 @@ async function addRentalItems(id, body, user) {
   });
 }
 
+async function updateRental(id, body = {}, user = null, req = null) {
+  return db.transaction(async (tx) => {
+    const existingRows = await getRentalGroupRows(tx, id, { forUpdate: true });
+    const primary = existingRows[0];
+    const branchId = Number(primary.branch_id || 1);
+
+    if (user && !hasBranchAccess(user, branchId)) {
+      const err = new Error('Unauthorized');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    if (!['booked', 'active'].includes(primary.status)) {
+      const err = new Error('لا يمكن تعديل عقد إيجار تم إرجاعه أو بيعه أو إلغاؤه');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanPickupDate = body.pickup_date ? dateOnly(body.pickup_date) : dateOnly(primary.pickup_date);
+    const cleanReturnDate = body.return_date ? dateOnly(body.return_date) : dateOnly(primary.return_date);
+    if (!isValidIsoDate(cleanPickupDate) || !isValidIsoDate(cleanReturnDate)) {
+      const err = new Error('صيغة التاريخ غير صالحة. الصيغة المطلوبة YYYY-MM-DD');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (cleanReturnDate < cleanPickupDate) {
+      const err = new Error('تاريخ الإرجاع يجب أن يكون في نفس يوم الاستلام أو بعده');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (daysBetween(cleanPickupDate, cleanReturnDate) > 365) {
+      const err = new Error('لا يمكن أن تتجاوز مدة الحجز سنة واحدة (365 يوماً)');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // Validate seller if updated
+    const nextSellerId = body.seller_id !== undefined ? (body.seller_id ? Number(body.seller_id) : null) : primary.seller_id;
+    if (nextSellerId) {
+      const sellerRes = await tx.query('SELECT id, branch_id, branch_scope, branch_ids FROM employees WHERE id = $1', [nextSellerId]);
+      if (sellerRes.rows.length === 0) {
+        const err = new Error('Seller not found');
+        err.statusCode = 400;
+        throw err;
+      }
+      const sellerRow = sellerRes.rows[0];
+      let sellerAllowed = Number(sellerRow.branch_id) === branchId || sellerRow.branch_scope === 'all';
+      if (!sellerAllowed && sellerRow.branch_scope === 'selected') {
+        try {
+          const parsedIds = typeof sellerRow.branch_ids === 'string' ? JSON.parse(sellerRow.branch_ids) : sellerRow.branch_ids;
+          if (Array.isArray(parsedIds) && parsedIds.map(Number).includes(branchId)) sellerAllowed = true;
+        } catch {}
+      }
+      if (!sellerAllowed) {
+        const err = new Error('Seller does not belong to this branch');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // Parse updated custom items
+    let nextCustomItems = [];
+    if (body.custom_items !== undefined) {
+      if (Array.isArray(body.custom_items)) {
+        nextCustomItems = body.custom_items;
+      } else if (typeof body.custom_items === 'string' && body.custom_items.trim()) {
+        try { nextCustomItems = JSON.parse(body.custom_items); } catch { nextCustomItems = []; }
+      }
+    } else if (primary.custom_items) {
+      try {
+        nextCustomItems = typeof primary.custom_items === 'string' ? JSON.parse(primary.custom_items) : primary.custom_items;
+      } catch { nextCustomItems = []; }
+    }
+    if (!Array.isArray(nextCustomItems)) nextCustomItems = [];
+
+    // Parse updated inventory item IDs
+    let nextItemIds;
+    if (body.rental_inventory_ids !== undefined || body.items !== undefined) {
+      const rawList = Array.isArray(body.rental_inventory_ids)
+        ? body.rental_inventory_ids
+        : (Array.isArray(body.items) ? body.items.map((it) => (typeof it === 'object' ? (it.rental_inventory_id ?? it.id) : it)) : []);
+      nextItemIds = rawList
+        .map((x) => (x !== null && x !== undefined && x !== '' ? Number(x) : null))
+        .filter((x) => x !== null && !Number.isNaN(x) && x > 0);
+    } else {
+      nextItemIds = existingRows.map((r) => r.rental_inventory_id).filter((x) => x !== null && x !== undefined).map(Number);
+    }
+
+    if (nextItemIds.length === 0 && nextCustomItems.length === 0) {
+      const err = new Error('لا يمكن حذف جميع القطع من الفاتورة؛ استخدم إلغاء الحجز بدلاً من ذلك');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const oldItemCounts = new Map();
+    for (const r of existingRows) {
+      if (r.rental_inventory_id) {
+        const iid = Number(r.rental_inventory_id);
+        oldItemCounts.set(iid, (oldItemCounts.get(iid) || 0) + 1);
+      }
+    }
+    const newItemCounts = new Map();
+    for (const iid of nextItemIds) {
+      newItemCounts.set(iid, (newItemCounts.get(iid) || 0) + 1);
+    }
+
+    const sortedNewIds = Array.from(newItemCounts.keys()).sort((a, b) => a - b);
+    const inventoryMetaById = new Map();
+    if (sortedNewIds.length > 0) {
+      const invRes = await tx.query(
+        'SELECT id, name, barcode FROM rental_inventory WHERE id = ANY($1::int[]) AND is_deleted = FALSE',
+        [sortedNewIds]
+      );
+      if (invRes.rows.length !== sortedNewIds.length) {
+        const err = new Error('أحد منتجات التأجير المحددة غير موجود أو تم حذفه');
+        err.statusCode = 404;
+        throw err;
+      }
+      invRes.rows.forEach((row) => inventoryMetaById.set(Number(row.id), { name: row.name, barcode: row.barcode }));
+
+      const existingIds = existingRows.map((r) => r.id);
+      for (const itemId of sortedNewIds) {
+        const qtyNeeded = newItemCounts.get(itemId);
+        await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`rental_booking_item:${itemId}:${branchId}`]);
+        const availability = await getRentalAvailability(tx, itemId, branchId, cleanPickupDate, cleanReturnDate, {
+          lockStockRow: true,
+          excludeGroupUuid: primary.rental_group_uuid || null,
+          excludeRentalIds: existingIds,
+        });
+        if (availability.available < qtyNeeded) {
+          const itemLabel = inventoryMetaById.get(itemId)?.name || `#${itemId}`;
+          const err = new Error(`المنتج "${itemLabel}" غير متاح في الفترة المحددة (${cleanPickupDate} إلى ${cleanReturnDate})`);
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+    }
+
+    // If rental is already active (picked up), adjust physical branch stock for added/removed items
+    if (primary.status === 'active') {
+      const allTouchedIds = new Set([...oldItemCounts.keys(), ...newItemCounts.keys()]);
+      for (const itemId of Array.from(allTouchedIds).sort((a, b) => a - b)) {
+        const diff = (oldItemCounts.get(itemId) || 0) - (newItemCounts.get(itemId) || 0);
+        // diff > 0 means items were removed -> return to stock (+diff)
+        // diff < 0 means items were added -> deduct from stock (diff)
+        if (diff !== 0) {
+          await tx.query(
+            `UPDATE rental_inventory_branches
+             SET stock_level = GREATEST(0, COALESCE(stock_level, 0) + $1)
+             WHERE rental_inventory_id = $2 AND branch_id = $3`,
+            [diff, itemId, branchId]
+          );
+        }
+      }
+    }
+
+    // Financial & payment calculation
+    const nextTotal = body.total_price !== undefined
+      ? Math.max(0, roundCurrency(Number(body.total_price || 0)))
+      : roundCurrency(Number(primary.total_price || 0));
+    const nextPaid = body.paid_amount !== undefined
+      ? Math.max(0, roundCurrency(Number(body.paid_amount || 0)))
+      : roundCurrency(Number(primary.paid_amount || 0));
+    const nextDeposit = body.deposit !== undefined
+      ? Math.max(0, roundCurrency(Math.min(Number(body.deposit || 0), nextPaid)))
+      : Math.min(roundCurrency(Number(primary.deposit || 0)), nextPaid);
+    const nextRemaining = body.remaining !== undefined
+      ? Math.max(0, roundCurrency(Number(body.remaining || 0)))
+      : Math.max(0, roundCurrency(nextTotal - nextPaid));
+    const nextDailyFine = body.daily_fine !== undefined ? Math.max(0, Number(body.daily_fine || 0)) : Number(primary.daily_fine || 0);
+    const nextNotes = body.notes !== undefined ? body.notes : primary.notes;
+    const nextNationalId = body.national_id !== undefined ? body.national_id : primary.national_id;
+    const nextIdGuarantee = body.id_card_guarantee !== undefined ? Boolean(body.id_card_guarantee) : Boolean(primary.id_card_guarantee);
+
+    let nextPaymentMethod = body.payment_method !== undefined ? (body.payment_method || 'cash') : (primary.payment_method || 'cash');
+    let nextSplitsJson = primary.payment_splits || null;
+    let cashAmount = Number(primary.cash_amount || 0);
+    let cardAmount = Number(primary.card_amount || 0);
+    let walletAmount = Number(primary.wallet_amount || 0);
+    let bankTransferAmount = Number(primary.bank_transfer_amount || 0);
+    let customerCreditAmount = Number(primary.customer_credit_amount || 0);
+
+    const paymentChanged = body.payment_method !== undefined || body.payment_splits !== undefined || body.paid_amount !== undefined;
+    if (paymentChanged) {
+      cashAmount = 0;
+      cardAmount = 0;
+      walletAmount = 0;
+      bankTransferAmount = 0;
+      customerCreditAmount = 0;
+      let parsedSplits = null;
+      if (Array.isArray(body.payment_splits) && body.payment_splits.length > 0) {
+        parsedSplits = body.payment_splits;
+      } else if (typeof body.payment_splits === 'string' && body.payment_splits.trim()) {
+        try { parsedSplits = JSON.parse(body.payment_splits); } catch {}
+      }
+
+      if (Array.isArray(parsedSplits) && parsedSplits.length > 0) {
+        const cleanSplits = parsedSplits
+          .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: roundCurrency(Number(s.amount || 0)) }))
+          .filter((s) => s.amount > 0);
+        for (const s of cleanSplits) {
+          if (s.method === 'cash') cashAmount = roundCurrency(cashAmount + s.amount);
+          else if (s.method === 'card') cardAmount = roundCurrency(cardAmount + s.amount);
+          else if (s.method === 'wallet') walletAmount = roundCurrency(walletAmount + s.amount);
+          else if (s.method === 'bank_transfer') bankTransferAmount = roundCurrency(bankTransferAmount + s.amount);
+          else if (s.method === 'customer_credit') customerCreditAmount = roundCurrency(customerCreditAmount + s.amount);
+        }
+        nextPaymentMethod = cleanSplits.length === 1 ? cleanSplits[0].method : 'split';
+        nextSplitsJson = JSON.stringify(cleanSplits);
+      } else {
+        const normM = normalizePaymentMethod(nextPaymentMethod);
+        if (normM === 'cash') cashAmount = nextPaid;
+        else if (normM === 'card') cardAmount = nextPaid;
+        else if (normM === 'wallet') walletAmount = nextPaid;
+        else if (normM === 'bank_transfer') bankTransferAmount = nextPaid;
+        else if (normM === 'customer_credit') customerCreditAmount = nextPaid;
+        else cashAmount = nextPaid;
+        nextPaymentMethod = normM;
+        nextSplitsJson = null;
+      }
+    }
+
+    // Update customer name/phone/national_id if explicitly edited
+    if (primary.customer_id && (body.customer_name || body.customer_phone || body.national_id !== undefined)) {
+      const custUpdates = [];
+      const custParams = [];
+      if (body.customer_name && String(body.customer_name).trim()) {
+        custParams.push(String(body.customer_name).trim());
+        custUpdates.push(`name = $${custParams.length}`);
+      }
+      if (body.customer_phone && String(body.customer_phone).trim()) {
+        custParams.push(String(body.customer_phone).trim());
+        custUpdates.push(`phone = $${custParams.length}`);
+      }
+      if (body.national_id !== undefined) {
+        custParams.push(body.national_id || null);
+        custUpdates.push(`national_id = $${custParams.length}`);
+      }
+      if (custUpdates.length > 0) {
+        custParams.push(primary.customer_id);
+        try {
+          await tx.query(`UPDATE customers SET ${custUpdates.join(', ')} WHERE id = $${custParams.length}`, custParams);
+        } catch {
+          // Ignore unique phone conflict if editing to an existing customer's phone
+        }
+      }
+    }
+
+    // Reconcile group rows: always keep primary row (index 0) as the financial holder
+    const groupUuid = primary.rental_group_uuid || newUuid();
+    const branchInvNo = primary.branch_invoice_number || await allocateNextRentalBranchInvoiceNumber(tx, branchId);
+    const desiredSlots = nextItemIds.length > 0 ? nextItemIds : [null];
+    const customItemsJson = nextCustomItems.length > 0 ? JSON.stringify(nextCustomItems) : null;
+
+    // Update primary row (index 0)
+    await tx.query(
+      `UPDATE rentals
+       SET rental_inventory_id = $1,
+           pickup_date = $2,
+           return_date = $3,
+           total_price = $4,
+           deposit = $5,
+           paid_amount = $6,
+           remaining = $7,
+           daily_fine = $8,
+           seller_id = $9,
+           notes = $10,
+           national_id = $11,
+           id_card_guarantee = $12,
+           payment_method = $13,
+           payment_splits = $14,
+           cash_amount = $15,
+           card_amount = $16,
+           wallet_amount = $17,
+           bank_transfer_amount = $18,
+           customer_credit_amount = $19,
+           custom_items = $20,
+           rental_group_uuid = $21,
+           branch_invoice_number = $22
+       WHERE id = $23`,
+      [
+        desiredSlots[0],
+        cleanPickupDate,
+        cleanReturnDate,
+        nextTotal,
+        nextDeposit,
+        nextPaid,
+        nextRemaining,
+        nextDailyFine,
+        nextSellerId,
+        nextNotes,
+        nextNationalId,
+        nextIdGuarantee,
+        nextPaymentMethod,
+        nextSplitsJson,
+        cashAmount,
+        cardAmount,
+        walletAmount,
+        bankTransferAmount,
+        customerCreditAmount,
+        customItemsJson,
+        groupUuid,
+        branchInvNo,
+        primary.id,
+      ]
+    );
+
+    // Update or delete remaining existing rows (index >= 1)
+    const secondaryExisting = existingRows.slice(1);
+    const secondaryDesired = desiredSlots.slice(1);
+    const updatedSecondaryIds = [];
+    for (let i = 0; i < Math.max(secondaryExisting.length, secondaryDesired.length); i += 1) {
+      const existRow = secondaryExisting[i];
+      const targetItemId = secondaryDesired[i];
+      if (existRow && targetItemId !== undefined) {
+        await tx.query(
+          `UPDATE rentals
+           SET rental_inventory_id = $1,
+               pickup_date = $2,
+               return_date = $3,
+               total_price = 0,
+               deposit = 0,
+               paid_amount = 0,
+               remaining = 0,
+               daily_fine = $4,
+               seller_id = $5,
+               notes = $6,
+               national_id = $7,
+               id_card_guarantee = $8,
+               payment_method = $9,
+               payment_splits = NULL,
+               cash_amount = 0,
+               card_amount = 0,
+               wallet_amount = 0,
+               bank_transfer_amount = 0,
+               customer_credit_amount = 0,
+               custom_items = NULL,
+               rental_group_uuid = $10,
+               branch_invoice_number = $11
+           WHERE id = $12`,
+          [
+            targetItemId,
+            cleanPickupDate,
+            cleanReturnDate,
+            nextDailyFine,
+            nextSellerId,
+            nextNotes,
+            nextNationalId,
+            nextIdGuarantee,
+            nextPaymentMethod,
+            groupUuid,
+            branchInvNo,
+            existRow.id,
+          ]
+        );
+        updatedSecondaryIds.push(existRow.id);
+      } else if (existRow && targetItemId === undefined) {
+        await tx.query('DELETE FROM rentals WHERE id = $1', [existRow.id]);
+      } else if (!existRow && targetItemId !== undefined) {
+        const newRowOfflineUuid = newUuid();
+        const ins = await tx.query(
+          `INSERT INTO rentals (
+             customer_id, rental_inventory_id, branch_id, branch_invoice_number, pickup_date, return_date,
+             total_price, national_id, deposit, remaining, paid_amount,
+             id_card_guarantee, notes, status, daily_fine, seller_id,
+             payment_method, rental_group_uuid, offline_uuid, booking_date
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             0, $7, 0, 0, 0,
+             $8, $9, $10, $11, $12,
+             $13, $14, $15, $16
+           ) RETURNING id`,
+          [
+            primary.customer_id,
+            targetItemId,
+            branchId,
+            branchInvNo,
+            cleanPickupDate,
+            cleanReturnDate,
+            nextNationalId,
+            nextIdGuarantee,
+            nextNotes,
+            primary.status,
+            nextDailyFine,
+            nextSellerId,
+            nextPaymentMethod,
+            groupUuid,
+            newRowOfflineUuid,
+            primary.booking_date,
+          ]
+        );
+        updatedSecondaryIds.push(ins.rows[0].id);
+      }
+    }
+
+    // Update customer total_spent accurately
+    await recalculateCustomerTotalSpent(tx, primary.customer_id);
+
+    // Queue branch-to-central sync operation for full edit
+    const syncItemsMeta = desiredSlots.map((itemId) => ({
+      rental_inventory_id: itemId,
+      rental_inventory_barcode: itemId ? (inventoryMetaById.get(itemId)?.barcode || null) : null,
+      rental_inventory_name: itemId ? (inventoryMetaById.get(itemId)?.name || null) : null,
+    }));
+    await queueSyncOperation(tx, req, 'rental', 'edit_rental', primary.id, branchId, {
+      id: primary.id,
+      offline_uuid: primary.offline_uuid || null,
+      rental_group_uuid: groupUuid,
+      branch_id: branchId,
+      branch_invoice_number: branchInvNo,
+      pickup_date: cleanPickupDate,
+      return_date: cleanReturnDate,
+      total_price: nextTotal,
+      deposit: nextDeposit,
+      paid_amount: nextPaid,
+      remaining: nextRemaining,
+      daily_fine: nextDailyFine,
+      seller_id: nextSellerId,
+      notes: nextNotes,
+      national_id: nextNationalId,
+      id_card_guarantee: nextIdGuarantee,
+      payment_method: nextPaymentMethod,
+      payment_splits: nextSplitsJson,
+      cash_amount: cashAmount,
+      card_amount: cardAmount,
+      wallet_amount: walletAmount,
+      bank_transfer_amount: bankTransferAmount,
+      customer_credit_amount: customerCreditAmount,
+      custom_items: customItemsJson,
+      items: syncItemsMeta,
+    });
+
+    if (user) {
+      await logActivity(
+        user.id,
+        user.username,
+        'تعديل فاتورة إيجار',
+        `تم تعديل فاتورة الإيجار #${branchInvNo} (الإجمالي: ${nextTotal} ج.م، المدفوع: ${nextPaid} ج.م، طريقة الدفع: ${nextPaymentMethod})`,
+        'Rental',
+        branchId
+      );
+    }
+
+    const updatedGroup = await getRentalGroupRows(tx, primary.id);
+    return {
+      success: true,
+      rental: updatedGroup[0],
+      rentals: updatedGroup,
+      message: 'تم تعديل فاتورة الإيجار بنجاح ✨',
+    };
+  });
+}
+
+async function getNextRentalInvoiceNumber(branchId, user) {
+  const bId = resolveEffectiveBranchId(user, branchId);
+  const nextNo = await db.transaction(async (tx) => allocateNextRentalBranchInvoiceNumber(tx, bId));
+  return { branch_id: bId, next_invoice_number: nextNo };
+}
+
+async function resetRentalInvoiceCounter(body = {}, user = null, req = null) {
+  if (!user || user.role !== 'admin') {
+    const err = new Error('هذه العملية متاحة للمدير (Admin) فقط');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const allBranches = Boolean(body.all_branches) || body.branch_id === 'all';
+  const targetBranchId = allBranches ? null : Number(body.branch_id || user.branch_id || config.BRANCH_ID || 1);
+  const nowIso = new Date().toISOString();
+
+  await db.transaction(async (tx) => {
+    if (allBranches) {
+      const { rows } = await tx.query('SELECT COALESCE(MAX(id), 0) AS max_id FROM rentals');
+      const val = JSON.stringify({ reset_at: nowIso, after_id: Number(rows[0]?.max_id || 0) });
+      await tx.query(
+        `INSERT INTO settings (key, value) VALUES ('rental_invoice_counter_reset_at', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [val]
+      );
+      await queueSyncOperation(tx, req, 'settings', 'update', 0, 1, {
+        key: 'rental_invoice_counter_reset_at',
+        value: val,
+      });
+    } else {
+      const { rows } = await tx.query(
+        'SELECT COALESCE(MAX(id), 0) AS max_id FROM rentals WHERE COALESCE(branch_id, 1) = $1',
+        [targetBranchId]
+      );
+      const key = `rental_invoice_counter_reset_at_${targetBranchId}`;
+      const val = JSON.stringify({ reset_at: nowIso, after_id: Number(rows[0]?.max_id || 0) });
+      await tx.query(
+        `INSERT INTO settings (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, val]
+      );
+      await queueSyncOperation(tx, req, 'settings', 'update', 0, targetBranchId, {
+        key,
+        value: val,
+      });
+    }
+
+    await logActivity(
+      user.id,
+      user.username,
+      'تصفير عداد فواتير الإيجار',
+      allBranches
+        ? 'تم تصفير عداد فواتير الإيجار لجميع الفروع ليبدأ من 1 (مع الاحتفاظ بالفواتير السابقة)'
+        : `تم تصفير عداد فواتير الإيجار للفرع #${targetBranchId} ليبدأ من 1 (مع الاحتفاظ بالفواتير السابقة)`,
+      'Rental',
+      targetBranchId || 1
+    );
+  });
+
+  return {
+    success: true,
+    reset_at: nowIso,
+    branch_id: targetBranchId,
+    all_branches: allBranches,
+    message: allBranches
+      ? 'تم تصفير عداد فواتير الإيجار لجميع الفروع بنجاح؛ الفاتورة القادمة ستبدأ من رقم 1.'
+      : 'تم تصفير عداد فواتير الإيجار للفرع بنجاح؛ الفاتورة القادمة ستبدأ من رقم 1.',
+  };
+}
+
 module.exports = {
   addRentalItems,
+  updateRental,
+  getNextRentalInvoiceNumber,
+  resetRentalInvoiceCounter,
   listRentalInventory,
   createRentalInventory,
   checkAvailability,

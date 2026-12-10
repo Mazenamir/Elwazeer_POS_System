@@ -1141,7 +1141,7 @@ async function getProfitReport(query = {}, user = null) {
       reportParams
     ),
     db.query(
-      `SELECT r.id as invoice_number, r.total_price as amount, r.deposit as paid_amount, r.remaining as remainder, r.status, e.name as cashier_name, r.payment_method,
+      `SELECT COALESCE(r.branch_invoice_number, r.id) as invoice_number, r.total_price as amount, r.deposit as paid_amount, r.remaining as remainder, r.status, e.name as cashier_name, r.payment_method,
               r.cash_amount, r.card_amount, r.wallet_amount, r.bank_transfer_amount, r.payment_splits,
               TO_CHAR(r.booking_date, 'YYYY-MM-DD HH12:MI AM') as created_date, 'rental' as invoice_type
        FROM rentals r
@@ -1504,12 +1504,21 @@ async function getDailyHistory(query = {}, user = null) {
   const requestedDays = Number.parseInt(query.days, 10);
   const days = Number.isInteger(requestedDays) ? Math.max(1, Math.min(requestedDays, 365)) : 30;
 
+  const cairoNow = await getDatabaseCairoNow(db);
+  const cairoToday = cairoNow?.date || new Date().toISOString().slice(0, 10);
+
   let startDay = range.dateFrom;
   let currentDay = range.dateTo;
   let endDay = range.end;
 
   if (!range.isCustomRange && !query.month && !query.date && requestedDays > 0) {
     startDay = addDays(currentDay, -(days - 1));
+  }
+
+  // Cap upper bound to today (Cairo) so current-month views don't list future dates while always including today
+  if (!query.include_future && currentDay > cairoToday && startDay <= cairoToday) {
+    currentDay = cairoToday;
+    endDay = addDays(cairoToday, 1);
   }
 
   const startDayExpr = `'${startDay}'::date`;
@@ -1625,6 +1634,16 @@ async function getDailyHistory(query = {}, user = null) {
       CROSS JOIN bounds
       WHERE r.return_date >= bounds.start_day AND r.return_date < bounds.end_day ${returnBranchFilter}
       GROUP BY 1
+    ),
+    attendance_d AS (
+      SELECT a.date::date as report_date,
+             COUNT(*)::int as attendance_count
+      FROM attendance a
+      JOIN employees e ON e.id = a.employee_id
+      CROSS JOIN bounds
+      WHERE a.date >= bounds.start_day AND a.date < bounds.end_day
+        ${reportBranchId ? 'AND COALESCE(a.branch_id, e.branch_id) = $1' : ''}
+      GROUP BY 1
     )
     SELECT TO_CHAR(d.report_date, 'YYYY-MM-DD') as report_date,
            COALESCE(orders_d.total, 0) - COALESCE(returns_d.total, 0) as revenue,
@@ -1633,7 +1652,8 @@ async function getDailyHistory(query = {}, user = null) {
            COALESCE(tailoring_d.total, 0) as tailoring,
            COALESCE(expenses_d.total, 0) as expenses,
            COALESCE(salaries_d.total, 0) as salaries,
-           COALESCE(cogs_d.total, 0) - COALESCE(return_cogs_d.total, 0) as cogs
+           COALESCE(cogs_d.total, 0) - COALESCE(return_cogs_d.total, 0) as cogs,
+           COALESCE(attendance_d.attendance_count, 0) as attendance_count
     FROM days d
     LEFT JOIN orders_d ON orders_d.report_date = d.report_date
     LEFT JOIN returns_d ON returns_d.report_date = d.report_date
@@ -1644,6 +1664,7 @@ async function getDailyHistory(query = {}, user = null) {
     LEFT JOIN salaries_d ON salaries_d.report_date = d.report_date
     LEFT JOIN cogs_d ON cogs_d.report_date = d.report_date
     LEFT JOIN return_cogs_d ON return_cogs_d.report_date = d.report_date
+    LEFT JOIN attendance_d ON attendance_d.report_date = d.report_date
     ORDER BY d.report_date DESC
   `;
 
@@ -1659,6 +1680,9 @@ async function getDailyHistory(query = {}, user = null) {
     const cogs = Number(r.cogs);
     const net_profit = totalRev - (expenses + salaries + cogs);
     const gross_profit = totalRev - cogs;
+    const attendance_count = Number(r.attendance_count || 0);
+    const has_sales = totalRev !== 0;
+    const has_activity = totalRev !== 0 || expenses !== 0 || salaries !== 0 || cogs !== 0 || attendance_count > 0;
     return {
       date: r.report_date,
       revenue: totalRev,
@@ -1672,11 +1696,18 @@ async function getDailyHistory(query = {}, user = null) {
       expenses,
       salaries,
       cogs,
+      attendance_count,
+      has_sales,
+      has_activity,
       gross_profit,
       net_profit,
       profit: net_profit,
     };
-  }).filter(day => day.revenue !== 0 || day.expenses !== 0 || day.salaries !== 0 || day.cogs !== 0);
+  });
+
+  if (query.hide_empty === 'true') {
+    history = history.filter(day => day.has_activity);
+  }
 
   if (!canViewReportProfit(user)) {
     history = history.map(stripReportProfit);
@@ -3693,12 +3724,17 @@ async function getExtendedDailyReport(query = {}, user = null) {
       ORDER BY e.id ASC
     `, params),
 
-    // 8. Attendance & Hours
+    // 8. Attendance & Hours (include VM / multi-branch & transferred staff for accurate branch attribution)
     db.query(`
       SELECT 
         e.id as employee_id,
         e.name as employee_name,
+        e.branch_id as employee_branch_id,
+        COALESCE(e.branch_scope, 'single') as branch_scope,
+        e.branch_ids as branch_ids,
         a.id as attendance_id,
+        a.branch_id as attendance_branch_id,
+        ab.name as attendance_branch_name,
         TO_CHAR(a.check_in, 'HH12:MI AM') as check_in,
         TO_CHAR(a.check_out, 'HH12:MI AM') as check_out,
         TO_CHAR(a.check_in, 'HH24:MI') as check_in_24,
@@ -3709,10 +3745,10 @@ async function getExtendedDailyReport(query = {}, user = null) {
         e.basic_salary
       FROM employees e
       LEFT JOIN attendance a ON a.employee_id = e.id AND a.date = $1::date
+      LEFT JOIN branches ab ON a.branch_id = ab.id
       WHERE e.status = 'active'
-        ${reportBranchId ? 'AND (e.branch_id = $2 OR a.branch_id = $2)' : ''}
       ORDER BY e.id ASC
-    `, [range.start, ...(reportBranchId ? [reportBranchId] : [])]),
+    `, [range.start]),
 
     // 9. Supplier Cash Payments made from drawer on this date
     db.query(`
@@ -3921,22 +3957,130 @@ async function getExtendedDailyReport(query = {}, user = null) {
     ...mappedRentalPickups,
   ];
 
-  const advances = advancesRes.rows.map(row => ({
+  const advancesRaw = advancesRes.rows.map(row => ({
     ...row,
     amount: Number(row.amount || 0),
   }));
+
+  // Aggregate multiple advances for the same employee on the same day into 1 row with breakdown details
+  const advancesAggMap = new Map();
+  for (const adv of advancesRaw) {
+    const key = adv.employee_id ? `id_${adv.employee_id}` : `name_${adv.employee_name}`;
+    if (!advancesAggMap.has(key)) {
+      advancesAggMap.set(key, {
+        id: adv.id,
+        employee_id: adv.employee_id,
+        employee_name: adv.employee_name,
+        amount: adv.amount,
+        count: 1,
+        transaction_date: adv.transaction_date,
+        breakdown: [{ id: adv.id, amount: adv.amount, notes: adv.notes || '' }],
+        raw_notes: adv.notes ? [adv.notes] : [],
+      });
+    } else {
+      const agg = advancesAggMap.get(key);
+      agg.amount = Math.round((agg.amount + adv.amount) * 100) / 100;
+      agg.count += 1;
+      agg.breakdown.push({ id: adv.id, amount: adv.amount, notes: adv.notes || '' });
+      if (adv.notes) agg.raw_notes.push(adv.notes);
+    }
+  }
+  const advances = Array.from(advancesAggMap.values()).map((agg) => {
+    const partsText = agg.breakdown.map((b) => `${b.amount}`).join(' + ');
+    const notesCombined = agg.raw_notes.length > 0 ? agg.raw_notes.join(' | ') : '';
+    const displayNotes = agg.count > 1
+      ? `${agg.count} سحبات (${partsText})${notesCombined ? ` — ${notesCombined}` : ''}`
+      : notesCombined;
+    return {
+      id: agg.id,
+      employee_id: agg.employee_id,
+      employee_name: agg.employee_name,
+      amount: agg.amount,
+      count: agg.count,
+      breakdown: agg.breakdown,
+      notes: displayNotes,
+      transaction_date: agg.transaction_date,
+    };
+  });
 
   const expenses = expensesRes.rows.map(row => ({
     ...row,
     amount: Number(row.amount || 0),
   }));
 
-  const attendance = attendanceRes.rows.map(row => {
+  // Load employee branch transfer history for accurate historical branch attribution
+  const transfersByEmp = new Map();
+  try {
+    const trRes = await db.query(
+      `SELECT employee_id, from_branch_id, to_branch_id, TO_CHAR(effective_date, 'YYYY-MM-DD') as effective_date
+       FROM employee_branch_transfers
+       ORDER BY effective_date ASC, id ASC`
+    );
+    for (const tr of (trRes.rows || [])) {
+      const eId = Number(tr.employee_id);
+      if (!transfersByEmp.has(eId)) transfersByEmp.set(eId, []);
+      transfersByEmp.get(eId).push(tr);
+    }
+  } catch {}
+
+  const resolveHistoricalBranchId = (empRow, targetDateStr) => {
+    const history = transfersByEmp.get(Number(empRow.employee_id));
+    if (!history || history.length === 0) return Number(empRow.employee_branch_id || 0);
+    if (targetDateStr < history[0].effective_date) {
+      return Number(history[0].from_branch_id || empRow.employee_branch_id || 0);
+    }
+    let resolved = Number(empRow.employee_branch_id || 0);
+    for (const tr of history) {
+      if (targetDateStr >= tr.effective_date) {
+        resolved = Number(tr.to_branch_id || resolved);
+      }
+    }
+    return resolved;
+  };
+
+  const employeeScopeIncludesBranch = (empRow, bId) => {
+    if (!bId) return true;
+    const scope = String(empRow.branch_scope || 'single').toLowerCase();
+    if (scope === 'all') return true;
+    if (scope === 'selected') {
+      try {
+        const parsed = typeof empRow.branch_ids === 'string' ? JSON.parse(empRow.branch_ids) : empRow.branch_ids;
+        if (Array.isArray(parsed) && parsed.map(Number).includes(Number(bId))) return true;
+      } catch {}
+    }
+    return false;
+  };
+
+  const filteredAttendanceRows = reportBranchId
+    ? attendanceRes.rows.filter((row) => {
+        const attendedHere = row.attendance_branch_id && Number(row.attendance_branch_id) === Number(reportBranchId);
+        if (attendedHere) return true;
+        const isMultiBranch = employeeScopeIncludesBranch(row, reportBranchId);
+        if (isMultiBranch) return true;
+        const histBranch = resolveHistoricalBranchId(row, range.start);
+        return histBranch === Number(reportBranchId);
+      })
+    : attendanceRes.rows;
+
+  const attendance = filteredAttendanceRows.map(row => {
     const notesStr = String(row.notes || '');
-    const statusStr = String(row.status || '');
-    const isAbsentOrLeave = statusStr === 'absent' || statusStr === 'leave' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز');
+    const rawStatusStr = String(row.status || 'absent');
+    const attendedOtherBranch = Boolean(
+      reportBranchId &&
+      row.attendance_id &&
+      row.attendance_branch_id &&
+      Number(row.attendance_branch_id) !== Number(reportBranchId) &&
+      rawStatusStr !== 'absent' &&
+      rawStatusStr !== 'leave'
+    );
+    const statusStr = attendedOtherBranch ? 'present_other_branch' : rawStatusStr;
+    const effectiveNotes = attendedOtherBranch
+      ? `حاضر في فرع ${row.attendance_branch_name || `#${row.attendance_branch_id}`}${notesStr ? ` (${notesStr})` : ''}`
+      : (notesStr || (statusStr === 'leave' ? 'إجازة' : ''));
+
+    const isAbsentOrLeave = !attendedOtherBranch && (statusStr === 'absent' || statusStr === 'leave' || notesStr.includes('غياب') || notesStr.includes('إجازة') || notesStr.includes('جاز'));
     let workedMinutes = 0;
-    if (isAbsentOrLeave) {
+    if (isAbsentOrLeave || attendedOtherBranch) {
       workedMinutes = 0;
     } else if (row.check_in_24 && row.check_out_24) {
       workedMinutes = computeWorkedMinutes(row.check_in_24, row.check_out_24);
@@ -3948,8 +4092,10 @@ async function getExtendedDailyReport(query = {}, user = null) {
     const hours = Math.round((workedMinutes / 60) * 100) / 100;
     return {
       ...row,
-      check_in: formatTime12HourAmPm(row.check_in_24 || row.check_in) || row.check_in,
-      check_out: formatTime12HourAmPm(row.check_out_24 || row.check_out) || row.check_out,
+      status: statusStr,
+      notes: effectiveNotes,
+      check_in: attendedOtherBranch ? '' : (formatTime12HourAmPm(row.check_in_24 || row.check_in) || row.check_in),
+      check_out: attendedOtherBranch ? '' : (formatTime12HourAmPm(row.check_out_24 || row.check_out) || row.check_out),
       total_hours: hours,
       worked_minutes: Math.round(workedMinutes),
       hours_formatted: workedMinutes > 0 ? formatHoursAsHHMM(workedMinutes, { isMinutes: true }) : '',
@@ -4071,6 +4217,7 @@ async function getExtendedDailyReport(query = {}, user = null) {
     tailoring_invoices: mappedTailoring,
     returns_invoices: mappedReturns,
     advances,
+    advances_raw: advancesRaw,
     expenses,
     attendance,
     supplier_payments: supplierPayments,
@@ -4149,6 +4296,8 @@ async function getMonthlyOhdaReport(query = {}, user = null) {
     db.query(`
       SELECT 
         a.employee_id,
+        a.branch_id as attendance_branch_id,
+        ab.name as attendance_branch_name,
         TO_CHAR(a.date, 'YYYY-MM-DD') as date,
         a.status,
         a.notes,
@@ -4157,9 +4306,9 @@ async function getMonthlyOhdaReport(query = {}, user = null) {
         a.total_hours
       FROM attendance a
       JOIN employees e ON a.employee_id = e.id
+      LEFT JOIN branches ab ON a.branch_id = ab.id
       WHERE a.date >= $1::date AND a.date < $2::date
-        ${reportBranchId ? 'AND COALESCE(a.branch_id, e.branch_id) = $3' : ''}
-    `, [monthStart, monthEnd, ...(reportBranchId ? [reportBranchId] : [])]),
+    `, [monthStart, monthEnd]),
 
     db.query(`
       SELECT 
@@ -4399,6 +4548,8 @@ async function getMonthlySalarySheet(query = {}, user = null) {
     db.query(`
       SELECT 
         a.employee_id,
+        a.branch_id as attendance_branch_id,
+        ab.name as attendance_branch_name,
         a.status,
         a.notes,
         a.check_in,
@@ -4406,9 +4557,9 @@ async function getMonthlySalarySheet(query = {}, user = null) {
         COALESCE(a.total_hours, 0) as total_hours
       FROM attendance a
       JOIN employees e ON a.employee_id = e.id
+      LEFT JOIN branches ab ON a.branch_id = ab.id
       WHERE a.date >= $1::date AND a.date < $2::date
-        ${reportBranchId ? 'AND COALESCE(a.branch_id, e.branch_id) = $3' : ''}
-    `, [monthStart, monthEnd, ...(reportBranchId ? [reportBranchId] : [])]),
+    `, [monthStart, monthEnd]),
 
     db.query(`
       SELECT 
@@ -4805,11 +4956,13 @@ async function updateDailyAttendanceQuick(data = {}, user = null) {
     totalHours = 0;
   }
 
+  const attBranchId = body?.branch_id ? Number(body.branch_id) : (emp?.branch_id ? Number(emp.branch_id) : null);
   const res = await db.query(`
-    INSERT INTO attendance (employee_id, date, check_in, check_out, total_hours, late_minutes, early_departure_minutes, overtime_minutes, notes, status)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    INSERT INTO attendance (employee_id, branch_id, date, check_in, check_out, total_hours, late_minutes, early_departure_minutes, overtime_minutes, notes, status)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
     ON CONFLICT (employee_id, date)
     DO UPDATE SET
+      branch_id = COALESCE(attendance.branch_id, EXCLUDED.branch_id),
       check_in = EXCLUDED.check_in,
       check_out = EXCLUDED.check_out,
       total_hours = EXCLUDED.total_hours,
@@ -4821,6 +4974,7 @@ async function updateDailyAttendanceQuick(data = {}, user = null) {
     RETURNING *
   `, [
     employee_id,
+    attBranchId,
     date,
     metrics.check_in,
     metrics.check_out,

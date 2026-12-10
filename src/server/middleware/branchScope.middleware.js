@@ -70,12 +70,17 @@ function getUserAuthorizedBranchIds(user) {
  */
 function resolveEffectiveBranchId(user, explicitBranchId = null) {
   if (explicitBranchId !== null && explicitBranchId !== undefined && explicitBranchId !== '' && explicitBranchId !== 'all') {
-    return Number(explicitBranchId);
+    const parsed = Number(explicitBranchId);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (user?.branch_id !== null && user?.branch_id !== undefined && user?.branch_id !== '' && user?.branch_id !== 'all') {
+    const userBranch = Number(user.branch_id);
+    if (!Number.isNaN(userBranch) && userBranch > 0) return userBranch;
   }
   if (isBranchModeActive()) {
     return Number(config.BRANCH_ID || 1);
   }
-  return Number(user?.branch_id || config.BRANCH_ID || 1);
+  return Number(config.BRANCH_ID || 1);
 }
 
 /**

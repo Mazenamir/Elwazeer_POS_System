@@ -26,6 +26,7 @@ import {
   Shirt,
   RefreshCw,
   Barcode,
+  Edit3,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
@@ -73,6 +74,39 @@ export function Rentals() {
   const debouncedSearch = useDebounce(search, 300);
   const [statusFilter, setStatusFilter] = useState('all');
   const [activeTab, setActiveTab] = useState('all'); // 'all' | 'today_all' | 'today_pickup' | 'today_return' | 'upcoming'
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [dateField, setDateField] = useState('pickup_date');
+  const [page, setPage] = useState(1);
+  const [totalRentals, setTotalRentals] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+
+  // Edit Rental Invoice Modal State
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editingRental, setEditingRental] = useState(null);
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editAddItemId, setEditAddItemId] = useState('');
+  const [editForm, setEditForm] = useState({
+    customer_name: '',
+    customer_phone: '',
+    national_id: '',
+    pickup_date: '',
+    return_date: '',
+    total_price: '',
+    deposit: '',
+    paid_amount: '',
+    payment_method: 'cash',
+    seller_id: '',
+    notes: '',
+    id_card_guarantee: false,
+    items: [],
+    custom_items: [],
+  });
+
+  // Reset Rental Counter Modal State (Admin Only - Non-Destructive)
+  const [showResetCounterModal, setShowResetCounterModal] = useState(false);
+  const [resetCounterScope, setResetCounterScope] = useState('branch');
+  const [resettingCounter, setResettingCounter] = useState(false);
 
   // Barcode Scanner in Booking Modal
   const [barcodeScanInput, setBarcodeScanInput] = useState('');
@@ -241,6 +275,11 @@ export function Rentals() {
     } catch {}
   }, [activeBranchId]);
 
+  // Reset page to 1 when filters change
+  useEffect(() => {
+    setPage(1);
+  }, [activeBranchId, statusFilter, debouncedSearch, fromDate, toDate, dateField]);
+
   // Load Rentals List
   const fetchRentals = useCallback(async (silent = false) => {
     try {
@@ -249,15 +288,23 @@ export function Rentals() {
       if (activeBranchId && activeBranchId !== 'all') query.append('branch_id', activeBranchId);
       if (statusFilter !== 'all') query.append('status', statusFilter);
       if (debouncedSearch.trim()) query.append('search', debouncedSearch.trim());
+      if (fromDate) query.append('fromDate', fromDate);
+      if (toDate) query.append('toDate', toDate);
+      if (fromDate || toDate) query.append('dateField', dateField);
+      query.append('page', String(page));
+      query.append('limit', '50');
 
       const data = await api.get(`/rentals?${query.toString()}`);
-      setRentals(Array.isArray(data) ? data : (data?.rentals || data?.data || data?.items || []));
+      const list = Array.isArray(data) ? data : (data?.rentals || data?.data || data?.items || []);
+      setRentals(list);
+      setTotalRentals(Number(data?.total ?? list.length));
+      setTotalPages(Math.max(1, Number(data?.totalPages ?? data?.total_pages ?? 1)));
     } catch (err) {
       console.error('Failed to load rentals:', err);
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [activeBranchId, statusFilter, debouncedSearch]);
+  }, [activeBranchId, statusFilter, debouncedSearch, fromDate, toDate, dateField, page]);
 
   // Load Preparation List (Task 3)
   const fetchPreparation = useCallback(async (silent = false) => {
@@ -365,8 +412,13 @@ export function Rentals() {
       }
 
       setEmployees(empList);
-      if (empList.length > 0 && !sellerId) {
-        setSellerId(empList[0].id.toString());
+      if (empList.length > 0) {
+        const sellerStillValid = sellerId && empList.some((e) => String(e.id) === String(sellerId));
+        if (!sellerStillValid) {
+          setSellerId(empList[0].id.toString());
+        }
+      } else {
+        setSellerId('');
       }
     } catch (err) {
       console.error('Failed to load lookups:', err);
@@ -641,7 +693,9 @@ export function Rentals() {
         customer_name: customerName.trim(),
         customer_phone: customerPhone.trim(),
         national_id: nationalId.trim(),
-        branch_id: activeBranchId && activeBranchId !== 'all' ? Number(activeBranchId) : branches[0]?.id || 1,
+        branch_id: activeBranchId && activeBranchId !== 'all'
+          ? Number(activeBranchId)
+          : (user?.branch_id ? Number(user.branch_id) : (branches[0]?.id || 1)),
         rental_inventory_id: invItems[0]?.id || null,
         items: invItems.map((it) => ({ id: it.id, name: it.name, category: it.category, price: it.price })),
         custom_items: customItems.map((it) => ({
@@ -1057,6 +1111,104 @@ export function Rentals() {
     }
   };
 
+  const openEditRentalModal = (rental) => {
+    setEditingRental(rental);
+    const invItems = (Array.isArray(rental.items) ? rental.items : [])
+      .filter((it) => !it.is_custom && (it.rental_inventory_id || it.id))
+      .map((it) => ({
+        rental_inventory_id: Number(it.rental_inventory_id || it.id),
+        name: it.name || it.product_name || 'قطعة تأجير',
+        color: it.color || '',
+        size: it.size || it.size_cut || '',
+        barcode: it.barcode || '',
+      }));
+    let custItems = [];
+    if (Array.isArray(rental.custom_items)) {
+      custItems = rental.custom_items;
+    } else if (typeof rental.custom_items === 'string' && rental.custom_items.trim()) {
+      try { custItems = JSON.parse(rental.custom_items); } catch {}
+    }
+    setEditForm({
+      customer_name: rental.customer_name || '',
+      customer_phone: rental.customer_phone || '',
+      national_id: rental.national_id || '',
+      pickup_date: String(rental.pickup_date || '').slice(0, 10),
+      return_date: String(rental.return_date || '').slice(0, 10),
+      total_price: String(rental.total_price ?? ''),
+      deposit: String(rental.deposit ?? ''),
+      paid_amount: String(rental.paid_amount ?? rental.deposit ?? ''),
+      payment_method: rental.payment_method || 'cash',
+      seller_id: rental.seller_id ? String(rental.seller_id) : '',
+      notes: rental.notes || '',
+      id_card_guarantee: Boolean(rental.id_card_guarantee),
+      items: invItems,
+      custom_items: Array.isArray(custItems) ? custItems : [],
+    });
+    setEditAddItemId('');
+    setShowEditModal(true);
+  };
+
+  const handleEditRentalSubmit = async (e) => {
+    e.preventDefault();
+    if (!editingRental) return;
+    if (editForm.items.length === 0 && editForm.custom_items.length === 0) {
+      toast.error('لا يمكن حفظ فاتورة بدون قطع؛ استخدم إلغاء الحجز بدلاً من ذلك');
+      return;
+    }
+    try {
+      setEditSubmitting(true);
+      const totalNum = Math.max(0, Number(editForm.total_price || 0));
+      const paidNum = Math.max(0, Number(editForm.paid_amount || 0));
+      const depNum = Math.max(0, Math.min(Number(editForm.deposit || 0), paidNum));
+      await api.put(`/rentals/${editingRental.id}`, {
+        customer_name: editForm.customer_name.trim(),
+        customer_phone: editForm.customer_phone.trim(),
+        national_id: editForm.national_id.trim(),
+        pickup_date: editForm.pickup_date,
+        return_date: editForm.return_date,
+        total_price: totalNum,
+        deposit: depNum,
+        paid_amount: paidNum,
+        remaining: Math.max(0, totalNum - paidNum),
+        payment_method: editForm.payment_method,
+        seller_id: editForm.seller_id ? Number(editForm.seller_id) : null,
+        notes: editForm.notes.trim(),
+        id_card_guarantee: Boolean(editForm.id_card_guarantee),
+        rental_inventory_ids: editForm.items.map((it) => it.rental_inventory_id),
+        custom_items: editForm.custom_items,
+      });
+      toast.success('تم تعديل فاتورة الإيجار بنجاح ✨');
+      setShowEditModal(false);
+      setEditingRental(null);
+      fetchRentals();
+      fetchSummary();
+    } catch (err) {
+      toast.error(err.message || 'فشل تعديل فاتورة الإيجار');
+    } finally {
+      setEditSubmitting(false);
+    }
+  };
+
+  const handleResetRentalCounter = async () => {
+    try {
+      setResettingCounter(true);
+      const targetBranchId = activeBranchId && activeBranchId !== 'all'
+        ? Number(activeBranchId)
+        : (user?.branch_id ? Number(user.branch_id) : (branches[0]?.id || 1));
+      const res = await api.post('/rentals/reset-counter', {
+        all_branches: resetCounterScope === 'all',
+        branch_id: resetCounterScope === 'all' ? 'all' : targetBranchId,
+      });
+      toast.success(res?.message || 'تم تصفير عداد فواتير الإيجار بنجاح 🔄');
+      setShowResetCounterModal(false);
+      fetchRentals();
+    } catch (err) {
+      toast.error(err.message || 'فشل تصفير عداد فواتير الإيجار');
+    } finally {
+      setResettingCounter(false);
+    }
+  };
+
   return (
     <div className="space-y-6 max-w-[1600px] mx-auto select-none" style={{ direction: 'rtl' }}>
       {/* Header & Quick Action */}
@@ -1069,16 +1221,28 @@ export function Rentals() {
             متابعة حجوزات البدل والسموكنج، تواريخ الاستلام والتسليم والتأمين
           </p>
         </div>
-        {canCreateRental && (
-          <Button
-            variant="primary"
-            size="lg"
-            icon={Plus}
-            onClick={() => setShowCreateModal(true)}
-          >
-            حجز إيجار جديد
-          </Button>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isAdmin && (
+            <Button
+              variant="outline"
+              size="lg"
+              icon={RotateCcw}
+              onClick={() => setShowResetCounterModal(true)}
+            >
+              تصفير عداد الفواتير
+            </Button>
+          )}
+          {canCreateRental && (
+            <Button
+              variant="primary"
+              size="lg"
+              icon={Plus}
+              onClick={() => setShowCreateModal(true)}
+            >
+              حجز إيجار جديد
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* KPI Stats Grid */}
@@ -1713,7 +1877,46 @@ export function Rentals() {
                 <option value="cancelled">ملغي ({summary.cancelled || 0})</option>
               </select>
 
-              <Button variant="outline" size="sm" onClick={fetchRentals} icon={RotateCcw}>
+              {/* Date Range Filter */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-[#FFFDF9] border border-[#E6DECD] rounded-xl px-2.5 py-1.5">
+                <Calendar className="w-3.5 h-3.5 text-[#777266]" />
+                <select
+                  value={dateField}
+                  onChange={(e) => setDateField(e.target.value)}
+                  className="bg-transparent text-[11px] font-bold text-[#24221F] outline-none cursor-pointer"
+                  title="نوع التاريخ المراد الفلترة به"
+                >
+                  <option value="pickup_date">تاريخ الاستلام</option>
+                  <option value="return_date">تاريخ العودة</option>
+                  <option value="booking_date">تاريخ الحجز</option>
+                </select>
+                <span className="text-[11px] text-[#777266] font-bold">من:</span>
+                <input
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  className="bg-white border border-[#E6DECD] rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none focus:border-[#151515]"
+                />
+                <span className="text-[11px] text-[#777266] font-bold">إلى:</span>
+                <input
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  className="bg-white border border-[#E6DECD] rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none focus:border-[#151515]"
+                />
+                {(fromDate || toDate) && (
+                  <button
+                    type="button"
+                    onClick={() => { setFromDate(''); setToDate(''); }}
+                    className="p-1 text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                    title="مسح فلتر التاريخ"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <Button variant="outline" size="sm" onClick={() => fetchRentals()} icon={RotateCcw}>
                 تحديث
               </Button>
             </div>
@@ -1768,7 +1971,7 @@ export function Rentals() {
                   return (
                     <tr key={r.id} className="hover:bg-[#FAF6ED]/70 transition-colors">
                       <td className="py-3.5 pr-2 font-bold text-[#24221F]">
-                        #{r.id}
+                        #{r.branch_invoice_number || r.id}
                       </td>
                       <td className="py-3.5">
                         <div className="font-bold text-[#24221F]">{r.customer_name}</div>
@@ -1964,8 +2167,21 @@ export function Rentals() {
                             </Button>
                           )}
 
-                          {/* Convert to Sale if booked or active */}
+                          {/* Direct Edit Rental Invoice Button */}
                           {canEditRental && ['booked', 'active'].includes(r.status) && (
+                            <button
+                              type="button"
+                              onClick={() => openEditRentalModal(r)}
+                              className="px-2 py-1 rounded-lg border border-amber-300 text-amber-800 bg-amber-50 hover:bg-amber-100 transition-colors flex items-center gap-1 text-xs font-bold"
+                              title="تعديل الفاتورة (القطع، المواعيد، طريقة الدفع)"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                              <span>تعديل</span>
+                            </button>
+                          )}
+
+                          {/* Convert to Sale if active */}
+                          {canEditRental && r.status === 'active' && (
                             <button
                               onClick={() => openSaleConversionModal(r)}
                               className="p-1.5 rounded-lg border border-purple-200 text-purple-600 hover:bg-purple-50 transition-colors"
@@ -2032,6 +2248,31 @@ export function Rentals() {
                 })}
               </tbody>
             </table>
+            {totalPages > 1 && (
+              <div className="flex items-center justify-between px-4 py-3 border-t border-[#E6DECD] bg-[#FAF8F5]">
+                <span className="text-xs font-bold text-[#777266]">
+                  صفحة {page} من {totalPages} (إجمالي {totalRentals} عقد)
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    السابق
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    التالي
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         )}
           </>
@@ -3149,7 +3390,7 @@ export function Rentals() {
             branchId={selectedReceiptRental.branch_id || activeBranchId}
             branchLogo={branches.find((b) => b.id?.toString() === (selectedReceiptRental.branch_id || activeBranchId)?.toString())?.logo_url}
             title="إيصال حجز وتأجير"
-            orderNumber={`RNT-${selectedReceiptRental.id}`}
+            orderNumber={`RNT-${selectedReceiptRental.branch_invoice_number || selectedReceiptRental.id}`}
             date={selectedReceiptRental.created_at || new Date()}
             customerName={selectedReceiptRental.customer_name}
             customerPhone={selectedReceiptRental.customer_phone}
@@ -3194,7 +3435,7 @@ export function Rentals() {
             pickupDate={selectedReceiptRental.pickup_date}
             returnDate={selectedReceiptRental.return_date}
             footerMessage={rentalSettings.rental_footer || 'يرجى إحضار هذا الإيصال عند الاستلام والتسليم • شكراً لثقتكم بنا'}
-            onPrint={() => printElement('printable-rental-receipt', `إيصال حجز تأجير #${selectedReceiptRental.id}`)}
+            onPrint={() => printElement('printable-rental-receipt', `إيصال حجز تأجير #${selectedReceiptRental.branch_invoice_number || selectedReceiptRental.id}`)}
             onClose={() => setShowReceiptModal(false)}
           />
         )}
@@ -3207,7 +3448,7 @@ export function Rentals() {
         title="تغيير وتعديل حالة الحجز 🔄"
         subtitle={
           selectedRentalForStatus
-            ? `حجز رقم #${selectedRentalForStatus.id} - العميل: ${selectedRentalForStatus.customer_name}`
+            ? `حجز رقم #${selectedRentalForStatus.branch_invoice_number || selectedRentalForStatus.id} - العميل: ${selectedRentalForStatus.customer_name}`
             : ''
         }
         maxWidth="max-w-md"
@@ -3409,6 +3650,230 @@ export function Rentals() {
             onClose={() => setShowSaleInvoiceModal(false)}
           />
         )}
+      </Modal>
+
+      {/* DIRECT EDIT RENTAL INVOICE MODAL */}
+      <Modal
+        isOpen={showEditModal}
+        onClose={() => setShowEditModal(false)}
+        title={`تعديل فاتورة الإيجار #${editingRental?.branch_invoice_number || editingRental?.id || ''}`}
+        subtitle="تعديل القطع، مواعيد الاستلام والعودة، المبالغ، وطريقة الدفع مباشرة"
+        maxWidth="max-w-2xl"
+      >
+        <form onSubmit={handleEditRentalSubmit} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="اسم العميل *"
+              value={editForm.customer_name}
+              onChange={(e) => setEditForm((f) => ({ ...f, customer_name: e.target.value }))}
+              required
+            />
+            <Input
+              label="رقم هاتف العميل *"
+              value={editForm.customer_phone}
+              onChange={(e) => setEditForm((f) => ({ ...f, customer_phone: e.target.value }))}
+              required
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="تاريخ الاستلام *"
+              type="date"
+              value={editForm.pickup_date}
+              onChange={(e) => setEditForm((f) => ({ ...f, pickup_date: e.target.value }))}
+              required
+            />
+            <Input
+              label="تاريخ العودة *"
+              type="date"
+              value={editForm.return_date}
+              onChange={(e) => setEditForm((f) => ({ ...f, return_date: e.target.value }))}
+              required
+            />
+          </div>
+
+          {/* Suits / Items Management */}
+          <div className="p-3.5 bg-[#FAF8F5] border border-[#E6DECD] rounded-2xl space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-black text-[#24221F]">البدل والقطع داخل الفاتورة ({editForm.items.length})</span>
+            </div>
+            {editForm.items.length > 0 ? (
+              <div className="space-y-1.5">
+                {editForm.items.map((it, idx) => (
+                  <div key={`${it.rental_inventory_id}_${idx}`} className="flex items-center justify-between bg-white px-3 py-2 rounded-xl border border-[#E6DECD]">
+                    <div className="text-xs font-bold text-[#24221F]">
+                      {it.name} {it.color ? `• ${it.color}` : ''} {it.size ? `• مقاس ${it.size}` : ''}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditForm((f) => ({ ...f, items: f.items.filter((_, i) => i !== idx) }))}
+                      className="p-1 text-rose-600 hover:bg-rose-50 rounded-lg"
+                      title="إزالة هذه البدلة من الفاتورة"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[#777266]">لا توجد بدل مخزنية حالياً في الفاتورة</p>
+            )}
+
+            <div className="flex items-center gap-2 pt-1">
+              <select
+                value={editAddItemId}
+                onChange={(e) => setEditAddItemId(e.target.value)}
+                className="flex-1 bg-white border border-[#E6DECD] rounded-xl px-3 py-2 text-xs font-bold text-[#24221F] outline-none"
+              >
+                <option value="">+ اختر بدلة لإضافتها للفاتورة...</option>
+                {rentalInventory.map((inv) => (
+                  <option key={inv.id} value={inv.id}>
+                    {inv.name} {inv.color ? `- ${inv.color}` : ''} {inv.size_cut ? `(${inv.size_cut})` : ''}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const found = rentalInventory.find((inv) => String(inv.id) === String(editAddItemId));
+                  if (!found) return;
+                  setEditForm((f) => ({
+                    ...f,
+                    items: [...f.items, {
+                      rental_inventory_id: Number(found.id),
+                      name: found.name,
+                      color: found.color || '',
+                      size: found.size_cut || '',
+                      barcode: found.barcode || '',
+                    }],
+                  }));
+                  setEditAddItemId('');
+                }}
+              >
+                إضافة
+              </Button>
+            </div>
+          </div>
+
+          {/* Financials & Payment Method */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Input
+              label="إجمالي الإيجار (ج.م)"
+              type="number"
+              min="0"
+              step="0.01"
+              value={editForm.total_price}
+              onChange={(e) => setEditForm((f) => ({ ...f, total_price: e.target.value }))}
+            />
+            <Input
+              label="المدفوع (ج.م)"
+              type="number"
+              min="0"
+              step="0.01"
+              value={editForm.paid_amount}
+              onChange={(e) => setEditForm((f) => ({ ...f, paid_amount: e.target.value }))}
+            />
+            <Input
+              label="التأمين (ج.م)"
+              type="number"
+              min="0"
+              step="0.01"
+              value={editForm.deposit}
+              onChange={(e) => setEditForm((f) => ({ ...f, deposit: e.target.value }))}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-black text-[#24221F] mb-1.5">طريقة الدفع</label>
+              <select
+                value={editForm.payment_method}
+                onChange={(e) => setEditForm((f) => ({ ...f, payment_method: e.target.value }))}
+                className="w-full bg-[#FFFDF9] border border-[#E6DECD] rounded-xl px-3 py-2.5 text-xs font-bold text-[#24221F] outline-none"
+              >
+                <option value="cash">كاش (نقدي)</option>
+                <option value="card">فيزا / بطاقة بنكية</option>
+                <option value="bank_transfer">انستاباي / تحويل بنكي</option>
+                <option value="wallet">محفظة إلكترونية (فودافون كاش)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-black text-[#24221F] mb-1.5">البائع المسؤول</label>
+              <select
+                value={editForm.seller_id}
+                onChange={(e) => setEditForm((f) => ({ ...f, seller_id: e.target.value }))}
+                className="w-full bg-[#FFFDF9] border border-[#E6DECD] rounded-xl px-3 py-2.5 text-xs font-bold text-[#24221F] outline-none"
+              >
+                <option value="">بدون تحديد</option>
+                {employees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>{emp.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <Input
+            label="ملاحظات"
+            value={editForm.notes}
+            onChange={(e) => setEditForm((f) => ({ ...f, notes: e.target.value }))}
+          />
+
+          <div className="flex items-center justify-between pt-2 border-t border-[#E6DECD]">
+            <span className="text-xs font-black text-rose-700">
+              المتبقي بعد التعديل: {Math.max(0, Number(editForm.total_price || 0) - Number(editForm.paid_amount || 0)).toLocaleString()} ج.م
+            </span>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" onClick={() => setShowEditModal(false)}>إلغاء</Button>
+              <Button type="submit" variant="primary" disabled={editSubmitting}>
+                {editSubmitting ? 'جاري الحفظ...' : 'حفظ التعديلات'}
+              </Button>
+            </div>
+          </div>
+        </form>
+      </Modal>
+
+      {/* RESET RENTAL INVOICE COUNTER MODAL (ADMIN ONLY - NON-DESTRUCTIVE) */}
+      <Modal
+        isOpen={showResetCounterModal}
+        onClose={() => setShowResetCounterModal(false)}
+        title="تصفير عداد فواتير الإيجار 🔄"
+        subtitle="إعادة ترقيم الفواتير الجديدة ليبدأ من 1 دون حذف أي فاتورة سابقة"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900 leading-relaxed">
+            سيتم بدء ترقيم فواتير الإيجار الجديدة من رقم (1) اعتباراً من الآن. جميع العقود والفواتير السابقة والتقارير المالية ستبقى محفوظة بالكامل ولن يتم حذف أي بيانات.
+          </div>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-xs font-bold text-[#24221F] cursor-pointer">
+              <input
+                type="radio"
+                name="rentalResetScope"
+                checked={resetCounterScope === 'branch'}
+                onChange={() => setResetCounterScope('branch')}
+              />
+              <span>الفرع الحالي فقط</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs font-bold text-[#24221F] cursor-pointer">
+              <input
+                type="radio"
+                name="rentalResetScope"
+                checked={resetCounterScope === 'all'}
+                onChange={() => setResetCounterScope('all')}
+              />
+              <span>جميع الفروع</span>
+            </label>
+          </div>
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E6DECD]">
+            <Button variant="outline" onClick={() => setShowResetCounterModal(false)}>إلغاء</Button>
+            <Button variant="primary" onClick={handleResetRentalCounter} disabled={resettingCounter}>
+              {resettingCounter ? 'جاري التصفير...' : 'تأكيد التصفير'}
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

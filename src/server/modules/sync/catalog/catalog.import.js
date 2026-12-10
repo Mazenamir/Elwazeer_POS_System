@@ -1881,7 +1881,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       const findRentByUuidStmt = sqlite.prepare('SELECT id FROM rentals WHERE offline_uuid = ? AND id != ?');
       const rentStmt = sqlite.prepare(`
         INSERT INTO rentals (
-          id, customer_id, inventory_id, rental_inventory_id, seller_id, branch_id,
+          id, customer_id, inventory_id, rental_inventory_id, seller_id, branch_id, branch_invoice_number,
           booking_date, pickup_date, return_date, actual_return_date, actual_pickup_date,
           total_price, deposit_amount, deposit, paid_amount, remaining_amount, remaining,
           status, notes, daily_fine, fine_amount, payment_method, national_id, id_card_guarantee,
@@ -1889,7 +1889,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, payment_splits, custom_items, pending_sync
         )
         VALUES (
-          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?,
           COALESCE(?, CURRENT_DATE), ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
@@ -1902,6 +1902,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           rental_inventory_id = excluded.rental_inventory_id,
           seller_id = excluded.seller_id,
           branch_id = excluded.branch_id,
+          branch_invoice_number = COALESCE(excluded.branch_invoice_number, rentals.branch_invoice_number),
           booking_date = COALESCE(excluded.booking_date, rentals.booking_date),
           pickup_date = excluded.pickup_date,
           return_date = excluded.return_date,
@@ -1956,6 +1957,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           r.rental_inventory_id || null,
           r.seller_id || null,
           r.branch_id || 1,
+          r.branch_invoice_number || null,
           toSqliteDate(r.booking_date),
           toSqliteDate(r.pickup_date) || toSqliteDate(new Date()),
           toSqliteDate(r.return_date) || toSqliteDate(new Date()),
@@ -2283,6 +2285,36 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           }
         }
       } catch {}
+    }
+
+    if (Array.isArray(catalog.employee_branch_transfers)) {
+      try {
+        const ebtStmt = sqlite.prepare(`
+          INSERT INTO employee_branch_transfers (id, employee_id, from_branch_id, to_branch_id, effective_date, notes, transferred_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            employee_id = excluded.employee_id,
+            from_branch_id = excluded.from_branch_id,
+            to_branch_id = excluded.to_branch_id,
+            effective_date = excluded.effective_date,
+            notes = excluded.notes,
+            transferred_by = excluded.transferred_by
+        `);
+        for (const t of catalog.employee_branch_transfers) {
+          ebtStmt.run(
+            t.id,
+            t.employee_id,
+            t.from_branch_id || null,
+            t.to_branch_id,
+            toSqliteDate(t.effective_date) || toSqliteDate(new Date()),
+            t.notes || null,
+            t.transferred_by || null,
+            toSqliteTimestamp(t.created_at)
+          );
+        }
+      } catch (err) {
+        console.warn('Could not import employee_branch_transfers into SQLite:', err.message);
+      }
     }
 
     const importedAt = new Date().toISOString();

@@ -17,6 +17,7 @@ const {
   resolveSupplierForSync,
   resolveUserId,
   resolveEmployeeForSync,
+  resolveBranchIdForSync,
 } = require('../sync.utils');
 
 async function applyOrderOperation(tx, operation, payload) {
@@ -199,7 +200,7 @@ async function applyOrderOperation(tx, operation, payload) {
         }
         return { success: true, order_id: centralOrderId, deduplicated: true };
       }
-      const branchId = orderData.branch_id || operation.branch_id || 1;
+      const branchId = await resolveBranchIdForSync(tx, orderData.branch_id, operation.branch_id || 1);
       const customer = payload.customer || {};
       if (customer.phone) {
         await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`customer-phone:${customer.phone}`]);
@@ -218,17 +219,34 @@ async function applyOrderOperation(tx, operation, payload) {
         customerId = customerRes.rows[0].id;
       }
       await tx.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [4001, branchId]);
-      const invoiceRes = await tx.query(
-        "SELECT COALESCE(MAX(CAST(branch_invoice_number AS INTEGER)), 0) + 1 AS next_no FROM orders WHERE branch_id = $1 AND COALESCE(order_source, 'cashier') = 'cashier'",
-        [branchId]
-      );
+      let orderResetAt = null;
+      try {
+        const resetRes = await tx.query(
+          'SELECT value FROM settings WHERE key IN ($1, $2)',
+          [`invoice_counter_reset_at_${branchId}`, 'invoice_counter_reset_at']
+        );
+        for (const row of resetRes.rows) {
+          if (row.value && (!orderResetAt || row.value > orderResetAt)) orderResetAt = row.value;
+        }
+      } catch {}
+      const invParams = [branchId];
+      let invQuery = "SELECT COALESCE(MAX(CAST(branch_invoice_number AS INTEGER)), 0) + 1 AS next_no FROM orders WHERE branch_id = $1 AND COALESCE(order_source, 'pos') IN ('cashier', 'pos')";
+      if (orderResetAt) {
+        invParams.push(orderResetAt);
+        invQuery += ` AND order_date >= $${invParams.length}`;
+      }
+      const invoiceRes = await tx.query(invQuery, invParams);
       let nextBranchInvoiceNumber = Number(invoiceRes.rows[0].next_no) || 1;
       const providedInvoiceNo = Number(orderData.branch_invoice_number);
       if (Number.isInteger(providedInvoiceNo) && providedInvoiceNo > 0) {
-        const conflictCheck = await tx.query(
-          "SELECT id FROM orders WHERE branch_id = $1 AND branch_invoice_number = $2 AND COALESCE(order_source, 'cashier') = 'cashier' LIMIT 1",
-          [branchId, providedInvoiceNo]
-        );
+        const conflictParams = [branchId, providedInvoiceNo];
+        let conflictQuery = "SELECT id FROM orders WHERE branch_id = $1 AND branch_invoice_number = $2 AND COALESCE(order_source, 'pos') IN ('cashier', 'pos')";
+        if (orderResetAt) {
+          conflictParams.push(orderResetAt);
+          conflictQuery += ` AND order_date >= $${conflictParams.length}`;
+        }
+        conflictQuery += ' LIMIT 1';
+        const conflictCheck = await tx.query(conflictQuery, conflictParams);
         if (!conflictCheck.rows.length) {
           nextBranchInvoiceNumber = providedInvoiceNo;
         }

@@ -413,14 +413,22 @@ async function createTailoringOrder(body, user, req = null) {
     throw err;
   }
 
-  const sellerRes = await db.query('SELECT branch_id FROM employees WHERE id = $1', [sellerId]);
+  const sellerRes = await db.query('SELECT id, name, phone, offline_uuid, branch_id, branch_scope, branch_ids FROM employees WHERE id = $1', [sellerId]);
   if (sellerRes.rows.length === 0) {
     const err = new Error('الموظف غير موجود');
     err.statusCode = 400;
     throw err;
   }
 
-  if (Number(sellerRes.rows[0].branch_id) !== Number(branchId)) {
+  const sellerRow = sellerRes.rows[0];
+  let sellerAllowed = Number(sellerRow.branch_id) === Number(branchId) || sellerRow.branch_scope === 'all';
+  if (!sellerAllowed && sellerRow.branch_scope === 'selected') {
+    try {
+      const parsedIds = typeof sellerRow.branch_ids === 'string' ? JSON.parse(sellerRow.branch_ids) : sellerRow.branch_ids;
+      if (Array.isArray(parsedIds) && parsedIds.map(Number).includes(Number(branchId))) sellerAllowed = true;
+    } catch {}
+  }
+  if (!sellerAllowed) {
     const err = new Error('الموظف لا يتبع الفرع المختار');
     err.statusCode = 400;
     throw err;
@@ -530,6 +538,12 @@ async function createTailoringOrder(body, user, req = null) {
       order.payments = [];
     }
 
+    const sellerRef = {
+      name: sellerRow.name || null,
+      phone: sellerRow.phone || null,
+      offline_uuid: sellerRow.offline_uuid || null,
+    };
+
     await queueSyncOperation(tx, req, 'tailoring_order', 'create', order.id, branchId, {
       id: order.id,
       offline_uuid: order.offline_uuid,
@@ -544,9 +558,12 @@ async function createTailoringOrder(body, user, req = null) {
       payment_method: order.payment_method,
       payments: order.payments,
       seller_id: order.seller_id,
+      seller_ref: sellerRef,
       branch_id: branchId,
       created_by: order.created_by,
       created_at: order.created_at,
+      due_date: order.due_date || body?.due_date || body?.delivery_date || null,
+      notes: order.notes || body?.notes || null,
     });
 
     if (order.seller_id) {
@@ -735,14 +752,18 @@ async function payRemainingTailoringOrder(id, user, body = {}, req = null) {
     await queueSyncOperation(tx, req, 'tailoring_order', 'update', orderId, order.branch_id, {
       id: orderId,
       offline_uuid: order.offline_uuid,
+      invoice_number: order.invoice_number,
+      customer_name: order.customer_name,
+      customer_phone: order.customer_phone,
+      product_description: order.product_description || '',
+      measurements: order.measurements || '',
       paid_amount: newPaidAmount,
       remaining_amount: newRemainingAmount,
       payment_method: finalOrderPaymentMethod,
       payment_to_apply: paymentToApply,
       payment_splits: hasSplits ? incomingSplits : null,
       branch_id: order.branch_id,
-    }
-    );
+    });
 
     if (user) {
       await logActivity(

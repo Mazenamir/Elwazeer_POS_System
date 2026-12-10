@@ -3,6 +3,7 @@ const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
 const { parsePositiveInt } = require('../../../../shared/utils/numbers');
 const { logActivity } = require('../../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../../reports/reports.helpers');
+const { recalculateCustomerTotalSpent, allocateNextRentalBranchInvoiceNumber } = require('../../rentals/rentals.helpers');
 const { adjustInventoryStock, generateUniqueBarcode, normalizeBarcodeInput } = require('../../inventory/inventory.helpers');
 const {
   parseSyncBool,
@@ -17,10 +18,191 @@ const {
   resolveSupplierForSync,
   resolveUserId,
   resolveEmployeeForSync,
+  resolveBranchIdForSync,
 } = require('../sync.utils');
+
+async function resolveRentalInventoryIdForSync(tx, candidateId, barcode = null, name = null) {
+  const numId = Number(candidateId);
+  if (numId && !Number.isNaN(numId) && numId > 0) {
+    const byId = await tx.query('SELECT id FROM rental_inventory WHERE id = $1 LIMIT 1', [numId]);
+    if (byId.rows.length) return byId.rows[0].id;
+  }
+  if (barcode && String(barcode).trim()) {
+    const byBarcode = await tx.query('SELECT id FROM rental_inventory WHERE barcode = $1 LIMIT 1', [String(barcode).trim()]);
+    if (byBarcode.rows.length) return byBarcode.rows[0].id;
+  }
+  if (name && String(name).trim()) {
+    const byName = await tx.query('SELECT id FROM rental_inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) AND is_deleted = FALSE LIMIT 1', [String(name).trim()]);
+    if (byName.rows.length) return byName.rows[0].id;
+  }
+  return null;
+}
 
 async function applyRentalOperation(tx, operation, payload) {
     if (operation.entity_type === 'rental') {
+      if (operation.action === 'edit_rental') {
+        const groupUuid = payload.rental_group_uuid || null;
+        const existingRes = groupUuid
+          ? await tx.query('SELECT * FROM rentals WHERE rental_group_uuid = $1 ORDER BY id', [groupUuid])
+          : (payload.offline_uuid
+              ? await tx.query('SELECT * FROM rentals WHERE offline_uuid = $1 ORDER BY id', [payload.offline_uuid])
+              : await tx.query('SELECT * FROM rentals WHERE id = $1 ORDER BY id', [payload.id || operation.entity_id]));
+        if (!existingRes.rows.length) return;
+        const existingRows = existingRes.rows;
+        const primary = existingRows[0];
+        const branchId = Number(payload.branch_id || primary.branch_id || operation.branch_id || 1);
+
+        let sellerId = payload.seller_id !== undefined ? payload.seller_id : primary.seller_id;
+        if (sellerId) {
+          const empCheck = await tx.query('SELECT id FROM employees WHERE id = $1', [sellerId]);
+          if (!empCheck.rows.length) sellerId = primary.seller_id;
+        }
+
+        const desiredItems = Array.isArray(payload.items) && payload.items.length > 0
+          ? payload.items
+          : existingRows.map((r) => ({ rental_inventory_id: r.rental_inventory_id }));
+        const resolvedSlots = [];
+        for (const it of desiredItems) {
+          const resId = it.rental_inventory_id
+            ? await resolveRentalInventoryIdForSync(tx, it.rental_inventory_id, it.rental_inventory_barcode, it.rental_inventory_name)
+            : null;
+          resolvedSlots.push(resId);
+        }
+        if (resolvedSlots.length === 0) resolvedSlots.push(null);
+
+        if (primary.status === 'active') {
+          const oldCounts = new Map();
+          for (const r of existingRows) {
+            if (r.rental_inventory_id) oldCounts.set(Number(r.rental_inventory_id), (oldCounts.get(Number(r.rental_inventory_id)) || 0) + 1);
+          }
+          const newCounts = new Map();
+          for (const iid of resolvedSlots) {
+            if (iid) newCounts.set(Number(iid), (newCounts.get(Number(iid)) || 0) + 1);
+          }
+          for (const iid of new Set([...oldCounts.keys(), ...newCounts.keys()])) {
+            const diff = (oldCounts.get(iid) || 0) - (newCounts.get(iid) || 0);
+            if (diff !== 0) {
+              await tx.query(
+                `UPDATE rental_inventory_branches
+                 SET stock_level = GREATEST(0, COALESCE(stock_level, 0) + $1)
+                 WHERE rental_inventory_id = $2 AND branch_id = $3`,
+                [diff, iid, branchId]
+              );
+            }
+          }
+        }
+
+        const splitsStr = payload.payment_splits
+          ? (typeof payload.payment_splits === 'object' ? JSON.stringify(payload.payment_splits) : payload.payment_splits)
+          : null;
+        const customStr = payload.custom_items
+          ? (typeof payload.custom_items === 'object' ? JSON.stringify(payload.custom_items) : payload.custom_items)
+          : null;
+        const normMethod = normalizePaymentMethod(payload.payment_method || primary.payment_method || 'cash');
+
+        await tx.query(
+          `UPDATE rentals
+           SET rental_inventory_id = $1,
+               pickup_date = COALESCE($2::date, pickup_date),
+               return_date = COALESCE($3::date, return_date),
+               total_price = COALESCE($4, total_price),
+               deposit = COALESCE($5, deposit),
+               paid_amount = COALESCE($6, paid_amount),
+               remaining = COALESCE($7, remaining),
+               daily_fine = COALESCE($8, daily_fine),
+               seller_id = $9,
+               notes = COALESCE($10, notes),
+               national_id = COALESCE($11, national_id),
+               id_card_guarantee = COALESCE($12, id_card_guarantee),
+               payment_method = $13,
+               payment_splits = $14,
+               cash_amount = COALESCE($15, cash_amount),
+               card_amount = COALESCE($16, card_amount),
+               wallet_amount = COALESCE($17, wallet_amount),
+               bank_transfer_amount = COALESCE($18, bank_transfer_amount),
+               customer_credit_amount = COALESCE($19, customer_credit_amount),
+               custom_items = $20,
+               branch_invoice_number = COALESCE($21, branch_invoice_number)
+           WHERE id = $22`,
+          [
+            resolvedSlots[0],
+            payload.pickup_date || null,
+            payload.return_date || null,
+            payload.total_price ?? null,
+            payload.deposit ?? null,
+            payload.paid_amount ?? null,
+            payload.remaining ?? null,
+            payload.daily_fine ?? null,
+            sellerId,
+            payload.notes ?? null,
+            payload.national_id ?? null,
+            payload.id_card_guarantee !== undefined ? Boolean(payload.id_card_guarantee) : null,
+            normMethod,
+            splitsStr,
+            payload.cash_amount ?? null,
+            payload.card_amount ?? null,
+            payload.wallet_amount ?? null,
+            payload.bank_transfer_amount ?? null,
+            payload.customer_credit_amount ?? null,
+            customStr,
+            payload.branch_invoice_number ?? null,
+            primary.id,
+          ]
+        );
+
+        const secondaryExisting = existingRows.slice(1);
+        const secondaryDesired = resolvedSlots.slice(1);
+        for (let i = 0; i < Math.max(secondaryExisting.length, secondaryDesired.length); i += 1) {
+          const ex = secondaryExisting[i];
+          const desiredItemId = secondaryDesired[i];
+          if (ex && desiredItemId !== undefined) {
+            await tx.query(
+              `UPDATE rentals
+               SET rental_inventory_id = $1,
+                   pickup_date = COALESCE($2::date, pickup_date),
+                   return_date = COALESCE($3::date, return_date),
+                   daily_fine = COALESCE($4, daily_fine),
+                   seller_id = $5,
+                   notes = COALESCE($6, notes),
+                   payment_method = $7,
+                   branch_invoice_number = COALESCE($8, branch_invoice_number)
+               WHERE id = $9`,
+              [desiredItemId, payload.pickup_date || null, payload.return_date || null, payload.daily_fine ?? null, sellerId, payload.notes ?? null, normMethod, payload.branch_invoice_number ?? null, ex.id]
+            );
+          } else if (ex && desiredItemId === undefined) {
+            await tx.query('DELETE FROM rentals WHERE id = $1', [ex.id]);
+          } else if (!ex && desiredItemId !== undefined) {
+            await tx.query(
+              `INSERT INTO rentals (
+                 customer_id, rental_inventory_id, branch_id, branch_invoice_number, pickup_date, return_date,
+                 total_price, national_id, deposit, remaining, paid_amount, id_card_guarantee, notes, status,
+                 daily_fine, seller_id, payment_method, rental_group_uuid, offline_uuid, booking_date
+               ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, 0, 0, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+              [
+                primary.customer_id,
+                desiredItemId,
+                branchId,
+                payload.branch_invoice_number || primary.branch_invoice_number || null,
+                payload.pickup_date || primary.pickup_date,
+                payload.return_date || primary.return_date,
+                payload.national_id ?? primary.national_id,
+                payload.id_card_guarantee !== undefined ? Boolean(payload.id_card_guarantee) : Boolean(primary.id_card_guarantee),
+                payload.notes ?? primary.notes,
+                primary.status,
+                payload.daily_fine ?? primary.daily_fine ?? 0,
+                sellerId,
+                normMethod,
+                primary.rental_group_uuid || groupUuid,
+                newUuid(),
+                primary.booking_date,
+              ]
+            );
+          }
+        }
+        await recalculateCustomerTotalSpent(tx, primary.customer_id);
+        return;
+      }
+
       if (operation.action === 'add_items') {
         const rentalId = payload.id || operation.entity_id;
         const exists = payload.offline_uuid
@@ -211,7 +393,7 @@ async function applyRentalOperation(tx, operation, payload) {
       }
       const exists = await tx.query('SELECT id FROM rentals WHERE offline_uuid = $1', [payload.offline_uuid]);
       if (exists.rows.length) return;
-      const branchId = payload.rental?.branch_id || operation.branch_id || 1;
+      const branchId = await resolveBranchIdForSync(tx, payload.rental?.branch_id, operation.branch_id || 1);
       const customer = payload.customer || {};
       let customerId;
       if (customer.phone) {
@@ -252,25 +434,53 @@ async function applyRentalOperation(tx, operation, payload) {
         ? (typeof payload.rental.custom_items === 'object' ? JSON.stringify(payload.rental.custom_items) : payload.rental.custom_items)
         : null;
       const normRentalMethod = normalizePaymentMethod(payload.rental?.payment_method || 'cash');
+      const resolvedRentalInvId = payload.rental?.rental_inventory_id
+        ? await resolveRentalInventoryIdForSync(
+            tx,
+            payload.rental.rental_inventory_id,
+            payload.rental?.rental_inventory_barcode,
+            payload.rental?.rental_inventory_name
+          )
+        : null;
+
+      let branchInvoiceNumber = Number(payload.rental?.branch_invoice_number);
+      const groupUuidVal = payload.rental?.rental_group_uuid || payload.rental_group_uuid || null;
+      if (!Number.isInteger(branchInvoiceNumber) || branchInvoiceNumber <= 0) {
+        if (groupUuidVal) {
+          const siblingRes = await tx.query(
+            'SELECT branch_invoice_number FROM rentals WHERE rental_group_uuid = $1 AND branch_invoice_number IS NOT NULL LIMIT 1',
+            [groupUuidVal]
+          );
+          if (siblingRes.rows.length) {
+            branchInvoiceNumber = Number(siblingRes.rows[0].branch_invoice_number);
+          }
+        }
+        if (!Number.isInteger(branchInvoiceNumber) || branchInvoiceNumber <= 0) {
+          branchInvoiceNumber = await allocateNextRentalBranchInvoiceNumber(tx, branchId);
+        }
+      }
 
       await tx.query(
-        `INSERT INTO rentals (customer_id, rental_inventory_id, branch_id, pickup_date, return_date, total_price, national_id, deposit, remaining, id_card_guarantee, notes, status, daily_fine, seller_id, payment_method, rental_group_uuid, offline_uuid, paid_amount, cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits, custom_items, booking_date)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'booked', $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, COALESCE($24::date, CURRENT_DATE))`,
+        `INSERT INTO rentals (customer_id, rental_inventory_id, branch_id, branch_invoice_number, pickup_date, return_date, total_price, national_id, deposit, remaining, id_card_guarantee, notes, status, daily_fine, seller_id, payment_method, rental_group_uuid, offline_uuid, paid_amount, cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, wallet_overpayment_amount, payment_splits, custom_items, booking_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'booked', $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, COALESCE($27::date, CURRENT_DATE))`,
         [
-          customerId, payload.rental?.rental_inventory_id, branchId, payload.rental?.pickup_date, payload.rental?.return_date,
+          customerId, resolvedRentalInvId, branchId, branchInvoiceNumber, payload.rental?.pickup_date, payload.rental?.return_date,
           payload.rental?.total_price || 0, payload.rental?.national_id || null, payload.rental?.deposit || 0, payload.rental?.remaining || 0,
           !!payload.rental?.id_card_guarantee, payload.rental?.notes || null, payload.rental?.daily_fine || 0, sellerId, normRentalMethod,
-          payload.rental?.rental_group_uuid || payload.rental_group_uuid || null, payload.offline_uuid,
+          groupUuidVal, payload.offline_uuid,
           Number(payload.rental?.paid_amount || 0),
           Number(payload.rental?.cash_amount || 0),
           Number(payload.rental?.card_amount || 0),
           Number(payload.rental?.wallet_amount || 0),
           Number(payload.rental?.bank_transfer_amount || 0),
+          Number(payload.rental?.customer_credit_amount || 0),
+          Number(payload.rental?.wallet_overpayment_amount || 0),
           rentalSplits,
           rentalCustomItems,
           payload.rental?.booking_date || null,
         ]
       );
+      await recalculateCustomerTotalSpent(tx, customerId);
       return;
     }
 

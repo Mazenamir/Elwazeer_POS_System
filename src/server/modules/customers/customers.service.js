@@ -50,7 +50,22 @@ async function listCustomers(req, user) {
     const total = db.sqlite.prepare(`SELECT COUNT(*) as count FROM customers c ${whereClause}`).get(...params).count;
 
     const dataStmt = db.sqlite.prepare(`
-      SELECT c.*, b.name as branch_name
+      SELECT c.*, b.name as branch_name,
+             COALESCE((
+               SELECT COUNT(DISTINCT COALESCE(r.rental_group_uuid, CAST(r.id AS TEXT)))
+               FROM rentals r
+               WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled'
+             ), 0) as rentals_count,
+             COALESCE((
+               SELECT SUM(COALESCE(r.total_price, 0) + COALESCE(r.fine_amount, 0))
+               FROM rentals r
+               WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled' AND r.sale_order_id IS NULL
+             ), 0) as rental_total,
+             COALESCE((
+               SELECT SUM(COALESCE(r.remaining, 0))
+               FROM rentals r
+               WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled'
+             ), 0) as rental_remaining
       FROM customers c
       LEFT JOIN branches b ON c.branch_id = b.id
       ${whereClause}
@@ -64,7 +79,22 @@ async function listCustomers(req, user) {
   }
 
   let query = `
-    SELECT c.*, b.name as branch_name 
+    SELECT c.*, b.name as branch_name,
+           COALESCE((
+             SELECT COUNT(DISTINCT COALESCE(r.rental_group_uuid::text, r.id::text))::int
+             FROM rentals r
+             WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled'
+           ), 0) as rentals_count,
+           COALESCE((
+             SELECT SUM(COALESCE(r.total_price, 0) + COALESCE(r.fine_amount, 0))
+             FROM rentals r
+             WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled' AND r.sale_order_id IS NULL
+           ), 0) as rental_total,
+           COALESCE((
+             SELECT SUM(COALESCE(r.remaining, 0))
+             FROM rentals r
+             WHERE r.customer_id = c.id AND COALESCE(r.status, 'booked') != 'cancelled'
+           ), 0) as rental_remaining
     FROM customers c
     LEFT JOIN branches b ON c.branch_id = b.id
   `;
@@ -340,7 +370,7 @@ async function getCustomerHistory(id, user, requestedLimit = 200) {
         WHERE oi.order_id = ?
       `).all(ord.id);
     }
-    const rentals = db.sqlite.prepare(`
+    const rawRentals = db.sqlite.prepare(`
       SELECT r.*,
              COALESCE(ri.name, 'قطعة تأجير') as inventory_name,
              COALESCE(ri.name, 'قطعة تأجير') as product_name,
@@ -350,8 +380,31 @@ async function getCustomerHistory(id, user, requestedLimit = 200) {
       FROM rentals r
       LEFT JOIN rental_inventory ri ON r.rental_inventory_id = ri.id
       WHERE r.customer_id = ?
-      ORDER BY r.booking_date DESC LIMIT ?
-    `).all(id, historyLimit);
+      ORDER BY r.booking_date DESC, r.id ASC
+    `).all(id);
+    const rentalGroupMap = new Map();
+    for (const row of rawRentals) {
+      const gKey = row.rental_group_uuid || `single_${row.id}`;
+      if (!rentalGroupMap.has(gKey)) {
+        rentalGroupMap.set(gKey, {
+          ...row,
+          branch_invoice_number: row.branch_invoice_number || row.id,
+          item_names: row.inventory_name ? [row.inventory_name] : [],
+        });
+      } else {
+        const grp = rentalGroupMap.get(gKey);
+        grp.total_price = Number(grp.total_price || 0) + Number(row.total_price || 0);
+        grp.deposit = Number(grp.deposit || 0) + Number(row.deposit || 0);
+        grp.paid_amount = Number(grp.paid_amount || 0) + Number(row.paid_amount || 0);
+        grp.remaining = Number(grp.remaining || 0) + Number(row.remaining || 0);
+        grp.fine_amount = Number(grp.fine_amount || 0) + Number(row.fine_amount || 0);
+        if (row.inventory_name) grp.item_names.push(row.inventory_name);
+      }
+    }
+    const rentals = Array.from(rentalGroupMap.values()).slice(0, historyLimit).map((grp) => {
+      const joined = grp.item_names.filter(Boolean).join(' + ') || 'قطعة تأجير';
+      return { ...grp, inventory_name: joined, product_name: joined };
+    });
     const alterations = db.sqlite.prepare('SELECT * FROM alterations WHERE customer_id = ? ORDER BY id DESC LIMIT ?').all(id, historyLimit);
     const returns = db.sqlite.prepare(`
       SELECT ret.* FROM returns ret
@@ -402,20 +455,34 @@ async function getCustomerHistory(id, user, requestedLimit = 200) {
   `, [id, historyLimit]);
 
   const rentalsRes = await db.query(`
-    SELECT r.*, 
-           COALESCE(ri.name, i.name) as product_name,
-           COALESCE(ri.category, i.category) as product_category,
-           COALESCE(ri.barcode, i.barcode) as product_barcode,
-           COALESCE(ri.color, i.color) as product_color,
-           COALESCE(ri.size_cut, i.size_cut) as product_size,
-           e.name as seller_name, b.name as branch_name
+    SELECT
+      MIN(r.id) as id,
+      COALESCE(MIN(r.branch_invoice_number), MIN(r.id)) as branch_invoice_number,
+      MIN(r.rental_group_uuid::text) as rental_group_uuid,
+      MIN(r.booking_date::text) as booking_date,
+      MIN(r.pickup_date::text) as pickup_date,
+      MIN(r.return_date::text) as return_date,
+      MAX(r.actual_return_date::text) as actual_return_date,
+      MIN(r.status) as status,
+      SUM(COALESCE(r.total_price, 0)) as total_price,
+      SUM(COALESCE(r.deposit, 0)) as deposit,
+      SUM(COALESCE(r.paid_amount, 0)) as paid_amount,
+      SUM(COALESCE(r.remaining, 0)) as remaining,
+      SUM(COALESCE(r.fine_amount, 0)) as fine_amount,
+      MIN(r.payment_method) as payment_method,
+      COALESCE(STRING_AGG(COALESCE(ri.name, i.name), ' + ' ORDER BY r.id), 'قطعة تأجير') as inventory_name,
+      COALESCE(STRING_AGG(COALESCE(ri.name, i.name), ' + ' ORDER BY r.id), 'قطعة تأجير') as product_name,
+      MIN(COALESCE(ri.category, i.category)) as product_category,
+      MIN(e.name) as seller_name,
+      MIN(b.name) as branch_name
     FROM rentals r
     LEFT JOIN inventory i ON r.inventory_id = i.id
     LEFT JOIN rental_inventory ri ON r.rental_inventory_id = ri.id
     LEFT JOIN employees e ON r.seller_id = e.id
     LEFT JOIN branches b ON r.branch_id = b.id
     WHERE r.customer_id = $1
-    ORDER BY r.booking_date DESC, r.id DESC
+    GROUP BY COALESCE(r.rental_group_uuid::text, r.id::text)
+    ORDER BY MIN(r.booking_date) DESC, MIN(r.id) DESC
     LIMIT $2
   `, [id, historyLimit]);
 
@@ -691,7 +758,7 @@ async function topUpCustomerWallet(id, payload, user) {
         notes,
       });
     })();
-    queueSyncOperation('customer_wallet_transaction', 'create', createdTx.id, createdTx, branchId);
+    await queueSyncOperation(null, null, 'customer_wallet_transaction', 'create', createdTx.id, branchId, createdTx);
     return { success: true, wallet_balance: createdTx.balance_after, transaction: createdTx };
   }
 
@@ -737,7 +804,7 @@ async function adjustCustomerWallet(id, payload, user) {
         notes,
       });
     })();
-    queueSyncOperation('customer_wallet_transaction', 'create', createdTx.id, createdTx, branchId);
+    await queueSyncOperation(null, null, 'customer_wallet_transaction', 'create', createdTx.id, branchId, createdTx);
     return { success: true, wallet_balance: createdTx.balance_after, transaction: createdTx };
   }
 

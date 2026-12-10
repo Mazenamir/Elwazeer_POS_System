@@ -503,6 +503,28 @@ async function resolveCustomerId(tx, customerId, customerUuid, customerPhone, cu
   return null;
 }
 
+async function resolveBranchIdForSync(tx, candidateBranchId, fallbackBranchId = 1) {
+  const candidates = [
+    toPositiveIntOrNull(candidateBranchId),
+    toPositiveIntOrNull(fallbackBranchId),
+    1,
+  ].filter((v, idx, arr) => v !== null && arr.indexOf(v) === idx);
+
+  for (const bId of candidates) {
+    try {
+      const check = await tx.query('SELECT id FROM branches WHERE id = $1 LIMIT 1', [bId]);
+      if (check.rows && check.rows.length > 0) return Number(check.rows[0].id);
+    } catch {}
+  }
+
+  try {
+    const firstBranch = await tx.query('SELECT id FROM branches ORDER BY id ASC LIMIT 1');
+    if (firstBranch.rows && firstBranch.rows.length > 0) return Number(firstBranch.rows[0].id);
+  } catch {}
+
+  return toPositiveIntOrNull(fallbackBranchId) || toPositiveIntOrNull(candidateBranchId) || 1;
+}
+
 module.exports = {
   parseSyncBool,
   toPositiveIntOrNull,
@@ -522,4 +544,5 @@ module.exports = {
   resolveUserId,
   resolveEmployeeForSync,
   resolveCustomerId,
+  resolveBranchIdForSync,
 };

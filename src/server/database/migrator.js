@@ -736,6 +736,93 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   try { sqlite.exec("ALTER TABLE rentals ADD COLUMN prepared_at TEXT"); } catch {}
   try { sqlite.exec("ALTER TABLE rentals ADD COLUMN prepared_by INTEGER"); } catch {}
   try { sqlite.exec("ALTER TABLE rentals ADD COLUMN prep_notes TEXT"); } catch {}
+  try { sqlite.exec("ALTER TABLE rentals ADD COLUMN branch_invoice_number INTEGER"); } catch {}
+  try { sqlite.exec("CREATE INDEX IF NOT EXISTS idx_rentals_branch_invoice_number ON rentals(branch_id, branch_invoice_number)"); } catch {}
+
+  // Backfill branch_invoice_number in SQLite for rentals missing it
+  try {
+    const missingRentals = sqlite.prepare(`
+      SELECT COALESCE(branch_id, 1) AS b_id, COALESCE(rental_group_uuid, CAST(id AS TEXT)) AS grp_key, MIN(id) AS min_id
+      FROM rentals
+      WHERE branch_invoice_number IS NULL
+      GROUP BY COALESCE(branch_id, 1), COALESCE(rental_group_uuid, CAST(id AS TEXT))
+      ORDER BY b_id ASC, min_id ASC
+    `).all();
+    if (missingRentals.length > 0) {
+      const maxRows = sqlite.prepare(`
+        SELECT COALESCE(branch_id, 1) AS b_id, COALESCE(MAX(branch_invoice_number), 0) AS max_no
+        FROM rentals
+        GROUP BY COALESCE(branch_id, 1)
+      `).all();
+      const maxByBranch = new Map(maxRows.map((r) => [Number(r.b_id), Number(r.max_no || 0)]));
+      const updStmt = sqlite.prepare(`
+        UPDATE rentals
+        SET branch_invoice_number = ?
+        WHERE branch_invoice_number IS NULL
+          AND COALESCE(branch_id, 1) = ?
+          AND COALESCE(rental_group_uuid, CAST(id AS TEXT)) = ?
+      `);
+      for (const row of missingRentals) {
+        const bId = Number(row.b_id);
+        const nextNo = (maxByBranch.get(bId) || 0) + 1;
+        maxByBranch.set(bId, nextNo);
+        updStmt.run(nextNo, bId, row.grp_key);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not backfill rentals.branch_invoice_number in SQLite:', err.message);
+  }
+
+  // Employee branch transfer history table in SQLite
+  try {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS employee_branch_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id INTEGER NOT NULL,
+        from_branch_id INTEGER,
+        to_branch_id INTEGER NOT NULL,
+        effective_date TEXT NOT NULL DEFAULT CURRENT_DATE,
+        notes TEXT,
+        transferred_by INTEGER,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_emp_branch_transfers_emp_date ON employee_branch_transfers(employee_id, effective_date DESC);
+    `);
+  } catch (err) {
+    console.warn('Could not create employee_branch_transfers table in SQLite:', err.message);
+  }
+
+  // Backfill customers.total_spent in SQLite to include non-cancelled rentals not converted to sales
+  try {
+    sqlite.exec(`
+      UPDATE customers
+      SET total_spent = MAX(
+        COALESCE(total_spent, 0),
+        COALESCE((
+          SELECT SUM(COALESCE(o.total_amount, 0))
+          FROM orders o
+          WHERE o.customer_id = customers.id
+            AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned')
+        ), 0)
+        +
+        COALESCE((
+          SELECT SUM(COALESCE(r.total_price, 0) + COALESCE(r.fine_amount, 0))
+          FROM rentals r
+          WHERE r.customer_id = customers.id
+            AND COALESCE(r.status, 'booked') != 'cancelled'
+            AND r.sale_order_id IS NULL
+        ), 0)
+      )
+      WHERE EXISTS (
+        SELECT 1 FROM rentals r
+        WHERE r.customer_id = customers.id
+          AND COALESCE(r.status, 'booked') != 'cancelled'
+          AND r.sale_order_id IS NULL
+      );
+    `);
+  } catch (err) {
+    console.warn('Could not backfill customers.total_spent in SQLite:', err.message);
+  }
 
   try { sqlite.exec("ALTER TABLE branches ADD COLUMN cashier_footer TEXT"); } catch {}
   try { sqlite.exec("ALTER TABLE branches ADD COLUMN rental_footer TEXT"); } catch {}
