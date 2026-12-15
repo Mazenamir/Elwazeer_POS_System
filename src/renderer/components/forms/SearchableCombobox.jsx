@@ -222,7 +222,7 @@ export function SearchableCombobox({
                     role="option"
                     aria-selected={isSelected}
                   >
-                    <span className="truncate">{opt.label}</span>
+                    <span className="text-right whitespace-normal leading-relaxed break-words">{opt.label}</span>
                     {isSelected && <Check className="w-4 h-4 text-indigo-600 shrink-0 ml-1" />}
                   </button>
                 );

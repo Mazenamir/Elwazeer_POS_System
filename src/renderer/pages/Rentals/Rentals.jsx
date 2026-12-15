@@ -94,6 +94,17 @@ export function Rentals() {
   const [editingRental, setEditingRental] = useState(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editAddItemId, setEditAddItemId] = useState('');
+  const [editAddModelName, setEditAddModelName] = useState('');
+  const [editAddColorFilter, setEditAddColorFilter] = useState('');
+  const [editAddSizeFilter, setEditAddSizeFilter] = useState('');
+  const [editReplacingItemIdx, setEditReplacingItemIdx] = useState(null);
+  const [editReplaceItemId, setEditReplaceItemId] = useState('');
+  const [editReplaceModelName, setEditReplaceModelName] = useState('');
+  const [editReplaceColorFilter, setEditReplaceColorFilter] = useState('');
+  const [editReplaceSizeFilter, setEditReplaceSizeFilter] = useState('');
+  const [editInitialSnapshot, setEditInitialSnapshot] = useState('');
+  const [editNewCustomName, setEditNewCustomName] = useState('');
+  const [editNewCustomPrice, setEditNewCustomPrice] = useState('');
   const [editForm, setEditForm] = useState({
     customer_name: '',
     customer_phone: '',
@@ -104,8 +115,16 @@ export function Rentals() {
     insurance_deposit: '',
     deposit_amount: '',
     deposit_payment_method: 'cash',
+    deposit_splits: [
+      { method: 'cash', amount: '' },
+      { method: 'bank_transfer', amount: '' },
+    ],
     pickup_paid_amount: '0',
     pickup_payment_method: 'cash',
+    pickup_splits: [
+      { method: 'cash', amount: '' },
+      { method: 'bank_transfer', amount: '' },
+    ],
     seller_id: '',
     notes: '',
     id_card_guarantee: false,
@@ -1267,29 +1286,58 @@ export function Rentals() {
     }
   };
 
-  // Open Sale Conversion Modal
-  const openSaleConversionModal = (rental) => {
+  // Open Sale Conversion Modal (supports pre-selecting a specific piece via options)
+  const openSaleConversionModal = (rental, options = {}) => {
     const rawItems = Array.isArray(rental.items) ? rental.items : [];
     const invIds = rawItems
       .filter((it) => it && !it.is_custom && (it.rental_id || it.id))
       .map((it) => Number(it.rental_id || it.id))
       .filter((n) => Number.isFinite(n) && n > 0);
+    const effectiveInvIds = invIds.length > 0 ? invIds : [Number(rental.id)];
     const customList = Array.isArray(rental.custom_items)
       ? rental.custom_items
       : rawItems.filter((it) => it && it.is_custom);
     const customIdxs = customList.map((_, idx) => idx);
 
-    const initPrice = rental.total_price ? Number(rental.total_price) * 2 : 500;
+    let selectedInvIds = effectiveInvIds;
+    let selectedCustomIdxs = customIdxs;
+    if (options.onlyRentalId) {
+      selectedInvIds = [Number(options.onlyRentalId)];
+      selectedCustomIdxs = [];
+    } else if (options.onlyCustomIndex !== undefined && options.onlyCustomIndex !== null) {
+      selectedInvIds = [];
+      selectedCustomIdxs = [Number(options.onlyCustomIndex)];
+    }
+
+    const totalSelectable = effectiveInvIds.length + customIdxs.length;
+    const selectedCount = selectedInvIds.length + selectedCustomIdxs.length;
+    const isPartialInit = selectedCount > 0 && selectedCount < totalSelectable;
+
+    let initPrice = rental.total_price ? Number(rental.total_price) * 2 : 500;
+    if (isPartialInit) {
+      if (options.onlyCustomIndex !== undefined && options.onlyCustomIndex !== null) {
+        const cItem = customList[Number(options.onlyCustomIndex)];
+        const cPrice = Number(cItem?.price || 0);
+        initPrice = cPrice > 0 ? cPrice : 100;
+      } else if (rental.total_price && totalSelectable > 0) {
+        initPrice = Math.max(100, Math.round((Number(rental.total_price) * 2) / totalSelectable));
+      }
+    }
+
     const alreadyPaid = Math.max(0, Number(rental.paid_amount ?? rental.deposit ?? 0));
-    const initDeduct = Math.min(initPrice, alreadyPaid);
+    const initDeduct = isPartialInit ? 0 : Math.min(initPrice, alreadyPaid);
+    const remCount = Math.max(0, totalSelectable - selectedCount);
+    const initRemTotal = isPartialInit && totalSelectable > 0
+      ? Math.max(0, Math.round(Number(rental.total_price || 0) * (remCount / totalSelectable)))
+      : Math.max(0, Number(rental.total_price || 0));
 
     setSelectedRentalForSale(rental);
-    setSaleSelectedRentalIds(invIds.length > 0 ? invIds : [Number(rental.id)]);
-    setSaleSelectedCustomIndices(customIdxs);
+    setSaleSelectedRentalIds(selectedInvIds);
+    setSaleSelectedCustomIndices(selectedCustomIdxs);
     setSalePrice(String(initPrice));
     setSaleDeductPaid(String(initDeduct));
     setSaleDeductManualOverride(false);
-    setSaleRemainingRentalTotal(String(Math.max(0, Number(rental.total_price || 0))));
+    setSaleRemainingRentalTotal(String(initRemTotal));
     const prefMethod = rental.payment_method && rental.payment_method !== 'split' ? rental.payment_method : 'cash';
     setSalePaymentMethod(prefMethod);
     setSaleIsSplitPayment(false);
@@ -1437,18 +1485,115 @@ export function Rentals() {
     }
   };
 
+  const editInventoryByModel = useMemo(() => {
+    const groups = new Map();
+    for (const inv of rentalInventory) {
+      const key = String(inv.name || '').trim();
+      if (!key) continue;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          name: key,
+          variants: [],
+          colors: new Set(),
+          sizes: new Set(),
+          totalStock: 0,
+        });
+      }
+      const g = groups.get(key);
+      g.variants.push(inv);
+      if (inv.color && String(inv.color).trim()) g.colors.add(String(inv.color).trim());
+      if (inv.size_cut && String(inv.size_cut).trim()) g.sizes.add(String(inv.size_cut).trim());
+      g.totalStock += Math.max(0, Number(inv.stock_level ?? 0));
+    }
+    return groups;
+  }, [rentalInventory]);
+
+  const editModelOptions = useMemo(() => {
+    return Array.from(editInventoryByModel.values())
+      .sort((a, b) => a.name.localeCompare(b.name, 'ar'))
+      .map((g) => {
+        const parts = [];
+        if (g.colors.size > 0) parts.push(`${g.colors.size} لون`);
+        if (g.sizes.size > 0) parts.push(`${g.sizes.size} مقاس`);
+        parts.push(`إجمالي متاح: ${g.totalStock}`);
+        return {
+          value: g.name,
+          label: `${g.name} (${parts.join(' • ')})`,
+        };
+      });
+  }, [editInventoryByModel]);
+
+  const getModelVariantDetails = useCallback((modelName, selectedColor) => {
+    const group = editInventoryByModel.get(String(modelName || '').trim());
+    if (!group) return { variants: [], colors: [], sizeVariants: [] };
+    const variants = group.variants;
+
+    const colorMap = new Map();
+    for (const v of variants) {
+      const c = String(v.color || '').trim() || 'بدون لون';
+      const prev = colorMap.get(c) || { color: c, rawColor: String(v.color || '').trim(), stock: 0, count: 0 };
+      prev.stock += Math.max(0, Number(v.stock_level ?? 0));
+      prev.count += 1;
+      colorMap.set(c, prev);
+    }
+    const colors = Array.from(colorMap.values());
+
+    const matchingByColor = selectedColor
+      ? variants.filter((v) => (String(v.color || '').trim() || 'بدون لون') === selectedColor)
+      : variants;
+
+    const sizeVariants = [...matchingByColor].sort((a, b) =>
+      String(a.size_cut || '').localeCompare(String(b.size_cut || ''), 'ar', { numeric: true })
+    );
+
+    return { variants, colors, sizeVariants };
+  }, [editInventoryByModel]);
+
+  const hasUnsavedEditChanges = useMemo(() => {
+    if (!editInitialSnapshot) return false;
+    return JSON.stringify(editForm) !== editInitialSnapshot;
+  }, [editForm, editInitialSnapshot]);
+
+  const handleConvertSingleItemFromEdit = ({ rentalId = null, customIndex = null }) => {
+    if (!editingRental) return;
+    if (hasUnsavedEditChanges) {
+      toast.warning('يرجى حفظ تعديلات الفاتورة أولاً قبل تحويل قطعة للبيع');
+      return;
+    }
+    if (customIndex === null && (!rentalId || Number(rentalId) <= 0)) {
+      toast.warning('يرجى حفظ الفاتورة أولاً قبل تحويل هذه القطعة الجديدة للبيع');
+      return;
+    }
+    setShowEditModal(false);
+    openSaleConversionModal(editingRental, {
+      ...(rentalId ? { onlyRentalId: Number(rentalId) } : {}),
+      ...(customIndex !== null ? { onlyCustomIndex: Number(customIndex) } : {}),
+    });
+  };
+
   const loadRentalIntoEditModal = (rental, approvedPwd = '') => {
     setEditingRental(rental);
     setVerifiedEditPassword(approvedPwd);
     const invItems = (Array.isArray(rental.items) ? rental.items : [])
       .filter((it) => !it.is_custom && (it.rental_inventory_id || it.id))
       .map((it) => ({
+        rental_id: Number(it.rental_id || it.id || 0) || null,
         rental_inventory_id: Number(it.rental_inventory_id || it.id),
         name: it.name || it.product_name || 'قطعة تأجير',
         color: it.color || '',
         size: it.size || it.size_cut || '',
         barcode: it.barcode || '',
       }));
+    if (invItems.length === 0 && rental.rental_inventory_id) {
+      invItems.push({
+        rental_id: Number(rental.id),
+        rental_inventory_id: Number(rental.rental_inventory_id),
+        name: rental.inventory_name || 'قطعة تأجير',
+        color: rental.inventory_color || '',
+        size: rental.inventory_size || '',
+        barcode: rental.inventory_barcode || '',
+      });
+    }
     let custItems = [];
     if (Array.isArray(rental.custom_items)) {
       custItems = rental.custom_items;
@@ -1462,20 +1607,56 @@ export function Rentals() {
       ? Number(rental.initial_booking_paid)
       : Math.max(0, totalPaidNum - pickupPaidNum);
 
-    // Derive initial deposit method
-    let depMethod = rental.payment_method || 'cash';
-    if (depMethod === 'split') {
-      const cashRem = Math.max(0, Number(rental.cash_amount || 0) - (rental.pickup_payment_method === 'cash' ? pickupPaidNum : 0));
-      const bankRem = Math.max(0, Number(rental.bank_transfer_amount || 0) - (rental.pickup_payment_method === 'bank_transfer' ? pickupPaidNum : 0));
-      const cardRem = Math.max(0, Number(rental.card_amount || 0) - (rental.pickup_payment_method === 'card' ? pickupPaidNum : 0));
-      const walRem = Math.max(0, Number(rental.wallet_amount || 0) - (rental.pickup_payment_method === 'wallet' ? pickupPaidNum : 0));
-      if (bankRem > 0 && cashRem <= 0) depMethod = 'bank_transfer';
-      else if (cardRem > 0 && cashRem <= 0) depMethod = 'card';
-      else if (walRem > 0 && cashRem <= 0) depMethod = 'wallet';
-      else depMethod = 'cash';
+    // Derive initial deposit method & splits (subtracting settlement payments per channel)
+    const settPmts = Array.isArray(rental.settlement_payments) ? rental.settlement_payments : [];
+    const settByMethod = { cash: 0, bank_transfer: 0, card: 0, wallet: 0 };
+    for (const sp of settPmts) {
+      const m = String(sp.payment_method || 'cash').toLowerCase();
+      const amt = Number(sp.amount || 0);
+      if (m === 'card' || m === 'visa') settByMethod.card += amt;
+      else if (m === 'bank_transfer' || m === 'instapay') settByMethod.bank_transfer += amt;
+      else if (m === 'wallet') settByMethod.wallet += amt;
+      else settByMethod.cash += amt;
     }
 
-    setEditForm({
+    let depMethod = rental.payment_method || 'cash';
+    let depSplits = [
+      { method: 'cash', amount: initialPaidNum > 0 ? String(initialPaidNum) : '' },
+      { method: 'bank_transfer', amount: '' },
+    ];
+    if (depMethod === 'split') {
+      const cashRem = Math.max(0, Number((Number(rental.cash_amount || 0) - settByMethod.cash).toFixed(2)));
+      const bankRem = Math.max(0, Number((Number(rental.bank_transfer_amount || 0) - settByMethod.bank_transfer).toFixed(2)));
+      const cardRem = Math.max(0, Number((Number(rental.card_amount || 0) - settByMethod.card).toFixed(2)));
+      const walRem = Math.max(0, Number((Number(rental.wallet_amount || 0) - settByMethod.wallet).toFixed(2)));
+      const nonZeroDep = [
+        ...(cashRem > 0 ? [{ method: 'cash', amount: String(cashRem) }] : []),
+        ...(bankRem > 0 ? [{ method: 'bank_transfer', amount: String(bankRem) }] : []),
+        ...(cardRem > 0 ? [{ method: 'card', amount: String(cardRem) }] : []),
+        ...(walRem > 0 ? [{ method: 'wallet', amount: String(walRem) }] : []),
+      ];
+      if (nonZeroDep.length > 1) {
+        depMethod = 'split';
+        depSplits = nonZeroDep;
+      } else if (nonZeroDep.length === 1) {
+        depMethod = nonZeroDep[0].method;
+      } else {
+        depMethod = 'cash';
+      }
+    }
+
+    const pickMethod = rental.pickup_payment_method || 'cash';
+    const pickSplits = settPmts.length > 1
+      ? settPmts.map((sp) => ({
+          method: sp.payment_method === 'visa' ? 'card' : (sp.payment_method === 'instapay' ? 'bank_transfer' : (sp.payment_method || 'cash')),
+          amount: String(Number(sp.amount || 0)),
+        }))
+      : [
+          { method: 'cash', amount: pickupPaidNum > 0 ? String(pickupPaidNum) : '' },
+          { method: 'bank_transfer', amount: '' },
+        ];
+
+    const nextEditForm = {
       customer_name: rental.customer_name || '',
       customer_phone: rental.customer_phone || '',
       national_id: rental.national_id || '',
@@ -1485,15 +1666,29 @@ export function Rentals() {
       insurance_deposit: String(rental.deposit ?? ''),
       deposit_amount: String(initialPaidNum),
       deposit_payment_method: depMethod,
+      deposit_splits: depSplits,
       pickup_paid_amount: String(pickupPaidNum),
-      pickup_payment_method: rental.pickup_payment_method && rental.pickup_payment_method !== 'split' ? rental.pickup_payment_method : 'cash',
+      pickup_payment_method: pickMethod,
+      pickup_splits: pickSplits,
       seller_id: rental.seller_id ? String(rental.seller_id) : '',
       notes: rental.notes || '',
       id_card_guarantee: Boolean(rental.id_card_guarantee),
       items: invItems,
       custom_items: Array.isArray(custItems) ? custItems : [],
-    });
+    };
+    setEditForm(nextEditForm);
+    setEditInitialSnapshot(JSON.stringify(nextEditForm));
     setEditAddItemId('');
+    setEditAddModelName('');
+    setEditAddColorFilter('');
+    setEditAddSizeFilter('');
+    setEditReplacingItemIdx(null);
+    setEditReplaceItemId('');
+    setEditReplaceModelName('');
+    setEditReplaceColorFilter('');
+    setEditReplaceSizeFilter('');
+    setEditNewCustomName('');
+    setEditNewCustomPrice('');
     setShowEditModal(true);
   };
 
@@ -1544,11 +1739,36 @@ export function Rentals() {
       toast.error('لا يمكن حفظ فاتورة بدون قطع؛ استخدم إلغاء الحجز بدلاً من ذلك');
       return;
     }
+    const totalNum = Math.max(0, Number(editForm.total_price || 0));
+    const depPaidNum = Math.max(0, Number(editForm.deposit_amount || 0));
+    const pickupPaidNum = Math.max(0, Number(editForm.pickup_paid_amount || 0));
+
+    let cleanDepositSplits = null;
+    if (editForm.deposit_payment_method === 'split' && depPaidNum > 0) {
+      cleanDepositSplits = (editForm.deposit_splits || [])
+        .map((s) => ({ method: s.method || 'cash', amount: Number(s.amount || 0) }))
+        .filter((s) => Number.isFinite(s.amount) && s.amount > 0);
+      const depSum = Number(cleanDepositSplits.reduce((sum, s) => sum + s.amount, 0).toFixed(2));
+      if (cleanDepositSplits.length === 0 || Math.abs(depSum - depPaidNum) > 0.05) {
+        toast.warning(`مجموع تقسيم العربون (${depSum.toLocaleString()} ج.م) يجب أن يساوي قيمة العربون (${depPaidNum.toLocaleString()} ج.م)`);
+        return;
+      }
+    }
+
+    let cleanPickupSplits = null;
+    if (editForm.pickup_payment_method === 'split' && pickupPaidNum > 0) {
+      cleanPickupSplits = (editForm.pickup_splits || [])
+        .map((s) => ({ method: s.method || 'cash', amount: Number(s.amount || 0) }))
+        .filter((s) => Number.isFinite(s.amount) && s.amount > 0);
+      const pickSum = Number(cleanPickupSplits.reduce((sum, s) => sum + s.amount, 0).toFixed(2));
+      if (cleanPickupSplits.length === 0 || Math.abs(pickSum - pickupPaidNum) > 0.05) {
+        toast.warning(`مجموع تقسيم دفعة الاستلام (${pickSum.toLocaleString()} ج.م) يجب أن يساوي قيمة دفعة الاستلام (${pickupPaidNum.toLocaleString()} ج.م)`);
+        return;
+      }
+    }
+
     try {
       setEditSubmitting(true);
-      const totalNum = Math.max(0, Number(editForm.total_price || 0));
-      const depPaidNum = Math.max(0, Number(editForm.deposit_amount || 0));
-      const pickupPaidNum = Math.max(0, Number(editForm.pickup_paid_amount || 0));
       const totalPaidNum = depPaidNum + pickupPaidNum;
       await api.put(`/rentals/${editingRental.id}`, {
         customer_name: editForm.customer_name.trim(),
@@ -1561,8 +1781,10 @@ export function Rentals() {
         deposit: Math.max(0, Number(editForm.insurance_deposit || depPaidNum)),
         deposit_amount: depPaidNum,
         deposit_payment_method: editForm.deposit_payment_method,
+        ...(cleanDepositSplits ? { deposit_splits: cleanDepositSplits } : {}),
         pickup_paid_amount: pickupPaidNum,
         pickup_payment_method: editForm.pickup_payment_method,
+        ...(cleanPickupSplits ? { pickup_splits: cleanPickupSplits } : {}),
         paid_amount: totalPaidNum,
         remaining: Math.max(0, totalNum - totalPaidNum),
         payment_method: editForm.deposit_payment_method,
@@ -2381,17 +2603,17 @@ export function Rentals() {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-right text-sm">
+            <table className="w-full text-right text-sm border-collapse">
               <thead>
-                <tr className="border-b border-[#E6DECD] text-[#777266] text-xs font-black uppercase">
-                  <th className="pb-3 pr-2">رقم الحجز</th>
-                  <th className="pb-3">العميل</th>
-                  <th className="pb-3">القطعة المستأجرة</th>
-                  <th className="pb-3">تاريخ الحجز وفترة الإيجار</th>
-                  <th className="pb-3">الإجمالي والتأمين</th>
-                  <th className="pb-3">المتبقي</th>
-                  <th className="pb-3">الحالة</th>
-                  <th className="pb-3 pl-2">إجراءات</th>
+                <tr className="bg-[#FAF6ED]/60 border-b border-[#E6DECD] text-[#777266] text-xs font-black">
+                  <th className="py-3 pr-3 pl-2 whitespace-nowrap">رقم الحجز</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[155px]">العميل</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[230px]">القطعة المستأجرة</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[175px]">تاريخ الحجز وفترة الإيجار</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[125px]">الإجمالي والتأمين</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[95px]">المتبقي</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[115px]">الحالة</th>
+                  <th className="py-3 px-3 whitespace-nowrap min-w-[240px]">إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E6DECD]/70 font-medium">
@@ -2409,24 +2631,29 @@ export function Rentals() {
                             variant: 'neutral',
                           }));
                   const isDelay = r.delay_days > 0 && r.status === 'active';
+                  const hasPrimaryActions =
+                    (canEditRental && r.status === 'booked') ||
+                    (canReturnRental && r.status === 'active') ||
+                    (canEditRental && Number(r.remaining || 0) > 0 && !['cancelled', 'sold'].includes(r.status)) ||
+                    (canCancelRental && r.status === 'booked');
 
                   return (
                     <tr key={r.id} className="hover:bg-[#FAF6ED]/70 transition-colors">
-                      <td className="py-3.5 pr-2 font-bold text-[#24221F]">
+                      <td className="py-3.5 pr-3 pl-2 font-bold text-[#24221F] whitespace-nowrap align-middle">
                         #{r.branch_invoice_number || r.id}
                       </td>
-                      <td className="py-3.5">
-                        <div className="font-bold text-[#24221F]">{r.customer_name}</div>
-                        <div className="text-xs text-[#777266] font-mono" dir="ltr">
+                      <td className="py-3.5 px-3 align-middle">
+                        <div className="font-bold text-[#24221F] leading-snug">{r.customer_name}</div>
+                        <div className="text-xs text-[#777266] font-mono mt-0.5 inline-block" dir="ltr">
                           {r.customer_phone}
                         </div>
                         {r.seller_name && (
-                          <div className="text-[10px] text-indigo-700 font-bold flex items-center gap-1 mt-0.5">
-                            <span>مسؤول الحجز: {r.seller_name}</span>
+                          <div className="text-[11px] text-indigo-700 font-bold mt-0.5 leading-snug">
+                            مسؤول الحجز: {r.seller_name}
                           </div>
                         )}
                       </td>
-                      <td className="py-3.5">
+                      <td className="py-3.5 px-3 align-middle">
                         {Array.isArray(r.items) && r.items.length > 1 ? (
                           <div className="flex flex-col gap-1.5">
                             {r.items.map((it, idx) => {
@@ -2437,7 +2664,7 @@ export function Rentals() {
                               return (
                                 <div
                                   key={idx}
-                                  className={`p-1.5 rounded-lg border ${
+                                  className={`px-2.5 py-1.5 rounded-lg border ${
                                     it.is_custom
                                       ? 'bg-amber-50/70 border-amber-200'
                                       : 'bg-[#FAF6ED]/80 border-[#E6DECD]'
@@ -2449,7 +2676,7 @@ export function Rentals() {
                                     </span>
                                     <span>{itName}</span>
                                     {it.is_custom && (
-                                      <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-black">
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-black whitespace-nowrap">
                                         ملحق
                                       </span>
                                     )}
@@ -2457,15 +2684,15 @@ export function Rentals() {
                                   {(itBarcode || itColor || itSize) && (
                                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-1">
                                       {itBarcode && (
-                                        <span className="font-mono text-[#777266]">#{itBarcode}</span>
+                                        <span className="font-mono text-[#777266] whitespace-nowrap">#{itBarcode}</span>
                                       )}
                                       {itColor && (
-                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F]">
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F] whitespace-nowrap">
                                           {itColor}
                                         </span>
                                       )}
                                       {itSize && (
-                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F]">
+                                        <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F] whitespace-nowrap">
                                           {itSize}
                                         </span>
                                       )}
@@ -2476,87 +2703,93 @@ export function Rentals() {
                             })}
                           </div>
                         ) : (
-                          <>
-                            <div className="font-bold text-[#24221F] flex items-center gap-1.5">
+                          <div className="px-2.5 py-1.5 rounded-lg bg-[#FAF6ED]/50 border border-[#E6DECD]/70">
+                            <div className="font-bold text-xs text-[#24221F] flex items-center gap-1.5">
                               <span>{r.inventory_name || r.items?.[0]?.name || 'قطعة تأجير'}</span>
                             </div>
-                            <div className="flex items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#777266] font-bold mt-1">
                               {r.rental_inventory_id && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD] text-[#24221F] font-mono text-[10px]">
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F] font-mono text-[10px] whitespace-nowrap">
                                   كود: #{r.rental_inventory_id}
                                 </span>
                               )}
                               {r.inventory_barcode && (
-                                <span className="font-mono text-[#777266]">#{r.inventory_barcode}</span>
+                                <span className="font-mono text-[#777266] whitespace-nowrap">#{r.inventory_barcode}</span>
                               )}
                               {r.inventory_color && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F] whitespace-nowrap">
                                   {r.inventory_color}
                                 </span>
                               )}
                               {r.inventory_size && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD]">
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-[#E6DECD] text-[#24221F] whitespace-nowrap">
                                   {r.inventory_size}
                                 </span>
                               )}
                             </div>
-                          </>
-                        )}
-                      </td>
-                      <td className="py-3.5 text-xs text-[#565147]">
-                        <div className="flex items-center gap-1 mb-0.5 text-[11px] text-indigo-800 font-bold">
-                          <span>تاريخ الحجز:</span>
-                          <span>{r.booking_date ? new Date(r.booking_date).toLocaleDateString('ar-EG') : '-'}</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <span className="text-[#777266] font-bold">من:</span>
-                          <span>{new Date(r.pickup_date).toLocaleDateString('ar-EG')}</span>
-                        </div>
-                        <div className="flex items-center gap-1 mt-0.5">
-                          <span className="text-[#777266] font-bold">إلى:</span>
-                          <span className={isDelay ? 'text-rose-600 font-black' : ''}>
-                            {new Date(r.return_date).toLocaleDateString('ar-EG')}
-                          </span>
-                        </div>
-                        {isDelay && (
-                          <div className="text-[11px] text-rose-600 font-black mt-0.5">
-                            تأخير {r.delay_days} يوم!
-                          </div>
-                        )}
-                        {canEditRental && r.status === 'booked' && (
-                          <div className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-black mt-1 ${
-                            r.is_prepared
-                              ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
-                              : 'bg-amber-50 border border-amber-200 text-amber-700'
-                          }`}>
-                            <span>{r.is_prepared ? '✨ جاهزة بالجراب' : '⏳ بانتظار التجهيز'}</span>
-                          </div>
-                        )}
-                        {r.status === 'booked' && r.pickup_date && String(r.pickup_date).slice(0, 10) === cairoTodayStr && (
-                          <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-black mt-1">
-                            <span>📦 موعد استلام العميل اليوم</span>
-                          </div>
-                        )}
-                        {r.status === 'active' && r.return_date && String(r.return_date).slice(0, 10) === cairoTodayStr && (
-                          <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-black mt-1">
-                            <span>↩️ موعد تسليم البدلة للمحل اليوم</span>
                           </div>
                         )}
                       </td>
-                      <td className="py-3.5">
+                      <td className="py-3.5 px-3 text-xs text-[#565147] whitespace-nowrap align-middle">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5 text-[11px] text-indigo-800 font-bold">
+                            <span>تاريخ الحجز:</span>
+                            <span>{r.booking_date ? new Date(r.booking_date).toLocaleDateString('ar-EG') : '-'}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[#777266] font-bold">من:</span>
+                            <span>{new Date(r.pickup_date).toLocaleDateString('ar-EG')}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[#777266] font-bold">إلى:</span>
+                            <span className={isDelay ? 'text-rose-600 font-black' : ''}>
+                              {new Date(r.return_date).toLocaleDateString('ar-EG')}
+                            </span>
+                          </div>
+                          {isDelay && (
+                            <div className="text-[11px] text-rose-600 font-black">
+                              تأخير {r.delay_days} يوم!
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {canEditRental && r.status === 'booked' && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black whitespace-nowrap ${
+                                  r.is_prepared
+                                    ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                    : 'bg-amber-50 border border-amber-200 text-amber-700'
+                                }`}
+                              >
+                                {r.is_prepared ? '✨ جاهزة بالجراب' : '⏳ بانتظار التجهيز'}
+                              </span>
+                            )}
+                            {r.status === 'booked' && r.pickup_date && String(r.pickup_date).slice(0, 10) === cairoTodayStr && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-black whitespace-nowrap">
+                                📦 موعد استلام العميل اليوم
+                              </span>
+                            )}
+                            {r.status === 'active' && r.return_date && String(r.return_date).slice(0, 10) === cairoTodayStr && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-black whitespace-nowrap">
+                                ↩️ موعد تسليم البدلة للمحل اليوم
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-3 whitespace-nowrap align-middle">
                         <div className="font-black text-[#24221F] text-sm flex items-center gap-1.5">
                           <span>{Number(r.total_price || 0).toLocaleString()} ج.م</span>
                           {r.payment_method === 'split' && (
-                            <span className="px-1.5 py-0.2 rounded bg-purple-50 border border-purple-200 text-purple-700 text-[10px] font-black">
+                            <span className="px-1.5 py-0.5 rounded bg-purple-50 border border-purple-200 text-purple-700 text-[10px] font-black">
                               دفع مجزأ
                             </span>
                           )}
                         </div>
-                        <div className="text-xs text-[#777266] font-bold mt-0.5">
+                        <div className="text-xs text-[#777266] font-bold mt-1">
                           تأمين: {Number(r.deposit || 0).toLocaleString()} ج.م
                         </div>
                       </td>
-                      <td className="py-3.5">
+                      <td className="py-3.5 px-3 whitespace-nowrap align-middle">
                         {Number(r.remaining || 0) > 0 ? (
                           <span className="text-rose-600 font-black text-xs">
                             {Number(r.remaining).toLocaleString()} ج.م
@@ -2565,7 +2798,7 @@ export function Rentals() {
                           <span className="text-emerald-700 font-bold text-xs">مسدد بالكامل</span>
                         )}
                       </td>
-                      <td className="py-3.5">
+                      <td className="py-3.5 px-3 whitespace-nowrap align-middle">
                         <button
                           type="button"
                           onClick={() => r.status !== 'sold' && openStatusModal(r)}
@@ -2573,121 +2806,133 @@ export function Rentals() {
                           className={`${r.status === 'sold' ? 'cursor-default' : 'cursor-pointer group'} text-right block`}
                           title={r.status === 'sold' ? 'تم تحويل الحجز لبيع نهائي' : 'اضغط لتغيير حالة هذا الحجز'}
                         >
-                          <Badge variant={statusInfo.variant} dot className="group-hover:ring-2 group-hover:ring-indigo-400 transition-all">
+                          <Badge variant={statusInfo.variant} dot className="group-hover:ring-2 group-hover:ring-indigo-400 transition-all whitespace-nowrap">
                             {statusInfo.label}
                           </Badge>
                         </button>
                       </td>
-                      <td className="py-3.5 pl-2">
-                        <div className="flex items-center gap-1.5">
-                          {/* Pickup button if booked */}
-                          {canEditRental && r.status === 'booked' && (
-                            <Button
-                              variant="success"
-                              size="sm"
-                              onClick={() => handlePickup(r.id)}
-                            >
-                              تسليم القطعة
-                            </Button>
+                      <td className="py-3.5 px-3 align-middle">
+                        <div className="flex flex-col gap-1.5">
+                          {/* Primary Actions Row */}
+                          {hasPrimaryActions && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {/* Pickup button if booked */}
+                              {canEditRental && r.status === 'booked' && (
+                                <Button
+                                  variant="success"
+                                  size="sm"
+                                  onClick={() => handlePickup(r.id)}
+                                  className="!px-3 !py-1 !rounded-xl text-xs"
+                                >
+                                  تسليم القطعة
+                                </Button>
+                              )}
+
+                              {/* Return button if active */}
+                              {canReturnRental && r.status === 'active' && (
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  onClick={() => openReturnModal(r)}
+                                  className="!px-3 !py-1 !rounded-xl text-xs"
+                                >
+                                  إرجاع وتسوية
+                                </Button>
+                              )}
+
+                              {/* Settle Remaining Payment if remaining > 0 (for returned, active, or booked) */}
+                              {canEditRental && Number(r.remaining || 0) > 0 && !['cancelled', 'sold'].includes(r.status) && (
+                                <Button
+                                  variant="warning"
+                                  size="sm"
+                                  onClick={() => openSettlePaymentModal(r)}
+                                  className="!bg-amber-500 hover:!bg-amber-600 text-white !px-3 !py-1 !rounded-xl font-bold text-xs"
+                                  title="سداد المبلغ المتبقي على العميل"
+                                >
+                                  سداد متبقي
+                                </Button>
+                              )}
+
+                              {/* Cancel if booked */}
+                              {canCancelRental && r.status === 'booked' && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => openCancelModal(r)}
+                                  className="text-rose-600 hover:bg-rose-50 !px-2.5 !py-1 !rounded-xl text-xs"
+                                >
+                                  إلغاء
+                                </Button>
+                              )}
+                            </div>
                           )}
 
-                          {/* Return button if active */}
-                          {canReturnRental && r.status === 'active' && (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              onClick={() => openReturnModal(r)}
-                            >
-                              إرجاع وتسوية
-                            </Button>
-                          )}
+                          {/* Secondary / Utility Actions Row */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {/* Direct Edit Rental Invoice Button */}
+                            {canEditRental && ['booked', 'active'].includes(r.status) && (
+                              <button
+                                type="button"
+                                onClick={() => openEditRentalModal(r)}
+                                className="px-2 py-1 rounded-lg border border-amber-300 text-amber-800 bg-amber-50 hover:bg-amber-100 transition-colors inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap shrink-0"
+                                title="تعديل الفاتورة (القطع، المواعيد، طريقة الدفع)"
+                              >
+                                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                                <span>تعديل</span>
+                              </button>
+                            )}
 
-                          {/* Cancel if booked */}
-                          {canCancelRental && r.status === 'booked' && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => openCancelModal(r)}
-                              className="text-rose-600 hover:bg-rose-50"
-                            >
-                              إلغاء
-                            </Button>
-                          )}
+                            {/* Add Items / Accessories Button */}
+                            {canEditRental && ['booked', 'active'].includes(r.status) && (
+                              <button
+                                type="button"
+                                onClick={() => openAddItemsModal(r)}
+                                className="px-2 py-1 rounded-lg border border-indigo-200 text-indigo-600 bg-indigo-50/50 hover:bg-indigo-100 hover:border-indigo-400 transition-colors inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap shrink-0"
+                                title="إضافة قطع وملحقات إضافية لهذا الحجز"
+                              >
+                                <Shirt className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                <span>+ إضافة قطع</span>
+                              </button>
+                            )}
 
-                          {/* Direct Edit Rental Invoice Button */}
-                          {canEditRental && ['booked', 'active'].includes(r.status) && (
+                            {/* Change Status Button */}
+                            {canEditRental && r.status !== 'sold' && (
+                              <button
+                                type="button"
+                                onClick={() => openStatusModal(r)}
+                                className="px-2 py-1 rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-700 transition-colors inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap shrink-0 shadow-2xs"
+                                title="تعديل وتغيير حالة الحجز"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                <span>تغيير الحالة</span>
+                              </button>
+                            )}
+
+                            {/* Convert to Sale if booked or active */}
+                            {canEditRental && ['booked', 'active'].includes(r.status) && (
+                              <button
+                                type="button"
+                                onClick={() => openSaleConversionModal(r)}
+                                className="p-1.5 rounded-lg border border-purple-200 text-purple-600 hover:bg-purple-50 transition-colors shrink-0"
+                                title="تحويل التأجير إلى بيع نهائي"
+                              >
+                                <Tag className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+
+                            {/* Print Receipt */}
                             <button
                               type="button"
-                              onClick={() => openEditRentalModal(r)}
-                              className="px-2 py-1 rounded-lg border border-amber-300 text-amber-800 bg-amber-50 hover:bg-amber-100 transition-colors flex items-center gap-1 text-xs font-bold"
-                              title="تعديل الفاتورة (القطع، المواعيد، طريقة الدفع)"
+                              onClick={() => {
+                                setSelectedReceiptRental(r);
+                                setShowReceiptModal(true);
+                              }}
+                              className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors shrink-0"
+                              title="طباعة إيصال الحجز"
                             >
-                              <Edit3 className="w-3.5 h-3.5" />
-                              <span>تعديل</span>
+                              <Printer className="w-3.5 h-3.5" />
                             </button>
-                          )}
-
-                          {/* Convert to Sale if booked or active */}
-                          {canEditRental && ['booked', 'active'].includes(r.status) && (
-                            <button
-                              onClick={() => openSaleConversionModal(r)}
-                              className="p-1.5 rounded-lg border border-purple-200 text-purple-600 hover:bg-purple-50 transition-colors"
-                              title="تحويل التأجير إلى بيع نهائي"
-                            >
-                              <Tag className="w-4 h-4" />
-                            </button>
-                          )}
-
-                          {/* Add Items / Accessories Button */}
-                          {canEditRental && ['booked', 'active'].includes(r.status) && (
-                            <button
-                              type="button"
-                              onClick={() => openAddItemsModal(r)}
-                              className="px-2 py-1 rounded-lg border border-indigo-200 text-indigo-600 bg-indigo-50/50 hover:bg-indigo-100 hover:border-indigo-400 transition-colors flex items-center gap-1 text-xs font-bold"
-                              title="إضافة قطع وملحقات إضافية لهذا الحجز"
-                            >
-                              <Shirt className="w-3.5 h-3.5 text-indigo-600" />
-                              <span>+ إضافة قطع</span>
-                            </button>
-                          )}
-
-                          {/* Settle Remaining Payment if remaining > 0 (for returned, active, or booked) */}
-                          {canEditRental && Number(r.remaining || 0) > 0 && !['cancelled', 'sold'].includes(r.status) && (
-                            <Button
-                              variant="warning"
-                              size="sm"
-                              onClick={() => openSettlePaymentModal(r)}
-                              className="!bg-amber-500 hover:!bg-amber-600 text-white font-bold text-xs"
-                              title="سداد المبلغ المتبقي على العميل"
-                            >
-                              سداد متبقي
-                            </Button>
-                          )}
-
-                          {/* Change Status Button */}
-                          {canEditRental && r.status !== 'sold' && (
-                            <button
-                              type="button"
-                              onClick={() => openStatusModal(r)}
-                            className="px-2 py-1.5 text-xs font-bold rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-700 transition-colors flex items-center gap-1 shrink-0 shadow-2xs"
-                            title="تعديل وتغيير حالة الحجز"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5 text-indigo-600" />
-                            <span>تغيير الحالة</span>
-                            </button>
-                          )}
-
-                          {/* Print Receipt */}
-                          <button
-                            onClick={() => {
-                              setSelectedReceiptRental(r);
-                              setShowReceiptModal(true);
-                            }}
-                            className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors"
-                            title="طباعة إيصال الحجز"
-                          >
-                            <Printer className="w-4 h-4" />
-                          </button>
+                          </div>
                         </div>
                       </td>
                     </tr>
@@ -4523,67 +4768,587 @@ export function Rentals() {
           </div>
 
           {/* Suits / Items Management */}
-          <div className="p-3.5 bg-[#FAF8F5] border border-[#E6DECD] rounded-2xl space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-black text-[#24221F]">البدل والقطع داخل الفاتورة ({editForm.items.length})</span>
+          <div className="p-3.5 bg-[#FAF8F5] border border-[#E6DECD] rounded-2xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-black text-[#24221F]">
+                البدل والقطع داخل الفاتورة ({editForm.items.length + editForm.custom_items.length})
+              </span>
+              {hasUnsavedEditChanges && (
+                <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                  توجد تعديلات غير محفوظة
+                </span>
+              )}
             </div>
+
+            {/* Inventory Suits List */}
             {editForm.items.length > 0 ? (
-              <div className="space-y-1.5">
-                {editForm.items.map((it, idx) => (
-                  <div key={`${it.rental_inventory_id}_${idx}`} className="flex items-center justify-between bg-white px-3 py-2 rounded-xl border border-[#E6DECD]">
-                    <div className="text-xs font-bold text-[#24221F]">
-                      {it.name} {it.color ? `• ${it.color}` : ''} {it.size ? `• مقاس ${it.size}` : ''}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setEditForm((f) => ({ ...f, items: f.items.filter((_, i) => i !== idx) }))}
-                      className="p-1 text-rose-600 hover:bg-rose-50 rounded-lg"
-                      title="إزالة هذه البدلة من الفاتورة"
+              <div className="space-y-2">
+                {editForm.items.map((it, idx) => {
+                  const isReplacingThis = editReplacingItemIdx === idx;
+                  return (
+                    <div
+                      key={`${it.rental_inventory_id}_${idx}`}
+                      className="bg-white px-3 py-2 rounded-xl border border-[#E6DECD] space-y-2"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-[#24221F] flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black shrink-0">
+                            {idx + 1}
+                          </span>
+                          <span>{it.name}</span>
+                          {it.color && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD] text-[11px]">
+                              {it.color}
+                            </span>
+                          )}
+                          {it.size && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FAF6ED] border border-[#E6DECD] text-[11px]">
+                              مقاس {it.size}
+                            </span>
+                          )}
+                          {it.barcode && (
+                            <span className="font-mono text-[11px] text-[#777266]">#{it.barcode}</span>
+                          )}
+                          {it._replaced && (
+                            <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-black">
+                              تم التبديل (احفظ لتحديث المخزن)
+                            </span>
+                          )}
+                          {!it.rental_id && !it._replaced && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-black">
+                              جديدة
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isReplacingThis) {
+                                setEditReplacingItemIdx(null);
+                                setEditReplaceItemId('');
+                                setEditReplaceModelName('');
+                                setEditReplaceColorFilter('');
+                                setEditReplaceSizeFilter('');
+                              } else {
+                                const initModel = String(it.name || '').trim();
+                                const initColor = String(it.color || '').trim() || 'بدون لون';
+                                const details = getModelVariantDetails(initModel, '');
+                                const hasColor = details.colors.some((c) => c.color === initColor);
+                                setEditReplacingItemIdx(idx);
+                                setEditReplaceModelName(details.variants.length > 0 ? initModel : '');
+                                setEditReplaceColorFilter(hasColor ? initColor : (details.colors.length === 1 ? details.colors[0].color : ''));
+                                setEditReplaceSizeFilter(String(it.size || '').trim());
+                                setEditReplaceItemId(String(it.rental_inventory_id || ''));
+                              }
+                            }}
+                            className={`px-2 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                              isReplacingThis
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                            }`}
+                            title="تبديل هذه القطعة بقطعة أخرى من المخزن (يتم إرجاع القديمة وسحب الجديدة عند الحفظ)"
+                          >
+                            <ArrowRightLeft className="w-3 h-3" />
+                            <span>تبديل</span>
+                          </button>
+
+                          {editingRental && ['booked', 'active'].includes(editingRental.status) && (
+                            <button
+                              type="button"
+                              onClick={() => handleConvertSingleItemFromEdit({ rentalId: it.rental_id })}
+                              className="px-2 py-1 rounded-lg border border-purple-200 bg-purple-50 text-purple-700 hover:bg-purple-100 text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                              title="تحويل هذه القطعة من الإيجار إلى بيع نهائي وإصدار فاتورة بيع جديدة لها"
+                            >
+                              <Tag className="w-3 h-3" />
+                              <span>تحويل للبيع</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editReplacingItemIdx === idx) {
+                                setEditReplacingItemIdx(null);
+                                setEditReplaceItemId('');
+                              }
+                              setEditForm((f) => ({ ...f, items: f.items.filter((_, i) => i !== idx) }));
+                            }}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg border border-transparent hover:border-rose-200 transition-colors"
+                            title="إزالة هذه البدلة من الفاتورة"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline Replace Piece Picker (Model -> Available Colors & Sizes) */}
+                      {isReplacingThis && (() => {
+                        const { colors: repColors, sizeVariants: repSizeVariants } = getModelVariantDetails(
+                          editReplaceModelName,
+                          editReplaceColorFilter
+                        );
+                        return (
+                          <div className="pt-2.5 border-t border-dashed border-[#E6DECD] space-y-2.5">
+                            <div className="text-[11px] font-black text-indigo-900">
+                              1. اختر القطعة البديلة (تظهر لك ألوانها ومقاساتها المتاحة):
+                            </div>
+                            <SearchableCombobox
+                              value={editReplaceModelName}
+                              onChange={(modelVal) => {
+                                setEditReplaceModelName(modelVal);
+                                if (!modelVal) {
+                                  setEditReplaceColorFilter('');
+                                  setEditReplaceSizeFilter('');
+                                  setEditReplaceItemId('');
+                                  return;
+                                }
+                                const nextDetails = getModelVariantDetails(modelVal, '');
+                                const autoColor = nextDetails.colors.length === 1 ? nextDetails.colors[0].color : '';
+                                setEditReplaceColorFilter(autoColor);
+                                const nextSizes = getModelVariantDetails(modelVal, autoColor).sizeVariants;
+                                if (nextSizes.length === 1) {
+                                  setEditReplaceSizeFilter(String(nextSizes[0].size_cut || '').trim());
+                                  setEditReplaceItemId(String(nextSizes[0].id));
+                                } else {
+                                  setEditReplaceSizeFilter('');
+                                  setEditReplaceItemId('');
+                                }
+                              }}
+                              options={editModelOptions}
+                              placeholder="ابحث واختر اسم القطعة / البدلة..."
+                              searchPlaceholder="ابحث باسم البدلة أو القطعة..."
+                            />
+
+                            {editReplaceModelName && (
+                              <div className="p-2.5 rounded-xl bg-[#FAF8F5] border border-[#E6DECD] space-y-2">
+                                {repColors.length > 0 && (
+                                  <div>
+                                    <div className="text-[11px] font-bold text-[#777266] mb-1">
+                                      2. الألوان المتاحة لـ «{editReplaceModelName}»:
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {repColors.map((c) => {
+                                        const isSelected = editReplaceColorFilter === c.color;
+                                        return (
+                                          <button
+                                            key={c.color}
+                                            type="button"
+                                            onClick={() => {
+                                              setEditReplaceColorFilter(c.color);
+                                              const nextSizes = getModelVariantDetails(editReplaceModelName, c.color).sizeVariants;
+                                              if (nextSizes.length === 1) {
+                                                setEditReplaceSizeFilter(String(nextSizes[0].size_cut || '').trim());
+                                                setEditReplaceItemId(String(nextSizes[0].id));
+                                              } else {
+                                                setEditReplaceSizeFilter('');
+                                                setEditReplaceItemId('');
+                                              }
+                                            }}
+                                            className={`px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors ${
+                                              isSelected
+                                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                                : 'bg-white text-[#24221F] border-[#E6DECD] hover:border-indigo-400'
+                                            }`}
+                                          >
+                                            {c.color} <span className="opacity-75 text-[10px]">({c.stock})</span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div>
+                                  <div className="text-[11px] font-bold text-[#777266] mb-1">
+                                    3. المقاسات المتاحة{editReplaceColorFilter ? ` (${editReplaceColorFilter})` : ''}:
+                                  </div>
+                                  {repSizeVariants.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {repSizeVariants.map((v) => {
+                                        const isSelected = String(editReplaceItemId) === String(v.id);
+                                        const stock = Number(v.stock_level ?? 0);
+                                        return (
+                                          <button
+                                            key={v.id}
+                                            type="button"
+                                            onClick={() => {
+                                              setEditReplaceItemId(String(v.id));
+                                              setEditReplaceColorFilter(String(v.color || '').trim() || 'بدون لون');
+                                              setEditReplaceSizeFilter(String(v.size_cut || '').trim());
+                                            }}
+                                            className={`px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors flex items-center gap-1.5 ${
+                                              isSelected
+                                                ? 'bg-[#151515] text-white border-[#151515]'
+                                                : stock > 0
+                                                  ? 'bg-white text-[#24221F] border-[#E6DECD] hover:border-indigo-400'
+                                                  : 'bg-rose-50/70 text-rose-700 border-rose-200 hover:border-rose-400'
+                                            }`}
+                                          >
+                                            <span>{v.size_cut ? `مقاس ${v.size_cut}` : 'مقاس موحد'}</span>
+                                            {!editReplaceColorFilter && v.color && (
+                                              <span className="text-[10px] opacity-80">• {v.color}</span>
+                                            )}
+                                            <span className={`text-[10px] ${isSelected ? 'text-emerald-300' : stock > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                              (متاح: {stock})
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-[#777266]">لا توجد مقاسات لهذا اللون</p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="sm"
+                                className="!px-3 !py-1.5 !rounded-xl text-xs"
+                                onClick={() => {
+                                  const found = rentalInventory.find((inv) => String(inv.id) === String(editReplaceItemId));
+                                  if (!found) {
+                                    toast.warning('يرجى اختيار القطعة واللون والمقاس أولاً');
+                                    return;
+                                  }
+                                  if (Number(found.id) === Number(it.rental_inventory_id)) {
+                                    setEditReplacingItemIdx(null);
+                                    setEditReplaceItemId('');
+                                    setEditReplaceModelName('');
+                                    setEditReplaceColorFilter('');
+                                    setEditReplaceSizeFilter('');
+                                    return;
+                                  }
+                                  setEditForm((f) => ({
+                                    ...f,
+                                    items: f.items.map((row, i) =>
+                                      i === idx
+                                        ? {
+                                            rental_id: null,
+                                            rental_inventory_id: Number(found.id),
+                                            name: found.name,
+                                            color: found.color || '',
+                                            size: found.size_cut || '',
+                                            barcode: found.barcode || '',
+                                            _replaced: true,
+                                          }
+                                        : row
+                                    ),
+                                  }));
+                                  setEditReplacingItemIdx(null);
+                                  setEditReplaceItemId('');
+                                  setEditReplaceModelName('');
+                                  setEditReplaceColorFilter('');
+                                  setEditReplaceSizeFilter('');
+                                }}
+                              >
+                                تأكيد التبديل
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="!px-2.5 !py-1.5 !rounded-xl text-xs"
+                                onClick={() => {
+                                  setEditReplacingItemIdx(null);
+                                  setEditReplaceItemId('');
+                                  setEditReplaceModelName('');
+                                  setEditReplaceColorFilter('');
+                                  setEditReplaceSizeFilter('');
+                                }}
+                              >
+                                إلغاء
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <p className="text-xs text-[#777266]">لا توجد بدل مخزنية حالياً في الفاتورة</p>
             )}
 
-            <div className="flex items-center gap-2 pt-1">
-              <select
-                value={editAddItemId}
-                onChange={(e) => setEditAddItemId(e.target.value)}
-                className="flex-1 bg-white border border-[#E6DECD] rounded-xl px-3 py-2 text-xs font-bold text-[#24221F] outline-none"
-              >
-                <option value="">+ اختر بدلة لإضافتها للفاتورة...</option>
-                {rentalInventory.map((inv) => (
-                  <option key={inv.id} value={inv.id}>
-                    {inv.name} {inv.color ? `- ${inv.color}` : ''} {inv.size_cut ? `(${inv.size_cut})` : ''}
-                  </option>
-                ))}
-              </select>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  const found = rentalInventory.find((inv) => String(inv.id) === String(editAddItemId));
-                  if (!found) return;
-                  setEditForm((f) => ({
-                    ...f,
-                    items: [...f.items, {
-                      rental_inventory_id: Number(found.id),
-                      name: found.name,
-                      color: found.color || '',
-                      size: found.size_cut || '',
-                      barcode: found.barcode || '',
-                    }],
-                  }));
-                  setEditAddItemId('');
-                }}
-              >
-                إضافة
-              </Button>
+            {/* Add Inventory Suit (Model -> Available Colors & Sizes) */}
+            {(() => {
+              const { colors: addColors, sizeVariants: addSizeVariants } = getModelVariantDetails(
+                editAddModelName,
+                editAddColorFilter
+              );
+              return (
+                <div className="pt-1 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <SearchableCombobox
+                        value={editAddModelName}
+                        onChange={(modelVal) => {
+                          setEditAddModelName(modelVal);
+                          if (!modelVal) {
+                            setEditAddColorFilter('');
+                            setEditAddSizeFilter('');
+                            setEditAddItemId('');
+                            return;
+                          }
+                          const nextDetails = getModelVariantDetails(modelVal, '');
+                          const autoColor = nextDetails.colors.length === 1 ? nextDetails.colors[0].color : '';
+                          setEditAddColorFilter(autoColor);
+                          const nextSizes = getModelVariantDetails(modelVal, autoColor).sizeVariants;
+                          if (nextSizes.length === 1) {
+                            setEditAddSizeFilter(String(nextSizes[0].size_cut || '').trim());
+                            setEditAddItemId(String(nextSizes[0].id));
+                          } else {
+                            setEditAddSizeFilter('');
+                            setEditAddItemId('');
+                          }
+                        }}
+                        options={editModelOptions}
+                        placeholder="+ ابحث واختر بدلة لإضافتها للفاتورة..."
+                        searchPlaceholder="ابحث باسم البدلة أو القطعة..."
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const found = rentalInventory.find((inv) => String(inv.id) === String(editAddItemId));
+                        if (!found) {
+                          toast.warning('يرجى اختيار القطعة واللون والمقاس أولاً');
+                          return;
+                        }
+                        setEditForm((f) => ({
+                          ...f,
+                          items: [...f.items, {
+                            rental_id: null,
+                            rental_inventory_id: Number(found.id),
+                            name: found.name,
+                            color: found.color || '',
+                            size: found.size_cut || '',
+                            barcode: found.barcode || '',
+                          }],
+                        }));
+                        setEditAddItemId('');
+                        setEditAddModelName('');
+                        setEditAddColorFilter('');
+                        setEditAddSizeFilter('');
+                      }}
+                    >
+                      إضافة
+                    </Button>
+                  </div>
+
+                  {editAddModelName && (
+                    <div className="p-2.5 rounded-xl bg-white border border-[#E6DECD] space-y-2">
+                      {addColors.length > 0 && (
+                        <div>
+                          <div className="text-[11px] font-bold text-[#777266] mb-1">
+                            الألوان المتاحة لـ «{editAddModelName}»:
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {addColors.map((c) => {
+                              const isSelected = editAddColorFilter === c.color;
+                              return (
+                                <button
+                                  key={c.color}
+                                  type="button"
+                                  onClick={() => {
+                                    setEditAddColorFilter(c.color);
+                                    const nextSizes = getModelVariantDetails(editAddModelName, c.color).sizeVariants;
+                                    if (nextSizes.length === 1) {
+                                      setEditAddSizeFilter(String(nextSizes[0].size_cut || '').trim());
+                                      setEditAddItemId(String(nextSizes[0].id));
+                                    } else {
+                                      setEditAddSizeFilter('');
+                                      setEditAddItemId('');
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors ${
+                                    isSelected
+                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                      : 'bg-[#FAF8F5] text-[#24221F] border-[#E6DECD] hover:border-indigo-400'
+                                  }`}
+                                >
+                                  {c.color} <span className="opacity-75 text-[10px]">({c.stock})</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="text-[11px] font-bold text-[#777266] mb-1">
+                          المقاسات المتاحة{editAddColorFilter ? ` (${editAddColorFilter})` : ''}:
+                        </div>
+                        {addSizeVariants.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {addSizeVariants.map((v) => {
+                              const isSelected = String(editAddItemId) === String(v.id);
+                              const stock = Number(v.stock_level ?? 0);
+                              return (
+                                <button
+                                  key={v.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setEditAddItemId(String(v.id));
+                                    setEditAddColorFilter(String(v.color || '').trim() || 'بدون لون');
+                                    setEditAddSizeFilter(String(v.size_cut || '').trim());
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors flex items-center gap-1.5 ${
+                                    isSelected
+                                      ? 'bg-[#151515] text-white border-[#151515]'
+                                      : stock > 0
+                                        ? 'bg-[#FAF8F5] text-[#24221F] border-[#E6DECD] hover:border-indigo-400'
+                                        : 'bg-rose-50/70 text-rose-700 border-rose-200 hover:border-rose-400'
+                                  }`}
+                                >
+                                  <span>{v.size_cut ? `مقاس ${v.size_cut}` : 'مقاس موحد'}</span>
+                                  {!editAddColorFilter && v.color && (
+                                    <span className="text-[10px] opacity-80">• {v.color}</span>
+                                  )}
+                                  <span className={`text-[10px] ${isSelected ? 'text-emerald-300' : stock > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                    (متاح: {stock})
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-[#777266]">لا توجد مقاسات لهذا اللون</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Custom Items / Accessories Section */}
+            <div className="pt-2.5 border-t border-[#E6DECD] space-y-2">
+              <div className="text-[11px] font-black text-amber-900">
+                الملحقات والقطع المخصصة ({editForm.custom_items.length})
+              </div>
+              {editForm.custom_items.length > 0 && (
+                <div className="space-y-1.5">
+                  {editForm.custom_items.map((cit, cIdx) => (
+                    <div
+                      key={`custom_${cIdx}`}
+                      className="flex flex-wrap items-center gap-2 bg-amber-50/60 border border-amber-200 px-2.5 py-1.5 rounded-xl"
+                    >
+                      <input
+                        type="text"
+                        value={cit.name || ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditForm((f) => ({
+                            ...f,
+                            custom_items: f.custom_items.map((row, i) =>
+                              i === cIdx ? { ...row, name: val } : row
+                            ),
+                          }));
+                        }}
+                        placeholder="اسم الملحق..."
+                        className="flex-1 min-w-[130px] bg-white border border-amber-200 rounded-lg px-2 py-1 text-xs font-bold text-[#24221F] outline-none focus:border-amber-400"
+                      />
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={cit.price ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditForm((f) => ({
+                              ...f,
+                              custom_items: f.custom_items.map((row, i) =>
+                                i === cIdx ? { ...row, price: val === '' ? 0 : Number(val) } : row
+                              ),
+                            }));
+                          }}
+                          placeholder="السعر"
+                          className="w-20 bg-white border border-amber-200 rounded-lg px-2 py-1 text-xs font-bold text-[#24221F] outline-none focus:border-amber-400"
+                        />
+                        <span className="text-[11px] font-bold text-[#777266]">ج.م</span>
+                      </div>
+                      {editingRental && ['booked', 'active'].includes(editingRental.status) && (
+                        <button
+                          type="button"
+                          onClick={() => handleConvertSingleItemFromEdit({ customIndex: cIdx })}
+                          className="px-2 py-1 rounded-lg border border-purple-200 bg-purple-50 text-purple-700 hover:bg-purple-100 text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                          title="تحويل هذا الملحق إلى بيع نهائي وإصدار فاتورة بيع جديدة"
+                        >
+                          <Tag className="w-3 h-3" />
+                          <span>تحويل للبيع</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditForm((f) => ({
+                            ...f,
+                            custom_items: f.custom_items.filter((_, i) => i !== cIdx),
+                          }))
+                        }
+                        className="p-1 text-rose-600 hover:bg-rose-50 rounded-lg"
+                        title="حذف الملحق"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Quick Add Custom Item */}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={editNewCustomName}
+                  onChange={(e) => setEditNewCustomName(e.target.value)}
+                  placeholder="+ إضافة ملحق مخصص (مثلاً: كرافتة / قميص)..."
+                  className="flex-1 min-w-[150px] bg-white border border-[#E6DECD] rounded-xl px-3 py-1.5 text-xs font-bold text-[#24221F] outline-none focus:border-amber-400"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={editNewCustomPrice}
+                  onChange={(e) => setEditNewCustomPrice(e.target.value)}
+                  placeholder="السعر (اختياري)"
+                  className="w-28 bg-white border border-[#E6DECD] rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#24221F] outline-none focus:border-amber-400"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const cleanName = editNewCustomName.trim();
+                    if (!cleanName) return;
+                    setEditForm((f) => ({
+                      ...f,
+                      custom_items: [
+                        ...f.custom_items,
+                        {
+                          name: cleanName,
+                          price: Math.max(0, Number(editNewCustomPrice || 0)),
+                          is_custom: true,
+                        },
+                      ],
+                    }));
+                    setEditNewCustomName('');
+                    setEditNewCustomPrice('');
+                  }}
+                >
+                  + ملحق
+                </Button>
+              </div>
             </div>
           </div>
 
@@ -4623,15 +5388,107 @@ export function Rentals() {
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">طريقة دفع العربون</label>
                 <select
                   value={editForm.deposit_payment_method}
-                  onChange={(e) => setEditForm((f) => ({ ...f, deposit_payment_method: e.target.value }))}
+                  onChange={(e) => {
+                    const m = e.target.value;
+                    setEditForm((f) => {
+                      const amt = Number(f.deposit_amount || 0);
+                      const half = Math.round(amt / 2);
+                      return {
+                        ...f,
+                        deposit_payment_method: m,
+                        ...(m === 'split' && (!f.deposit_splits || f.deposit_splits.length < 2)
+                          ? {
+                              deposit_splits: [
+                                { method: 'cash', amount: half > 0 ? String(half) : '' },
+                                { method: 'bank_transfer', amount: amt - half > 0 ? String(amt - half) : '' },
+                              ],
+                            }
+                          : {}),
+                      };
+                    });
+                  }}
                   className="w-full bg-white border border-amber-200 rounded-xl px-2.5 py-2 text-xs font-bold text-[#24221F] outline-none"
                 >
                   <option value="cash">كاش (نقدي)</option>
                   <option value="bank_transfer">انستاباي / تحويل بنكي</option>
                   <option value="card">فيزا / بطاقة بنكية</option>
                   <option value="wallet">محفظة إلكترونية (فودافون كاش)</option>
+                  <option value="split">دفع مجزأ (أكثر من طريقة)</option>
                 </select>
               </div>
+              {editForm.deposit_payment_method === 'split' && (
+                <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-amber-900">
+                    <span>تفاصيل تقسيم العربون</span>
+                    <span>
+                      المجموع: {(editForm.deposit_splits || []).reduce((s, r) => s + Number(r.amount || 0), 0).toLocaleString()} / {Number(editForm.deposit_amount || 0).toLocaleString()} ج.م
+                    </span>
+                  </div>
+                  {(editForm.deposit_splits || []).map((sp, sIdx) => (
+                    <div key={`dep_sp_${sIdx}`} className="flex items-center gap-1.5">
+                      <select
+                        value={sp.method}
+                        onChange={(e) =>
+                          setEditForm((f) => ({
+                            ...f,
+                            deposit_splits: f.deposit_splits.map((row, i) =>
+                              i === sIdx ? { ...row, method: e.target.value } : row
+                            ),
+                          }))
+                        }
+                        className="flex-1 min-w-0 bg-white border border-amber-200 rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none"
+                      >
+                        <option value="cash">كاش</option>
+                        <option value="bank_transfer">انستاباي</option>
+                        <option value="card">فيزا</option>
+                        <option value="wallet">محفظة</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={sp.amount}
+                        onChange={(e) =>
+                          setEditForm((f) => ({
+                            ...f,
+                            deposit_splits: f.deposit_splits.map((row, i) =>
+                              i === sIdx ? { ...row, amount: e.target.value } : row
+                            ),
+                          }))
+                        }
+                        placeholder="المبلغ"
+                        className="w-20 bg-white border border-amber-200 rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none"
+                      />
+                      {(editForm.deposit_splits || []).length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditForm((f) => ({
+                              ...f,
+                              deposit_splits: f.deposit_splits.filter((_, i) => i !== sIdx),
+                            }))
+                          }
+                          className="p-1 text-rose-600 hover:bg-rose-50 rounded"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditForm((f) => ({
+                        ...f,
+                        deposit_splits: [...(f.deposit_splits || []), { method: 'card', amount: '' }],
+                      }))
+                    }
+                    className="text-[11px] font-bold text-amber-800 hover:underline"
+                  >
+                    + إضافة طريقة دفع
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
@@ -4648,15 +5505,107 @@ export function Rentals() {
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">طريقة دفع الاستلام</label>
                 <select
                   value={editForm.pickup_payment_method}
-                  onChange={(e) => setEditForm((f) => ({ ...f, pickup_payment_method: e.target.value }))}
+                  onChange={(e) => {
+                    const m = e.target.value;
+                    setEditForm((f) => {
+                      const amt = Number(f.pickup_paid_amount || 0);
+                      const half = Math.round(amt / 2);
+                      return {
+                        ...f,
+                        pickup_payment_method: m,
+                        ...(m === 'split' && (!f.pickup_splits || f.pickup_splits.length < 2)
+                          ? {
+                              pickup_splits: [
+                                { method: 'cash', amount: half > 0 ? String(half) : '' },
+                                { method: 'bank_transfer', amount: amt - half > 0 ? String(amt - half) : '' },
+                              ],
+                            }
+                          : {}),
+                      };
+                    });
+                  }}
                   className="w-full bg-white border border-blue-200 rounded-xl px-2.5 py-2 text-xs font-bold text-[#24221F] outline-none"
                 >
                   <option value="cash">كاش (نقدي)</option>
                   <option value="bank_transfer">انستاباي / تحويل بنكي</option>
                   <option value="card">فيزا / بطاقة بنكية</option>
                   <option value="wallet">محفظة إلكترونية (فودافون كاش)</option>
+                  <option value="split">دفع مجزأ (أكثر من طريقة)</option>
                 </select>
               </div>
+              {editForm.pickup_payment_method === 'split' && (
+                <div className="pt-2 border-t border-blue-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-blue-900">
+                    <span>تفاصيل تقسيم الاستلام</span>
+                    <span>
+                      المجموع: {(editForm.pickup_splits || []).reduce((s, r) => s + Number(r.amount || 0), 0).toLocaleString()} / {Number(editForm.pickup_paid_amount || 0).toLocaleString()} ج.م
+                    </span>
+                  </div>
+                  {(editForm.pickup_splits || []).map((sp, sIdx) => (
+                    <div key={`pick_sp_${sIdx}`} className="flex items-center gap-1.5">
+                      <select
+                        value={sp.method}
+                        onChange={(e) =>
+                          setEditForm((f) => ({
+                            ...f,
+                            pickup_splits: f.pickup_splits.map((row, i) =>
+                              i === sIdx ? { ...row, method: e.target.value } : row
+                            ),
+                          }))
+                        }
+                        className="flex-1 min-w-0 bg-white border border-blue-200 rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none"
+                      >
+                        <option value="cash">كاش</option>
+                        <option value="bank_transfer">انستاباي</option>
+                        <option value="card">فيزا</option>
+                        <option value="wallet">محفظة</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={sp.amount}
+                        onChange={(e) =>
+                          setEditForm((f) => ({
+                            ...f,
+                            pickup_splits: f.pickup_splits.map((row, i) =>
+                              i === sIdx ? { ...row, amount: e.target.value } : row
+                            ),
+                          }))
+                        }
+                        placeholder="المبلغ"
+                        className="w-20 bg-white border border-blue-200 rounded-lg px-2 py-1 text-[11px] font-bold text-[#24221F] outline-none"
+                      />
+                      {(editForm.pickup_splits || []).length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditForm((f) => ({
+                              ...f,
+                              pickup_splits: f.pickup_splits.filter((_, i) => i !== sIdx),
+                            }))
+                          }
+                          className="p-1 text-rose-600 hover:bg-rose-50 rounded"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditForm((f) => ({
+                        ...f,
+                        pickup_splits: [...(f.pickup_splits || []), { method: 'card', amount: '' }],
+                      }))
+                    }
+                    className="text-[11px] font-bold text-blue-800 hover:underline"
+                  >
+                    + إضافة طريقة دفع
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 

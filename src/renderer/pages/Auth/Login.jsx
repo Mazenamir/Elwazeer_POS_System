@@ -15,6 +15,20 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useAppVersion } from '../../hooks/useAppVersion';
+import {
+  FairyLightsString,
+  NewYearAuthBadge,
+  NewYearConfettiHost,
+  NewYearSnowfall,
+  SantaHatIcon,
+  useNewYearTheme,
+} from '../../components/common/NewYearOverlay';
+import {
+  PineBranchCorner,
+  SantaTrainIllustration,
+  SnowdriftWave,
+} from '../../components/common/FestiveArt';
+import { markLoginCelebrationPending } from '../../constants/seasonalTheme';
 
 const SUIT_SLIDES = [
   {
@@ -143,6 +157,7 @@ export function Login() {
 
     try {
       await login(username.trim(), password, rememberMe);
+      markLoginCelebrationPending();
       localStorage.setItem('bebyoon_remember_me', rememberMe ? 'true' : 'false');
       if (rememberMe) {
         localStorage.setItem('bebyoon_remembered_username', username.trim());
@@ -179,23 +194,47 @@ export function Login() {
 
 
   const activeSlide = SUIT_SLIDES[currentSlide];
+  const { active: isNewYearActive } = useNewYearTheme();
 
   return (
     <div
-      className="min-h-screen w-full relative flex items-center justify-center p-3 sm:p-5 select-none overflow-x-hidden bg-[#0A0D14]"
+      className={`min-h-screen w-full relative flex flex-col items-center justify-center p-3 sm:p-5 select-none overflow-x-hidden ${
+        isNewYearActive
+          ? 'festive-red-snowflake-bg pt-20 sm:pt-20 pb-24 sm:pb-28 gap-4'
+          : 'bg-[#0A0D14]'
+      }`}
       style={{ direction: 'ltr' }}
     >
+      <FairyLightsString />
+      <NewYearSnowfall variant="dark" />
+      <NewYearConfettiHost />
+      {isNewYearActive && (
+        <>
+          {/* Hanging pine branches & gold/green baubles in top corners */}
+          <PineBranchCorner className="hidden sm:block fixed top-5 left-0 w-44 lg:w-56 z-20" />
+          <PineBranchCorner flip className="hidden sm:block fixed top-5 right-0 w-44 lg:w-56 z-20" />
+
+          {/* Centered New Year 2027 countdown + quote pill */}
+          <div className="relative z-20 flex justify-center w-full">
+            <NewYearAuthBadge />
+          </div>
+        </>
+      )}
       {/* Background Ambience: Soft tailored glow & subtle backdrop radiance */}
-      <div className="absolute top-0 left-0 w-2/3 h-full opacity-20 blur-3xl pointer-events-none overflow-hidden">
-        <img
-          src={activeSlide.image}
-          alt=""
-          className="w-full h-full object-cover scale-150 transition-opacity duration-1000"
-        />
-      </div>
-      <div className="absolute top-1/4 left-1/4 w-[450px] h-[450px] bg-neutral-800/30 rounded-full blur-[110px] pointer-events-none" />
-      <div className="absolute bottom-1/4 right-1/4 w-[400px] h-[400px] bg-red-950/25 rounded-full blur-[120px] pointer-events-none" />
-      <div className="absolute inset-0 bg-[radial-gradient(#ffffff0a_1px,transparent_1px)] [background-size:28px_28px] pointer-events-none opacity-40" />
+      {!isNewYearActive && (
+        <>
+          <div className="absolute top-0 left-0 w-2/3 h-full opacity-20 blur-3xl pointer-events-none overflow-hidden">
+            <img
+              src={activeSlide.image}
+              alt=""
+              className="w-full h-full object-cover scale-150 transition-opacity duration-1000"
+            />
+          </div>
+          <div className="absolute top-1/4 left-1/4 w-[450px] h-[450px] bg-neutral-800/30 rounded-full blur-[110px] pointer-events-none" />
+          <div className="absolute bottom-1/4 right-1/4 w-[400px] h-[400px] bg-red-950/25 rounded-full blur-[120px] pointer-events-none" />
+          <div className="absolute inset-0 bg-[radial-gradient(#ffffff0a_1px,transparent_1px)] [background-size:28px_28px] pointer-events-none opacity-40" />
+        </>
+      )}
 
       {/* Main Split Container Card (Neumorphic floating frame matching reference) */}
       <div
@@ -298,8 +337,11 @@ export function Login() {
           {/* Top Bar: Brand Wordmark & Language Selector */}
           <div className="flex items-center justify-between gap-4" dir="ltr">
             {/* Brand Logo matching UISOCIAL in reference */}
-            <div className="flex items-center gap-2">
-              <span className="text-xl sm:text-2xl font-black tracking-wider text-neutral-900 font-display">
+            <div className="flex items-center gap-2 relative">
+              <span className="relative text-xl sm:text-2xl font-black tracking-wider text-neutral-900 font-display">
+                {isNewYearActive && (
+                  <SantaHatIcon className="w-7 h-7 absolute -top-4 -left-3 -rotate-12" />
+                )}
                 BEBYOON
               </span>
               <span className="text-[10px] font-bold tracking-widest text-neutral-400 uppercase bg-neutral-100 px-2 py-0.5 rounded-md font-display">
@@ -467,6 +509,16 @@ export function Login() {
           </div>
         </div>
       </div>
+
+      {/* Bottom Fluffy Snowdrift Wave + Santa Train Illustration */}
+      {isNewYearActive && (
+        <div className="pointer-events-none fixed bottom-0 inset-x-0 z-20 flex flex-col items-center">
+          <div className="-mb-4 relative z-10">
+            <SantaTrainIllustration className="h-16 sm:h-20 w-auto" />
+          </div>
+          <SnowdriftWave fill="#FFFFFF" className="w-full h-7 sm:h-9" />
+        </div>
+      )}
     </div>
   );
 }

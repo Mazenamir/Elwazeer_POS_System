@@ -22,6 +22,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useAppVersion } from '../../hooks/useAppVersion';
+import { SantaHatIcon, useNewYearTheme } from '../common/NewYearOverlay';
 
 const ALL_NAV_ITEMS = [
   { to: '/dashboard', label: 'لوحة التحكم', icon: LayoutDashboard, perm: 'Dashboard.html', category: 'العامة' },
@@ -52,6 +53,7 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
   const { user, logout, isAdmin, hasPermission } = useAuth();
   const { activeBranch, branches, rentalsEnabled } = useBranch();
   const { version: appVersion } = useAppVersion();
+  const { active: isNewYearActive } = useNewYearTheme();
   const [isHovered, setIsHovered] = useState(false);
   const hoverTimeoutRef = useRef(null);
 
@@ -125,7 +127,11 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
       <aside
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        className={`fixed top-0 lg:top-3 right-0 lg:right-3 h-screen lg:h-[calc(100vh-24px)] lg:rounded-[28px] bg-[#151515] text-[#E5E5E5] transition-[width,box-shadow] duration-200 ease-out flex flex-col border border-neutral-800/80 overflow-hidden will-change-[width] ${
+        className={`fixed top-0 lg:top-3 right-0 lg:right-3 h-screen lg:h-[calc(100vh-24px)] lg:rounded-[28px] text-[#E5E5E5] transition-[width,box-shadow] duration-200 ease-out flex flex-col overflow-hidden will-change-[width] ${
+          isNewYearActive
+            ? 'festive-sidebar-red border border-red-300/30'
+            : 'bg-[#151515] border border-neutral-800/80'
+        } ${
           mobileOpen
             ? 'w-72 h-screen top-0 right-0 rounded-none z-[90]'
             : isPinned
@@ -136,14 +142,22 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
         }`}
       >
         {/* Brand Header */}
-        <div className="h-20 flex items-center px-3.5 border-b border-neutral-800/70 shrink-0 overflow-hidden relative">
+        <div className="h-20 flex items-center px-3.5 border-b border-neutral-800/70 shrink-0 relative">
           {/* Logo Button and Brand Name */}
           <div className={`flex items-center transition-all duration-200 ${isExpanded ? 'gap-3 flex-1' : 'justify-center w-full'}`}>
-            <button
-              onClick={onTogglePin}
-              className="w-11 h-11 rounded-2xl bg-white flex items-center justify-center p-1.5 shadow-md shadow-white/5 shrink-0 overflow-hidden hover:ring-2 hover:ring-[#F1B6D8] transition-all cursor-pointer"
-              title={isPinned ? 'إلغاء تثبيت القائمة (فتح عند التحويم)' : 'تثبيت القائمة مفتوحة دائماً'}
-            >
+            <div className="relative shrink-0">
+              {isNewYearActive && (
+                <SantaHatIcon className="w-7 h-7 absolute -top-3.5 -right-2 rotate-12 z-20" />
+              )}
+              <button
+                onClick={onTogglePin}
+                className={`w-11 h-11 rounded-2xl bg-white flex items-center justify-center p-1.5 shadow-md shadow-white/5 shrink-0 overflow-hidden transition-all cursor-pointer ${
+                  isNewYearActive
+                    ? 'ring-2 ring-[#FACC15]/80 hover:ring-[#EF4444]'
+                    : 'hover:ring-2 hover:ring-[#F1B6D8]'
+                }`}
+                title={isPinned ? 'إلغاء تثبيت القائمة (فتح عند التحويم)' : 'تثبيت القائمة مفتوحة دائماً'}
+              >
               <img
                 src={branchLogo}
                 alt={branchName}
@@ -157,7 +171,8 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
                   }
                 }}
               />
-            </button>
+              </button>
+            </div>
 
             {isExpanded && (
               <div className="whitespace-nowrap overflow-hidden select-none flex-1">
@@ -218,15 +233,23 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
                       isExpanded ? 'px-2' : 'justify-center'
                     } ${
                       isActive
-                        ? 'bg-neutral-800/90 text-white shadow-sm ring-1 ring-white/10'
-                        : 'text-neutral-400 hover:text-white hover:bg-neutral-800/50'
+                        ? isNewYearActive
+                          ? 'bg-[#14532D]/90 text-white shadow-md ring-1 ring-[#FACC15]/55'
+                          : 'bg-neutral-800/90 text-white shadow-sm ring-1 ring-white/10'
+                        : isNewYearActive
+                          ? 'text-red-100/85 hover:text-white hover:bg-white/10'
+                          : 'text-neutral-400 hover:text-white hover:bg-neutral-800/50'
                     }`
                   }
                 >
                   {({ isActive }) => (
                     <>
                       <div className="w-12 h-11 flex items-center justify-center shrink-0">
-                        <Icon className={`w-5 h-5 transition-transform group-hover:scale-105 ${isActive ? 'text-[#F1B6D8]' : ''}`} />
+                        <Icon
+                          className={`w-5 h-5 transition-transform group-hover:scale-105 ${
+                            isActive ? (isNewYearActive ? 'text-[#FACC15]' : 'text-[#F1B6D8]') : ''
+                          }`}
+                        />
                       </div>
                       {isExpanded && (
                         <span className="text-xs tracking-wide whitespace-nowrap overflow-hidden flex-1">
@@ -234,7 +257,13 @@ export function Sidebar({ mobileOpen, setMobileOpen, isPinned = true, onTogglePi
                         </span>
                       )}
                       {isActive && isExpanded && (
-                        <span className="w-1.5 h-5 rounded-full bg-[#F1B6D8] absolute left-2" />
+                        <span
+                          className={`w-1.5 h-5 rounded-full absolute left-2 ${
+                            isNewYearActive
+                              ? 'bg-gradient-to-b from-[#EF4444] via-[#FACC15] to-[#10B981]'
+                              : 'bg-[#F1B6D8]'
+                          }`}
+                        />
                       )}
                     </>
                   )}

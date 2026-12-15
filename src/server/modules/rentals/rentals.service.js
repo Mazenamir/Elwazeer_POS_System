@@ -4246,12 +4246,12 @@ async function updateRental(id, body = {}, user = null, req = null) {
       const bookingPaidNum = Math.max(0, roundCurrency(Number(
         body.deposit_amount !== undefined ? body.deposit_amount : (body.paid_amount !== undefined ? body.paid_amount : primary.deposit || 0)
       )));
-      const bookingMethod = normalizePaymentMethod(body.deposit_payment_method || body.payment_method || primary.payment_method || 'cash');
-      const safeBookingMethod = bookingMethod === 'split' ? 'cash' : bookingMethod;
+      const bookingMethodRaw = String(body.deposit_payment_method || body.payment_method || primary.payment_method || 'cash').trim().toLowerCase();
+      const bookingMethod = bookingMethodRaw === 'split' ? 'split' : normalizePaymentMethod(bookingMethodRaw);
 
       const pickupPaidNum = Math.max(0, roundCurrency(Number(body.pickup_paid_amount ?? 0)));
-      const pickupMethod = normalizePaymentMethod(body.pickup_payment_method || 'cash');
-      const safePickupMethod = pickupMethod === 'split' ? 'cash' : pickupMethod;
+      const pickupMethodRaw = String(body.pickup_payment_method || 'cash').trim().toLowerCase();
+      const pickupMethod = pickupMethodRaw === 'split' ? 'split' : normalizePaymentMethod(pickupMethodRaw);
 
       nextDeposit = Math.max(0, roundCurrency(Number(body.insurance_deposit !== undefined ? body.insurance_deposit : (body.deposit !== undefined ? body.deposit : bookingPaidNum))));
       nextPaid = roundCurrency(bookingPaidNum + pickupPaidNum);
@@ -4270,8 +4270,44 @@ async function updateRental(id, body = {}, user = null, req = null) {
         else if (method === 'customer_credit') customerCreditAmount = roundCurrency(customerCreditAmount + amt);
         else cashAmount = roundCurrency(cashAmount + amt);
       };
-      addBucket(safeBookingMethod, bookingPaidNum);
-      addBucket(safePickupMethod, pickupPaidNum);
+
+      let cleanDepositSplits = [];
+      if (bookingMethod === 'split' && Array.isArray(body.deposit_splits)) {
+        cleanDepositSplits = body.deposit_splits
+          .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: roundCurrency(Number(s.amount || 0)) }))
+          .filter((s) => Number.isFinite(s.amount) && s.amount > 0);
+      }
+      if (bookingMethod === 'split' && cleanDepositSplits.length > 0) {
+        const depSplitsSum = roundCurrency(cleanDepositSplits.reduce((sum, s) => sum + s.amount, 0));
+        if (bookingPaidNum > 0 && Math.abs(depSplitsSum - bookingPaidNum) > 0.05) {
+          const err = new Error(`مجموع تقسيم العربون (${depSplitsSum}) يجب أن يساوي قيمة العربون (${bookingPaidNum})`);
+          err.statusCode = 400;
+          throw err;
+        }
+        for (const s of cleanDepositSplits) addBucket(s.method, s.amount);
+      } else {
+        const safeBookingMethod = bookingMethod === 'split' ? 'cash' : bookingMethod;
+        addBucket(safeBookingMethod, bookingPaidNum);
+      }
+
+      let cleanPickupSplits = [];
+      if (pickupMethod === 'split' && Array.isArray(body.pickup_splits)) {
+        cleanPickupSplits = body.pickup_splits
+          .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: roundCurrency(Number(s.amount || 0)) }))
+          .filter((s) => Number.isFinite(s.amount) && s.amount > 0);
+      }
+      if (pickupMethod === 'split' && cleanPickupSplits.length > 0) {
+        const pickSplitsSum = roundCurrency(cleanPickupSplits.reduce((sum, s) => sum + s.amount, 0));
+        if (pickupPaidNum > 0 && Math.abs(pickSplitsSum - pickupPaidNum) > 0.05) {
+          const err = new Error(`مجموع تقسيم دفعة الاستلام (${pickSplitsSum}) يجب أن يساوي قيمة دفعة الاستلام (${pickupPaidNum})`);
+          err.statusCode = 400;
+          throw err;
+        }
+        for (const s of cleanPickupSplits) addBucket(s.method, s.amount);
+      } else {
+        const safePickupMethod = pickupMethod === 'split' ? 'cash' : pickupMethod;
+        addBucket(safePickupMethod, pickupPaidNum);
+      }
 
       const channelBuckets = [];
       if (cashAmount > 0) channelBuckets.push({ method: 'cash', amount: cashAmount });
@@ -4287,11 +4323,11 @@ async function updateRental(id, body = {}, user = null, req = null) {
         nextPaymentMethod = channelBuckets[0].method;
         nextSplitsJson = null;
       } else {
-        nextPaymentMethod = safeBookingMethod;
+        nextPaymentMethod = bookingMethod === 'split' ? 'cash' : bookingMethod;
         nextSplitsJson = null;
       }
 
-      // Sync rental_payments (settlements) with pickupPaidNum
+      // Sync rental_payments (settlements) with pickupPaidNum (supporting split pickup payments)
       const existingSettRowsRes = await tx.query(
         "SELECT id, payment_date FROM rental_payments WHERE rental_id = $1 AND COALESCE(payment_type, 'settlement') = 'settlement' ORDER BY id ASC",
         [primary.id]
@@ -4303,23 +4339,29 @@ async function updateRental(id, body = {}, user = null, req = null) {
       );
       syncSettlementPayments = true;
       if (pickupPaidNum > 0) {
-        const spUuid = newUuid();
         const contractDisplayNo = primary.branch_invoice_number || primary.id;
         const spNotes = `مبلغ الاستلام المعدل عقد #${contractDisplayNo}`;
-        await tx.query(
-          `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
-           VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
-          [primary.id, pickupPaidNum, safePickupMethod, preservedDate, branchId, nextSellerId || primary.seller_id || null, spNotes, spUuid]
-        );
-        settlementPaymentsForSync.push({
-          amount: pickupPaidNum,
-          payment_method: safePickupMethod,
-          payment_type: 'settlement',
-          payment_date: preservedDate,
-          seller_id: nextSellerId || primary.seller_id || null,
-          notes: spNotes,
-          offline_uuid: spUuid,
-        });
+        const rowsToInsert = (pickupMethod === 'split' && cleanPickupSplits.length > 0)
+          ? cleanPickupSplits
+          : [{ method: pickupMethod === 'split' ? 'cash' : pickupMethod, amount: pickupPaidNum }];
+
+        for (const spRow of rowsToInsert) {
+          const spUuid = newUuid();
+          await tx.query(
+            `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+             VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
+            [primary.id, spRow.amount, spRow.method, preservedDate, branchId, nextSellerId || primary.seller_id || null, spNotes, spUuid]
+          );
+          settlementPaymentsForSync.push({
+            amount: spRow.amount,
+            payment_method: spRow.method,
+            payment_type: 'settlement',
+            payment_date: preservedDate,
+            seller_id: nextSellerId || primary.seller_id || null,
+            notes: spNotes,
+            offline_uuid: spUuid,
+          });
+        }
       }
     } else {
       nextPaid = body.paid_amount !== undefined
