@@ -116,7 +116,7 @@ async function pickupRental(req, res, next) {
 
 async function cancelRental(req, res, next) {
   try {
-    const result = await service.cancelRental(req.params.id, req.user, req);
+    const result = await service.cancelRental(req.params.id, req.body || {}, req.user, req);
     res.json(result);
   } catch (err) {
     next(err);
@@ -145,9 +145,7 @@ async function sellRental(req, res, next) {
   try {
     const result = await service.sellRental(
       req.params.id,
-      req.body.sell_price,
-      req.body.payment_method,
-      req.body.offline_uuid,
+      req.body || {},
       req.user,
       req
     );

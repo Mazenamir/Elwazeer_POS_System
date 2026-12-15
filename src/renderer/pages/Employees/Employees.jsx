@@ -141,6 +141,8 @@ export function Employees() {
   const [selectedEmp, setSelectedEmp] = useState(null);
   const [attendanceLogs, setAttendanceLogs] = useState([]);
   const [loadingAttendance, setLoadingAttendance] = useState(false);
+  const [attendanceMonthFilter, setAttendanceMonthFilter] = useState('');
+  const [attendanceDateFilter, setAttendanceDateFilter] = useState('');
   const [customTime, setCustomTime] = useState('');
 
   // Manual Attendance Modal State
@@ -163,6 +165,17 @@ export function Employees() {
   const [activeSummaryTab, setActiveSummaryTab] = useState('daily');
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [deletingTxId, setDeletingTxId] = useState(null);
+  const [editingTx, setEditingTx] = useState(null);
+  const [editTxAmount, setEditTxAmount] = useState('');
+  const [editTxNotes, setEditTxNotes] = useState('');
+  const [savingTxEdit, setSavingTxEdit] = useState(false);
+  const [deleteAuthTarget, setDeleteAuthTarget] = useState(null);
+  const [deleteAuthPassword, setDeleteAuthPassword] = useState('');
+  const [deleteAuthError, setDeleteAuthError] = useState('');
+  const todayCairoDate = useMemo(
+    () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date()),
+    []
+  );
   const [txForm, setTxForm] = useState(() => ({
     type: canCreateAdvance ? 'advance' : 'deduction',
     amount: '',
@@ -508,13 +521,14 @@ export function Employees() {
 
   const formatTime = (timeStr) => formatTimeAmPm(timeStr);
 
-  // Open Attendance Modal
-  const openAttendanceModal = async (emp) => {
-    setSelectedEmp(emp);
-    setShowAttendanceModal(true);
+  const fetchAttendanceLogs = async (empId, filters = {}) => {
     setLoadingAttendance(true);
     try {
-      const res = await client.get(`/employees/${emp.id}/attendance-report`);
+      const qs = new URLSearchParams();
+      if (filters.date) qs.set('date', filters.date);
+      else if (filters.month) qs.set('month', filters.month);
+      const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+      const res = await client.get(`/employees/${empId}/attendance-report${queryStr}`);
       const payload = res?.data || res || {};
       setAttendanceLogs(
         payload.daily_attendance ||
@@ -526,6 +540,19 @@ export function Employees() {
     } finally {
       setLoadingAttendance(false);
     }
+  };
+
+  // Open Attendance Modal
+  const openAttendanceModal = async (emp, preserveFilters = false) => {
+    setSelectedEmp(emp);
+    setShowAttendanceModal(true);
+    const nextMonth = preserveFilters ? attendanceMonthFilter : '';
+    const nextDate = preserveFilters ? attendanceDateFilter : '';
+    if (!preserveFilters) {
+      setAttendanceMonthFilter('');
+      setAttendanceDateFilter('');
+    }
+    await fetchAttendanceLogs(emp.id, { month: nextMonth, date: nextDate });
   };
 
   // Quick Attendance Toggle
@@ -573,7 +600,7 @@ export function Employees() {
 
       loadEmployees();
       if (selectedEmp?.id === emp.id) {
-        openAttendanceModal(emp);
+        openAttendanceModal(emp, true);
       }
     } catch (err) {
       toast({
@@ -762,6 +789,91 @@ export function Employees() {
     }
   };
 
+  const openEditTxModal = (tx, source = 'summary') => {
+    if (!tx?.id) return;
+    setEditingTx({ ...tx, source });
+    setEditTxAmount(String(tx.amount ?? ''));
+    setEditTxNotes(cleanNotes(tx.notes) || '');
+  };
+
+  const refreshSummaryAndPayslipAfterTxChange = async (source) => {
+    if (source === 'summary' && summaryEmp) {
+      const pwd = salaryPassword || txForm.salary_password || '';
+      const headers = pwd ? { 'x-salary-password': pwd } : {};
+      const qs = new URLSearchParams();
+      if (txForm.type === 'advance') qs.set('type', 'advance');
+      if (selectedMonth) qs.set('month', selectedMonth);
+      const res = await client.get(`/employees/${summaryEmp.id}/summary?${qs.toString()}`, { headers });
+      setSummaryData(res?.data || res || { daily_summary: [], monthly_summary: [], transactions: [] });
+    }
+    if (showPayslipModal && payslipEmp) {
+      await executeOpenPayslip(payslipEmp, salaryPassword || '', payslipMonth);
+    }
+    await loadEmployees(true);
+    window.dispatchEvent(new CustomEvent('elwazeer:payroll-updated'));
+  };
+
+  const handleSaveEditTx = async (e) => {
+    e.preventDefault();
+    if (!editingTx?.id) return;
+    const amt = Number(editTxAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast({ title: 'تنبيه', message: 'يرجى إدخال مبلغ صحيح أكبر من صفر', variant: 'warning' });
+      return;
+    }
+    try {
+      setSavingTxEdit(true);
+      await client.put(`/employee_transactions/${editingTx.id}`, {
+        amount: amt,
+        notes: editTxNotes.trim() || null,
+      });
+      toast({ title: 'تم التعديل', message: 'تم تعديل قيمة الحركة بنجاح وإعادة احتساب الراتب', variant: 'success' });
+      const src = editingTx.source;
+      setEditingTx(null);
+      await refreshSummaryAndPayslipAfterTxChange(src);
+    } catch (err) {
+      toast({ title: 'خطأ', message: err.message || 'تعذر تعديل الحركة المالية', variant: 'danger' });
+    } finally {
+      setSavingTxEdit(false);
+    }
+  };
+
+  const executeDeleteTransaction = async (tx, source = 'summary', providedPassword = '') => {
+    const typeLabel =
+      tx.type === 'advance'
+        ? 'السلفة'
+        : tx.type === 'bonus'
+        ? 'المكافأة'
+        : tx.type === 'deduction'
+        ? 'الخصم'
+        : 'صرف الراتب';
+    try {
+      setDeletingTxId(tx.id);
+      const headers = providedPassword ? { 'x-salary-password': providedPassword } : {};
+      await client.delete(`/employee_transactions/${tx.id}`, { headers });
+      if (providedPassword) {
+        setSalaryPassword(providedPassword);
+      }
+      setDeleteAuthTarget(null);
+      setDeleteAuthPassword('');
+      setDeleteAuthError('');
+      toast({ title: 'تم الحذف', message: `تم حذف ${typeLabel} وإعادة احتساب الراتب`, variant: 'success' });
+      await refreshSummaryAndPayslipAfterTxChange(source);
+    } catch (err) {
+      const errCode = err?.data?.code;
+      if (!isAdmin && (errCode === 'PASSWORD_REQUIRED' || errCode === 'INVALID_PASSWORD' || err?.status === 403)) {
+        setDeleteAuthTarget({ tx, source });
+        setDeleteAuthError(errCode === 'INVALID_PASSWORD' ? (err.message || 'كلمة المرور غير صحيحة') : (errCode === 'PASSWORD_REQUIRED' ? '' : (err.message || '')));
+        if (!providedPassword && errCode === 'PASSWORD_REQUIRED') {
+          return;
+        }
+      }
+      toast({ title: 'خطأ', message: err.message || 'تعذر حذف الحركة المالية', variant: 'danger' });
+    } finally {
+      setDeletingTxId(null);
+    }
+  };
+
   const handleDeleteTransaction = async (tx, source = 'summary') => {
     if (!tx?.id) return;
     const isAdvance = tx.type === 'advance';
@@ -781,32 +893,16 @@ export function Employees() {
         : tx.type === 'deduction'
         ? 'الخصم'
         : 'صرف الراتب';
+    if (!isAdmin && !salaryPassword) {
+      setDeleteAuthTarget({ tx, source });
+      setDeleteAuthPassword('');
+      setDeleteAuthError('');
+      return;
+    }
     if (!window.confirm(`هل أنت متأكد من حذف ${typeLabel} بقيمة ${formatCurrency(tx.amount)}؟`)) {
       return;
     }
-    try {
-      setDeletingTxId(tx.id);
-      await client.delete(`/employee_transactions/${tx.id}`);
-      toast({ title: 'تم الحذف', message: `تم حذف ${typeLabel} وإعادة احتساب الراتب`, variant: 'success' });
-      if (source === 'summary' && summaryEmp) {
-        const pwd = salaryPassword || txForm.salary_password || '';
-        const headers = pwd ? { 'x-salary-password': pwd } : {};
-        const qs = new URLSearchParams();
-        if (txForm.type === 'advance') qs.set('type', 'advance');
-        if (selectedMonth) qs.set('month', selectedMonth);
-        const res = await client.get(`/employees/${summaryEmp.id}/summary?${qs.toString()}`, { headers });
-        setSummaryData(res?.data || res || { daily_summary: [], monthly_summary: [], transactions: [] });
-      }
-      if (showPayslipModal && payslipEmp) {
-        await executeOpenPayslip(payslipEmp, salaryPassword || '', payslipMonth);
-      }
-      await loadEmployees(true);
-      window.dispatchEvent(new CustomEvent('elwazeer:payroll-updated'));
-    } catch (err) {
-      toast({ title: 'خطأ', message: err.message || 'تعذر حذف الحركة المالية', variant: 'danger' });
-    } finally {
-      setDeletingTxId(null);
-    }
+    await executeDeleteTransaction(tx, source, salaryPassword || '');
   };
 
   const buildAdjFormFromPayslip = (raw) => {
@@ -2186,6 +2282,51 @@ export function Employees() {
             </Button>
           </div>
 
+          {/* Filter bar by Month & Day */}
+          <div className="p-3 rounded-2xl bg-white border border-slate-200 flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[140px]">
+              <label className="block text-[11px] font-black text-slate-600 mb-1">فلتر حسب الشهر</label>
+              <Input
+                type="month"
+                value={attendanceMonthFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAttendanceMonthFilter(val);
+                  if (val) setAttendanceDateFilter('');
+                  if (selectedEmp?.id) fetchAttendanceLogs(selectedEmp.id, { month: val, date: '' });
+                }}
+                className="h-9 text-xs tabular-nums"
+              />
+            </div>
+            <div className="flex-1 min-w-[140px]">
+              <label className="block text-[11px] font-black text-slate-600 mb-1">فلتر حسب اليوم</label>
+              <Input
+                type="date"
+                value={attendanceDateFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAttendanceDateFilter(val);
+                  if (val) setAttendanceMonthFilter(val.slice(0, 7));
+                  if (selectedEmp?.id) fetchAttendanceLogs(selectedEmp.id, { month: val ? val.slice(0, 7) : attendanceMonthFilter, date: val });
+                }}
+                className="h-9 text-xs tabular-nums"
+              />
+            </div>
+            {(attendanceMonthFilter || attendanceDateFilter) && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setAttendanceMonthFilter('');
+                  setAttendanceDateFilter('');
+                  if (selectedEmp?.id) fetchAttendanceLogs(selectedEmp.id, { month: '', date: '' });
+                }}
+              >
+                مسح الفلتر
+              </Button>
+            )}
+          </div>
+
           {/* Attendance History Table */}
           <div className="overflow-x-auto max-h-96 border border-slate-200 rounded-2xl">
             <table className="w-full text-right border-collapse text-xs">
@@ -2515,7 +2656,7 @@ export function Employees() {
                         <th className="py-2.5 px-3 font-black text-slate-700">المبلغ</th>
                         <th className="py-2.5 px-3 font-black text-slate-700">طريقة الصرف</th>
                         <th className="py-2.5 px-3 font-black text-slate-700">الملاحظات</th>
-                        <th className="py-2.5 px-3 font-black text-slate-700 text-center">حذف</th>
+                        <th className="py-2.5 px-3 font-black text-slate-700 text-center">إجراءات</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-bold">
@@ -2534,6 +2675,11 @@ export function Employees() {
                       ) : (
                         displayedTransactions.map((tx) => {
                           const canDeleteTx = tx.type === 'advance' ? canCreateAdvance : canExecutePayroll;
+                          const txDateStr = String(tx.transaction_date || tx.date || '').slice(0, 10);
+                          const isSameDayAdvance = tx.type === 'advance' && txDateStr === todayCairoDate;
+                          const canEditTx = tx.type === 'advance'
+                            ? Boolean(isAdmin || (canCreateAdvance && isSameDayAdvance))
+                            : Boolean(isAdmin);
                           const typeBadge =
                             tx.type === 'advance'
                               ? { label: 'سلفة', cls: 'bg-amber-50 text-amber-800 border-amber-200' }
@@ -2566,20 +2712,33 @@ export function Employees() {
                                 {cleanNotes(tx.notes) || '-'}
                               </td>
                               <td className="py-2.5 px-3 text-center">
-                                {canDeleteTx ? (
-                                  <button
-                                    type="button"
-                                    disabled={deletingTxId === tx.id}
-                                    onClick={() => handleDeleteTransaction(tx, 'summary')}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-black bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50"
-                                    title="حذف الحركة نهائياً"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    <span>{deletingTxId === tx.id ? 'جارِ الحذف...' : 'حذف'}</span>
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-300 text-[11px]">-</span>
-                                )}
+                                <div className="inline-flex items-center justify-center gap-1.5">
+                                  {canEditTx && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditTxModal(tx, 'summary')}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-black bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
+                                      title={tx.type === 'advance' && !isAdmin ? 'تعديل سلفة اليوم' : 'تعديل الحركة'}
+                                    >
+                                      <Edit className="w-3.5 h-3.5" />
+                                      <span>تعديل</span>
+                                    </button>
+                                  )}
+                                  {canDeleteTx ? (
+                                    <button
+                                      type="button"
+                                      disabled={deletingTxId === tx.id}
+                                      onClick={() => handleDeleteTransaction(tx, 'summary')}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-black bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                                      title={!isAdmin ? 'حذف الحركة (يتطلب كلمة المرور)' : 'حذف الحركة نهائياً'}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>{deletingTxId === tx.id ? 'جارِ الحذف...' : 'حذف'}</span>
+                                    </button>
+                                  ) : (
+                                    !canEditTx && <span className="text-slate-300 text-[11px]">-</span>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -3171,6 +3330,10 @@ export function Employees() {
                   <div className="max-h-40 overflow-y-auto divide-y divide-slate-200/70 bg-white rounded-xl border border-slate-200">
                     {items.map((item) => {
                       const canDel = item.type === 'advance' ? canCreateAdvance : canExecutePayroll;
+                      const itemDateStr = String(item.date || item.transaction_date || '').slice(0, 10);
+                      const canEditItem = item.type === 'advance'
+                        ? Boolean(isAdmin || (canCreateAdvance && itemDateStr === todayCairoDate))
+                        : Boolean(isAdmin);
                       return (
                         <div key={`${item.type}_${item.id}`} className="flex items-center justify-between gap-2 px-3 py-2">
                           <div className="flex items-center gap-2 min-w-0">
@@ -3187,18 +3350,31 @@ export function Employees() {
                               </span>
                             )}
                           </div>
-                          {canDel && (
-                            <button
-                              type="button"
-                              disabled={deletingTxId === item.id}
-                              onClick={() => handleDeleteTransaction(item, 'payslip')}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-black bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 shrink-0 disabled:opacity-50"
-                              title="حذف الحركة"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              <span>{deletingTxId === item.id ? '...' : 'حذف'}</span>
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {canEditItem && (
+                              <button
+                                type="button"
+                                onClick={() => openEditTxModal(item, 'payslip')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-black bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
+                                title="تعديل"
+                              >
+                                <Edit className="w-3 h-3" />
+                                <span>تعديل</span>
+                              </button>
+                            )}
+                            {canDel && (
+                              <button
+                                type="button"
+                                disabled={deletingTxId === item.id}
+                                onClick={() => handleDeleteTransaction(item, 'payslip')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-black bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-50"
+                                title={!isAdmin ? 'حذف الحركة (يتطلب كلمة المرور)' : 'حذف الحركة'}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{deletingTxId === item.id ? '...' : 'حذف'}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -3501,6 +3677,100 @@ export function Employees() {
             </Button>
             <Button type="submit" variant="primary" isLoading={manualSubmitting}>
               حفظ البصمة يدوياً
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Edit Same-Day Advance / Transaction Modal */}
+      <Modal
+        isOpen={Boolean(editingTx)}
+        onClose={() => setEditingTx(null)}
+        title="تعديل الحركة المالية / السلفة"
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSaveEditTx} className="space-y-4">
+          <div>
+            <label className="block text-xs font-black text-slate-700 mb-1.5">المبلغ (ج.م) *</label>
+            <Input
+              type="number"
+              min="0.01"
+              step="0.01"
+              required
+              value={editTxAmount}
+              onChange={(e) => setEditTxAmount(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-black text-slate-700 mb-1.5">الملاحظات</label>
+            <Input
+              placeholder="ملاحظات إضافية..."
+              value={editTxNotes}
+              onChange={(e) => setEditTxNotes(e.target.value)}
+            />
+          </div>
+          <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => setEditingTx(null)}>
+              إلغاء
+            </Button>
+            <Button type="submit" variant="primary" isLoading={savingTxEdit}>
+              حفظ التعديل
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Branch Password Prompt Modal for Deleting Advances / Transactions */}
+      <Modal
+        isOpen={Boolean(deleteAuthTarget)}
+        onClose={() => {
+          setDeleteAuthTarget(null);
+          setDeleteAuthPassword('');
+          setDeleteAuthError('');
+        }}
+        title="تأكيد كلمة المرور لحذف الحركة"
+        maxWidth="max-w-md"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!deleteAuthTarget?.tx) return;
+            executeDeleteTransaction(deleteAuthTarget.tx, deleteAuthTarget.source, deleteAuthPassword);
+          }}
+          className="space-y-4"
+        >
+          <p className="text-xs font-bold text-slate-600">
+            حذف {deleteAuthTarget?.tx?.type === 'advance' ? 'السلفة' : 'الحركة المالية'} بقيمة{' '}
+            <span className="font-black text-rose-700">{formatCurrency(deleteAuthTarget?.tx?.amount || 0)}</span> يتطلب إدخال كلمة مرور الرواتب / الإدارة:
+          </p>
+          <div>
+            <label className="block text-xs font-black text-slate-700 mb-1.5">كلمة المرور *</label>
+            <Input
+              type="password"
+              required
+              autoFocus
+              placeholder="أدخل كلمة المرور..."
+              value={deleteAuthPassword}
+              onChange={(e) => setDeleteAuthPassword(e.target.value)}
+            />
+            {deleteAuthError && (
+              <p className="mt-1.5 text-xs font-bold text-rose-600">{deleteAuthError}</p>
+            )}
+          </div>
+          <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setDeleteAuthTarget(null);
+                setDeleteAuthPassword('');
+                setDeleteAuthError('');
+              }}
+            >
+              إلغاء
+            </Button>
+            <Button type="submit" variant="danger" isLoading={deletingTxId === deleteAuthTarget?.tx?.id}>
+              تأكيد الحذف
             </Button>
           </div>
         </form>

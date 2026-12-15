@@ -27,6 +27,7 @@ const ENTITY_DISPATCHERS = {
   employee_transaction: applyHrOperation,
   employee_payroll_adjustment: applyHrOperation,
   employee: applyHrOperation,
+  employee_branch_transfer: applyHrOperation,
 
   order: applyOrderOperation,
   sale: applyOrderOperation,

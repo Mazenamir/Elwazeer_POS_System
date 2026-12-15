@@ -268,6 +268,14 @@ async function resolveInventoryIdForSync(tx, candidateId, barcode = null, name =
   const id = toPositiveIntOrNull(candidateId);
   const cleanBc = barcode ? String(barcode).trim() : '';
   const cleanName = name ? String(name).trim() : '';
+  if (cleanBc) {
+    try {
+      const byBc = await tx.query('SELECT id FROM inventory WHERE barcode = $1 ORDER BY is_deleted ASC, id ASC LIMIT 1', [cleanBc]);
+      if (byBc.rows.length) return byBc.rows[0].id;
+      const bySizeBc = await tx.query('SELECT inventory_id FROM inventory_sizes WHERE barcode = $1 ORDER BY id ASC LIMIT 1', [cleanBc]);
+      if (bySizeBc.rows.length) return bySizeBc.rows[0].inventory_id;
+    } catch {}
+  }
   if (id) {
     try {
       const byId = await tx.query('SELECT id, barcode, name FROM inventory WHERE id = $1 LIMIT 1', [id]);
@@ -278,12 +286,6 @@ async function resolveInventoryIdForSync(tx, candidateId, barcode = null, name =
           return row.id;
         }
       }
-    } catch {}
-  }
-  if (cleanBc) {
-    try {
-      const byBc = await tx.query('SELECT id FROM inventory WHERE barcode = $1 ORDER BY is_deleted ASC, id ASC LIMIT 1', [cleanBc]);
-      if (byBc.rows.length) return byBc.rows[0].id;
     } catch {}
   }
   if (cleanName) {

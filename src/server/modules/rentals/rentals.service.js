@@ -20,6 +20,14 @@ const { applyWalletMutationPg } = require('../customers/customers.service');
 const { hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId, getUserAuthorizedBranchIds, isBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
 const { saveBase64ImageIfPresent } = require('../../middleware/upload.middleware');
 
+async function markRentalsPendingSyncIfBranch(tx, rentalIds) {
+  const isBranch = Boolean(config.IS_BRANCH_MODE || tx?._isBranchMode || tx?.sqlite);
+  if (!isBranch || !Array.isArray(rentalIds) || rentalIds.length === 0) return;
+  try {
+    await tx.query('UPDATE rentals SET pending_sync = 1 WHERE id = ANY($1::int[])', [rentalIds]);
+  } catch {}
+}
+
 function resolveTargetRentalBranch(body, branchStocks, user) {
   const firstStockBranch = Array.isArray(branchStocks) && branchStocks[0]?.branch_id;
   const requestedBranchId = Number(body?.branch_id || firstStockBranch || user?.branch_id || config.BRANCH_ID || 1) || 1;
@@ -944,6 +952,7 @@ async function getRentalsSummary(branchIdOrQuery, user) {
   const summary = {
     booked: 0,
     active: 0,
+    active_suits_count: 0,
     returned: 0,
     sold: 0,
     cancelled: 0,
@@ -967,6 +976,14 @@ async function getRentalsSummary(branchIdOrQuery, user) {
     summary.today_returns += (row.today_returns_count || 0);
     summary.today_actions += (row.today_actions_count || 0);
   });
+
+  // Count individual physical suits/pieces currently out with customers (status = 'active')
+  const suitsWhere = [...where, "status = 'active'", 'rental_inventory_id IS NOT NULL'];
+  const suitsRes = await db.query(
+    `SELECT COUNT(*)::int AS cnt FROM rentals WHERE ${suitsWhere.join(' AND ')}`,
+    params
+  );
+  summary.active_suits_count = Number(suitsRes.rows[0]?.cnt || 0);
   return summary;
 }
 
@@ -1038,9 +1055,15 @@ async function listRentals(query = {}, user = null, req = null) {
     where.push(`r.branch_id = $${params.length}`);
   }
 
-  const isUpcomingFilter = query.status === 'upcoming' || query.filter === 'upcoming' || query.upcoming === 'true';
-  const isTodayFilter = query.status === 'today' || query.filter === 'today' || query.tab === 'today';
+  const effectiveFromDate = query.fromDate || query.from_date || query.start_date || null;
+  const effectiveToDate = query.toDate || query.to_date || query.end_date || null;
+  const rawDateField = String(query.dateField || query.date_field || 'pickup_date').trim();
+  const isBookingDateFilter = rawDateField === 'booking_date';
 
+  const isUpcomingFilter = !isBookingDateFilter && (query.status === 'upcoming' || query.filter === 'upcoming' || query.upcoming === 'true');
+  const isTodayFilter = !isBookingDateFilter && (query.status === 'today' || query.filter === 'today' || query.tab === 'today');
+
+  const having = [];
   if (isUpcomingFilter) {
     where.push(`r.status = 'booked' AND r.pickup_date >= ${CAIRO_DATE_SQL}`);
   } else if (query.status === 'today_pickup' || (isTodayFilter && query.today_type === 'pickup')) {
@@ -1050,17 +1073,48 @@ async function listRentals(query = {}, user = null, req = null) {
   } else if (isTodayFilter) {
     where.push(`((r.status = 'booked' AND r.pickup_date = ${CAIRO_DATE_SQL}) OR (r.status = 'active' AND r.return_date = ${CAIRO_DATE_SQL}))`);
   } else if (query.status === 'returned_debt') {
-    where.push(`r.status = 'returned' AND COALESCE(r.remaining, 0) > 0`);
+    where.push(`r.status = 'returned'`);
+    having.push(`SUM(COALESCE(remaining, 0)) > 0`);
   } else if (query.status === 'returned_settled') {
-    where.push(`r.status = 'returned' AND COALESCE(r.remaining, 0) <= 0`);
+    where.push(`r.status = 'returned'`);
+    having.push(`SUM(COALESCE(remaining, 0)) <= 0`);
   } else if (query.status && query.status !== 'all') {
-    params.push(query.status);
-    where.push(`r.status = $${params.length}`);
+    const mappedStatus = (isBookingDateFilter && query.status === 'upcoming')
+      ? 'booked'
+      : ((isBookingDateFilter && (query.status === 'today_pickup' || query.status === 'today')) ? null : query.status);
+    if (mappedStatus) {
+      params.push(mappedStatus);
+      where.push(`r.status = $${params.length}`);
+    }
+  }
+  if (query.invoice_number !== undefined && query.invoice_number !== null && String(query.invoice_number).trim() !== '') {
+    const cleanInv = String(query.invoice_number).trim().replace(/^RNT-/i, '').replace(/^#/i, '').trim();
+    if (cleanInv) {
+      params.push(cleanInv);
+      where.push(`(CAST(COALESCE(r.branch_invoice_number, r.id) AS TEXT) = $${params.length} OR CAST(r.id AS TEXT) = $${params.length})`);
+    }
   }
   if (query.search) {
     params.push(likePattern(query.search));
     const pIdx = params.length;
-    where.push(`(c.name ILIKE $${pIdx} OR c.phone ILIKE $${pIdx} OR r.id::text ILIKE $${pIdx} OR COALESCE(r.branch_invoice_number, r.id)::text ILIKE $${pIdx} OR ri.name ILIKE $${pIdx} OR ri.barcode ILIKE $${pIdx})`);
+    where.push(`(
+      c.name ILIKE $${pIdx}
+      OR c.phone ILIKE $${pIdx}
+      OR r.id::text ILIKE $${pIdx}
+      OR COALESCE(r.branch_invoice_number, r.id)::text ILIKE $${pIdx}
+      OR ri.name ILIKE $${pIdx}
+      OR ri.barcode ILIKE $${pIdx}
+      OR (
+        r.rental_group_uuid IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM rentals r_s
+          LEFT JOIN rental_inventory ri_s ON r_s.rental_inventory_id = ri_s.id
+          WHERE r_s.rental_group_uuid = r.rental_group_uuid
+            AND (ri_s.name ILIKE $${pIdx} OR ri_s.barcode ILIKE $${pIdx})
+        )
+      )
+    )`);
   }
   if (query.id) {
     params.push(likePattern(query.id));
@@ -1078,25 +1132,24 @@ async function listRentals(query = {}, user = null, req = null) {
     params.push(likePattern(query.national_id));
     where.push(`r.national_id ILIKE $${params.length}`);
   }
-  const effectiveFromDate = query.fromDate || query.from_date || query.start_date || null;
-  const effectiveToDate = query.toDate || query.to_date || query.end_date || null;
-  const rawDateField = String(query.dateField || query.date_field || 'pickup_date').trim();
   const dateColumn = rawDateField === 'return_date'
-    ? 'r.return_date'
-    : (rawDateField === 'booking_date' ? 'r.booking_date' : 'r.pickup_date');
+    ? 'r.return_date::date'
+    : (rawDateField === 'booking_date' ? 'r.booking_date::date' : 'r.pickup_date::date');
   if (effectiveFromDate) {
     params.push(dateOnly(effectiveFromDate));
     where.push(`${dateColumn} >= $${params.length}::date`);
   }
   if (effectiveToDate) {
     params.push(dateOnly(effectiveToDate));
-    where.push(`${dateColumn} < ($${params.length}::date + INTERVAL '1 day')`);
+    where.push(`${dateColumn} <= $${params.length}::date`);
   }
 
   const whereClause = ` WHERE ${where.join(' AND ')}`;
+  const havingClause = having.length ? ` HAVING ${having.join(' AND ')}` : '';
   const groupedWhereClause = `${whereClause}
     ) rental_rows
     GROUP BY rental_group_key
+    ${havingClause}
   `;
 
   let queryStr = `
@@ -1170,7 +1223,7 @@ async function listRentals(query = {}, user = null, req = null) {
       ) ORDER BY id) as items
     ${selectFrom}
     ${groupedWhereClause}
-    ${isUpcomingFilter ? 'ORDER BY MIN(pickup_date) ASC, MIN(id) ASC' : 'ORDER BY MIN(pickup_date) DESC, MIN(id) DESC'}
+    ${isUpcomingFilter ? 'ORDER BY MIN(pickup_date) ASC, COALESCE(MIN(branch_invoice_number), MIN(id)) DESC' : 'ORDER BY COALESCE(MIN(branch_invoice_number), MIN(id)) DESC, MIN(id) DESC'}
   `;
 
   const countQuery = `
@@ -1183,6 +1236,63 @@ async function listRentals(query = {}, user = null, req = null) {
   `;
 
   const queryParams = [...params];
+
+  const attachSettlementPayments = async (rowsToEnrich) => {
+    if (!rowsToEnrich || rowsToEnrich.length === 0) return rowsToEnrich;
+    const allIds = [];
+    for (const r of rowsToEnrich) {
+      if (Array.isArray(r.rental_ids) && r.rental_ids.length > 0) {
+        r.rental_ids.forEach((rid) => { if (rid) allIds.push(Number(rid)); });
+      } else if (r.id) {
+        allIds.push(Number(r.id));
+      }
+    }
+    const uniqueIds = Array.from(new Set(allIds.filter((n) => Number.isFinite(n) && n > 0)));
+    if (uniqueIds.length === 0) return rowsToEnrich;
+
+    const pmtByRentalId = new Map();
+    try {
+      const ph = uniqueIds.map((_, idx) => `$${idx + 1}`).join(', ');
+      const { rows: pmtRows } = await db.query(
+        `SELECT id, rental_id, amount, payment_method, COALESCE(payment_type, 'settlement') AS payment_type, payment_date, notes
+         FROM rental_payments
+         WHERE rental_id IN (${ph})
+         ORDER BY id ASC`,
+        uniqueIds
+      );
+      for (const p of pmtRows || []) {
+        const rid = Number(p.rental_id);
+        if (!pmtByRentalId.has(rid)) pmtByRentalId.set(rid, []);
+        pmtByRentalId.get(rid).push(p);
+      }
+    } catch {}
+
+    return rowsToEnrich.map((r) => {
+      const rIds = Array.isArray(r.rental_ids) && r.rental_ids.length > 0 ? r.rental_ids.map(Number) : [Number(r.id)];
+      const pmts = [];
+      for (const rid of rIds) {
+        const list = pmtByRentalId.get(rid);
+        if (list) pmts.push(...list);
+      }
+      const settlementPmts = pmts.filter((p) => (p.payment_type || 'settlement') === 'settlement' && Number(p.amount || 0) > 0);
+      const settlementTotal = roundCurrency(settlementPmts.reduce((s, p) => s + Number(p.amount || 0), 0));
+      const totalPaid = roundCurrency(Number(r.paid_amount || 0));
+      const initialDepositPaid = Math.max(0, roundCurrency(totalPaid - settlementTotal));
+      let settlementMethod = 'cash';
+      if (settlementPmts.length > 0) {
+        const methods = Array.from(new Set(settlementPmts.map((p) => normalizePaymentMethod(p.payment_method || 'cash'))));
+        settlementMethod = methods.length === 1 ? methods[0] : 'split';
+      }
+      return {
+        ...r,
+        booking_date: r.booking_date ? dateOnly(r.booking_date) : null,
+        settlement_payments: settlementPmts,
+        pickup_paid_amount: settlementTotal,
+        pickup_payment_method: settlementMethod,
+        initial_booking_paid: initialDepositPaid,
+      };
+    });
+  };
 
   const normalizeRentalRows = (rawRows) => {
     return (rawRows || []).map((r) => {
@@ -1210,7 +1320,9 @@ async function listRentals(query = {}, user = null, req = null) {
       }
       return {
         ...r,
+        rental_ids: rentalIds,
         inventory_name: r.inventory_name || allItems[0]?.name || allItems[0]?.product_name || 'قطعة تأجير',
+        booking_date: r.booking_date ? dateOnly(r.booking_date) : null,
         pickup_date: dateOnly(r.pickup_date),
         return_date: dateOnly(r.return_date),
         actual_return_date: r.actual_return_date ? dateOnly(r.actual_return_date) : null,
@@ -1228,11 +1340,12 @@ async function listRentals(query = {}, user = null, req = null) {
       db.query(queryStr, queryParams),
       db.query(countQuery, params),
     ]);
-    return paginatedPayload(normalizeRentalRows(dataRes.rows), countRes.rows[0]?.total || 0, pagination);
+    const normalized = await attachSettlementPayments(normalizeRentalRows(dataRes.rows));
+    return paginatedPayload(normalized, countRes.rows[0]?.total || 0, pagination);
   }
 
   const { rows } = await db.query(queryStr, queryParams);
-  return normalizeRentalRows(rows);
+  return await attachSettlementPayments(normalizeRentalRows(rows));
 }
 
 async function createRental(body, user, req) {
@@ -1404,7 +1517,7 @@ async function createRental(body, user, req) {
     const inventoryMetaById = new Map();
     if (sortedItemIds.length > 0) {
       const existingItems = await tx.query(
-        'SELECT id, name, barcode FROM rental_inventory WHERE id = ANY($1::int[]) AND is_deleted = FALSE',
+        'SELECT id, name, barcode, size_cut, color FROM rental_inventory WHERE id = ANY($1::int[]) AND is_deleted = FALSE',
         [sortedItemIds]
       );
       if (existingItems.rows.length !== sortedItemIds.length) {
@@ -1415,7 +1528,12 @@ async function createRental(body, user, req) {
         throw err;
       }
       existingItems.rows.forEach((row) => {
-        inventoryMetaById.set(Number(row.id), { name: row.name, barcode: row.barcode });
+        inventoryMetaById.set(Number(row.id), {
+          name: row.name,
+          barcode: row.barcode,
+          size_cut: row.size_cut,
+          color: row.color,
+        });
       });
     }
 
@@ -1597,6 +1715,8 @@ async function createRental(body, user, req) {
           rental_inventory_id: itemId,
           rental_inventory_barcode: itemMeta?.barcode || null,
           rental_inventory_name: itemMeta?.name || null,
+          rental_inventory_size_cut: itemMeta?.size_cut || null,
+          rental_inventory_color: itemMeta?.color || null,
           branch_id: b_id,
           branch_invoice_number: branchInvoiceNumber,
           pickup_date: cleanPickupDate,
@@ -1686,6 +1806,7 @@ async function pickupRental(id, user) {
     }
 
     await tx.query("UPDATE rentals SET status = 'active', actual_pickup_date = CURRENT_TIMESTAMP WHERE id = ANY($1::int[])", [rentals.map((r) => r.id)]);
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
 
     await queueSyncOperation(tx, null, 'rental_status', 'pickup', rentals[0].id, branchId, {
       id: rentals[0].id,
@@ -1713,10 +1834,22 @@ async function pickupRental(id, user) {
   return { success: true };
 }
 
-async function cancelRental(id, user, req) {
+async function cancelRental(id, bodyOrUser = {}, maybeUser = null, maybeReq = null) {
+  let body = {};
+  let user = maybeUser;
+  let req = maybeReq;
+  if (bodyOrUser && (bodyOrUser.username || bodyOrUser.role || bodyOrUser.branch_scope) && !maybeUser) {
+    user = bodyOrUser;
+    req = maybeReq;
+  } else if (bodyOrUser && typeof bodyOrUser === 'object') {
+    body = bodyOrUser;
+  }
+
   await db.transaction(async (tx) => {
     const rentals = await getRentalGroupRows(tx, id, { forUpdate: true });
-    const branchId = rentals[0].branch_id;
+    const primary = rentals[0];
+    const branchId = primary.branch_id;
+    const contractNo = primary.branch_invoice_number || primary.id;
 
     if (user && !hasBranchAccess(user, branchId)) {
       const err = new Error('Unauthorized');
@@ -1730,26 +1863,75 @@ async function cancelRental(id, user, req) {
       throw err;
     }
 
-    await tx.query("UPDATE rentals SET status = 'cancelled' WHERE id = ANY($1::int[])", [rentals.map((r) => r.id)]);
-    await recalculateCustomerTotalSpent(tx, rentals[0].customer_id);
+    const { rows: custRows } = await tx.query('SELECT name FROM customers WHERE id = $1 LIMIT 1', [primary.customer_id]);
+    const customerName = custRows[0]?.name || 'عميل';
+
+    // Total actually collected on this booking (initial paid + any settlement payments)
+    const { rows: pmtSumRows } = await tx.query(
+      `SELECT COALESCE(SUM(amount), 0) AS settled_sum
+       FROM rental_payments
+       WHERE rental_id = ANY($1::int[])`,
+      [rentals.map((r) => r.id)]
+    );
+    const totalPaidOnContract = roundCurrency(Number(primary.paid_amount || primary.deposit || 0));
+    const hasExplicitRefund = body.refund_amount !== undefined && body.refund_amount !== null && body.refund_amount !== '';
+    const rawRefund = hasExplicitRefund
+      ? Math.max(0, roundCurrency(Number(body.refund_amount || 0)))
+      : totalPaidOnContract;
+    const refundAmount = Math.min(rawRefund, Math.max(totalPaidOnContract, Number(pmtSumRows[0]?.settled_sum || 0)));
+    const refundMethod = normalizePaymentMethod(body.refund_method || primary.payment_method || 'cash');
+    const safeRefundMethod = refundMethod === 'split' ? 'cash' : refundMethod;
+    const cancelNotes = String(body.notes || '').trim();
+    const refundNote = `مرتجع إلغاء حجز إيجار عقد #${contractNo} - العميل ${customerName}${cancelNotes ? ` (${cancelNotes})` : ''}`;
+
+    await tx.query(
+      `UPDATE rentals
+       SET status = 'cancelled',
+           notes = CASE WHEN $2 <> '' THEN TRIM(COALESCE(notes, '') || ' | ' || $2) ELSE notes END
+       WHERE id = ANY($1::int[])`,
+      [rentals.map((r) => r.id), cancelNotes ? `[إلغاء الحجز: ${cancelNotes}]` : '[تم إلغاء الحجز]']
+    );
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
+
+    let refundOfflineUuid = null;
+    if (refundAmount > 0) {
+      refundOfflineUuid = newUuid();
+      const cairoNow = await getDatabaseCairoNow(tx);
+      const refundDate = cairoNow.iso_local || new Date().toISOString();
+      await tx.query(
+        `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+         VALUES ($1, $2, $3, 'cancellation_refund', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
+        [primary.id, -refundAmount, safeRefundMethod, refundDate, branchId, user?.employee_id || primary.seller_id || null, refundNote, refundOfflineUuid]
+      );
+    }
+
+    await recalculateCustomerTotalSpent(tx, primary.customer_id);
 
     if (user) {
       await logActivity(
         user.id,
         user.username,
         'إلغاء حجز إيجار',
-        `تم إلغاء الحجز #${id} (${rentals.length} منتج)`,
+        `تم إلغاء الحجز #${contractNo} (${rentals.length} منتج)${refundAmount > 0 ? ` مع رد مبلغ ${refundAmount} ج.م (${safeRefundMethod})` : ''}`,
         'Rental',
         branchId
       );
     }
 
-    for (const rental of rentals) {
-      await queueSyncOperation(tx, req, 'rental_status', 'cancel', rental.id, rental.branch_id, {
-        rental_id: rental.id,
-        rental_offline_uuid: rental.offline_uuid,
-      });
-    }
+    const cairoNowSync = await getDatabaseCairoNow(tx);
+    await queueSyncOperation(tx, req, 'rental_status', 'cancel', primary.id, branchId, {
+      id: primary.id,
+      rental_id: primary.id,
+      rental_offline_uuid: primary.offline_uuid || null,
+      rental_group_uuid: primary.rental_group_uuid || null,
+      rental_ids: rentals.map((r) => r.id),
+      refund_amount: refundAmount,
+      refund_method: safeRefundMethod,
+      refund_notes: refundNote,
+      refund_offline_uuid: refundOfflineUuid,
+      refund_date: cairoNowSync.iso_local || new Date().toISOString(),
+      seller_id: user?.employee_id || primary.seller_id || null,
+    });
   });
 
   return { success: true };
@@ -1947,10 +2129,12 @@ async function returnRental(id, bodyOrFine, user, req) {
       noteAppend = noteAppend ? `${noteAppend} - ${options.notes.trim()}` : options.notes.trim();
     }
 
+    const explicitReturnDate = options.actual_return_date ? dateOnly(options.actual_return_date) : null;
+
     await tx.query(
       `UPDATE rentals
        SET status = 'returned',
-           actual_return_date = ${CAIRO_DATE_SQL},
+           actual_return_date = COALESCE($13::date, ${CAIRO_DATE_SQL}),
            fine_amount = CASE WHEN id = $2 THEN $1 ELSE 0 END,
            remaining = CASE WHEN id = $2 THEN $4 ELSE 0 END,
            paid_amount = CASE WHEN id = $2 THEN $6 ELSE paid_amount END,
@@ -1978,8 +2162,20 @@ async function returnRental(id, bodyOrFine, user, req) {
         currentBank,
         finalPaymentMethod,
         finalSplitsJson,
+        explicitReturnDate,
       ]
     );
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
+
+    const rentalInvIds = rentals.map((r) => r.rental_inventory_id).filter(Boolean);
+    const invMetaMap = new Map();
+    if (rentalInvIds.length > 0) {
+      const { rows: invMetaRows } = await tx.query(
+        'SELECT id, barcode, name, size_cut, color FROM rental_inventory WHERE id = ANY($1::int[])',
+        [rentalInvIds]
+      );
+      invMetaRows.forEach((m) => invMetaMap.set(Number(m.id), m));
+    }
 
     for (const rental of rentals) {
       if (!rental.rental_inventory_id) continue;
@@ -1989,13 +2185,24 @@ async function returnRental(id, bodyOrFine, user, req) {
       );
     }
 
+    const syncSettledPayments = [];
+    const cairoReturnNow = await getDatabaseCairoNow(tx);
     if (collectedPaymentsOnReturn.length > 0) {
       for (const cp of collectedPaymentsOnReturn) {
+        const spUuid = newUuid();
         await tx.query(
-          `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-           VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
-          [rentals[0].id, cp.amount, cp.method, branchId, user?.employee_id || rentals[0].seller_id || null, noteAppend]
+          `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+           VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
+          [rentals[0].id, cp.amount, cp.method, cairoReturnNow.iso_local || null, branchId, user?.employee_id || rentals[0].seller_id || null, noteAppend, spUuid]
         );
+        syncSettledPayments.push({
+          amount: cp.amount,
+          payment_method: cp.method,
+          payment_type: 'settlement',
+          payment_date: cairoReturnNow.iso_local || null,
+          notes: noteAppend,
+          offline_uuid: spUuid,
+        });
       }
     }
 
@@ -2004,9 +2211,20 @@ async function returnRental(id, bodyOrFine, user, req) {
       offline_uuid: rentals[0].offline_uuid || null,
       rental_group_uuid: rentals[0].rental_group_uuid || null,
       rental_ids: rentals.map((r) => r.id),
-      rental_inventory_ids: rentals.map((r) => r.rental_inventory_id).filter(Boolean),
+      rental_inventory_ids: rentalInvIds,
+      rental_inventory_items: rentalInvIds.map((iid) => {
+        const meta = invMetaMap.get(Number(iid)) || {};
+        return {
+          id: iid,
+          rental_inventory_id: iid,
+          barcode: meta.barcode || null,
+          name: meta.name || null,
+          size_cut: meta.size_cut || null,
+          color: meta.color || null,
+        };
+      }),
       status: 'returned',
-      actual_return_date: options.actual_return_date || (await getDatabaseCairoNow(tx)).date,
+      actual_return_date: options.actual_return_date || cairoReturnNow.date,
       fine_amount: calculatedFine,
       remaining: remainingAfterReturn,
       paid_amount: newPaidAmount,
@@ -2016,10 +2234,11 @@ async function returnRental(id, bodyOrFine, user, req) {
       bank_transfer_amount: currentBank,
       payment_method: finalPaymentMethod,
       payment_splits: finalSplitsJson,
-      ...(collectedAmtOnReturn > 0
+      ...(syncSettledPayments.length > 0
         ? {
+            settled_payments: syncSettledPayments,
             settled_payment_amount: collectedAmtOnReturn,
-            settled_payment_method: collectedPaymentsOnReturn.length === 1 ? collectedPaymentsOnReturn[0].method : finalPaymentMethod,
+            settled_payment_method: syncSettledPayments.length === 1 ? syncSettledPayments[0].payment_method : finalPaymentMethod,
             settled_payment_notes: noteAppend,
             seller_id: user?.employee_id || rentals[0].seller_id || null,
           }
@@ -2102,10 +2321,12 @@ async function settleRentalPayment(id, body, user, req) {
       else currentCash = prevPaid;
     }
 
+    const settlementEntries = [];
     if (Array.isArray(payment_splits) && payment_splits.length > 0) {
       for (const s of payment_splits) {
         const m = normalizePaymentMethod(s.method || s.payment_method || s.id || 'cash');
         const a = roundCurrency(Number(s.amount || 0));
+        if (a > 0) settlementEntries.push({ method: m, amount: a });
         if (m === 'card') currentCard += a;
         else if (m === 'bank_transfer') currentBank += a;
         else if (m === 'wallet') currentWallet += a;
@@ -2117,6 +2338,7 @@ async function settleRentalPayment(id, body, user, req) {
       }
     } else {
       const normMethod = normalizePaymentMethod(payment_method || 'cash');
+      if (pay > 0) settlementEntries.push({ method: normMethod, amount: pay });
       if (normMethod === 'card') currentCard += pay;
       else if (normMethod === 'bank_transfer') currentBank += pay;
       else if (normMethod === 'wallet') currentWallet += pay;
@@ -2195,12 +2417,26 @@ async function settleRentalPayment(id, body, user, req) {
         currentCustomerCredit,
       ]
     );
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
 
-    await tx.query(
-      `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-       VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
-      [rentals[0].id, pay, finalPaymentMethod, branchId, user?.employee_id || rentals[0].seller_id, noteMsg]
-    );
+    const cairoSettleNow = await getDatabaseCairoNow(tx);
+    const syncSettledPayments = [];
+    for (const se of settlementEntries) {
+      const spUuid = newUuid();
+      await tx.query(
+        `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+         VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
+        [rentals[0].id, se.amount, se.method, cairoSettleNow.iso_local || null, branchId, user?.employee_id || rentals[0].seller_id, noteMsg, spUuid]
+      );
+      syncSettledPayments.push({
+        amount: se.amount,
+        payment_method: se.method,
+        payment_type: 'settlement',
+        payment_date: cairoSettleNow.iso_local || null,
+        notes: noteMsg,
+        offline_uuid: spUuid,
+      });
+    }
 
     await queueSyncOperation(tx, req, 'rental', 'update', rentals[0].id, branchId, {
       id: rentals[0].id,
@@ -2215,7 +2451,9 @@ async function settleRentalPayment(id, body, user, req) {
       bank_transfer_amount: currentBank,
       payment_method: finalPaymentMethod,
       payment_splits: finalSplitsJson,
+      settled_payments: syncSettledPayments,
       settled_payment_amount: pay,
+      settled_payment_method: settlementEntries[0]?.method || normalizePaymentMethod(payment_method || 'cash'),
       settled_payment_notes: noteMsg,
       seller_id: user?.employee_id || rentals[0].seller_id || null,
     });
@@ -2237,14 +2475,38 @@ async function settleRentalPayment(id, body, user, req) {
   return { success: true, remaining: updatedRemaining, paid_amount: newPaidAmount, payment_method: finalPaymentMethod };
 }
 
-async function sellRental(id, sellPrice, paymentMethod, offlineUuid, user, req) {
-  let priceVal = sellPrice;
-  let methodVal = paymentMethod;
-  if (typeof sellPrice === 'object' && sellPrice !== null) {
-    priceVal = sellPrice.sell_price ?? sellPrice.price ?? sellPrice.sellPrice;
-    methodVal = sellPrice.payment_method ?? sellPrice.paymentMethod ?? paymentMethod;
+function allocateProportionalShares(totalMap, ratio) {
+  const sold = {};
+  const remaining = {};
+  for (const [key, val] of Object.entries(totalMap)) {
+    const num = Math.max(0, roundCurrency(Number(val || 0)));
+    const soldShare = ratio <= 0 ? 0 : (ratio >= 1 ? num : Math.min(num, roundCurrency(num * ratio)));
+    sold[key] = soldShare;
+    remaining[key] = Math.max(0, roundCurrency(num - soldShare));
   }
-  const price = Number(priceVal);
+  return { sold, remaining };
+}
+
+async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidOrReq, maybeUser, maybeReq) {
+  let body = {};
+  let user = maybeUser;
+  let req = maybeReq;
+
+  if (typeof sellPriceOrBody === 'object' && sellPriceOrBody !== null) {
+    body = sellPriceOrBody;
+    if (maybeUser === undefined) {
+      user = paymentMethodOrUser || null;
+      req = offlineUuidOrReq || null;
+    }
+  } else {
+    body = {
+      sell_price: sellPriceOrBody,
+      payment_method: paymentMethodOrUser,
+      offline_uuid: offlineUuidOrReq,
+    };
+  }
+
+  const price = roundCurrency(Number(body.sell_price ?? body.price ?? body.sellPrice));
   if (!Number.isFinite(price) || price <= 0) {
     const err = new Error('سعر البيع غير صحيح');
     err.statusCode = 400;
@@ -2253,88 +2515,524 @@ async function sellRental(id, sellPrice, paymentMethod, offlineUuid, user, req) 
 
   let createdOrderId;
   let finalPaymentMethod;
+  let soldItems = [];
+  let soldBranchId = null;
+  let soldSellerId = null;
+  let soldBranchInvoiceNumber = null;
+  let deductedPaid = 0;
+  let netAmountDue = price;
+  let isPartial = false;
+  let paymentSplitsJson = null;
+  let r_cash = 0;
+  let r_card = 0;
+  let r_wallet = 0;
+  let r_bank = 0;
+  let r_customer_credit = 0;
 
   await db.transaction(async (tx) => {
-    const rentalRes = await tx.query('SELECT * FROM rentals WHERE id = $1 FOR UPDATE', [id]);
-    if (rentalRes.rows.length === 0) {
-      const err = new Error('Rental not found');
-      err.statusCode = 404;
-      throw err;
-    }
-    const rental = rentalRes.rows[0];
+    const rentals = await getRentalGroupRows(tx, id, { forUpdate: true });
+    const primary = rentals[0];
+    soldBranchId = primary.branch_id;
+    soldSellerId = primary.seller_id || null;
+    soldBranchInvoiceNumber = primary.branch_invoice_number || primary.id;
 
-    if (user && !hasBranchAccess(user, rental.branch_id)) {
+    if (user && !hasBranchAccess(user, primary.branch_id)) {
       const err = new Error('Unauthorized');
       err.statusCode = 403;
       throw err;
     }
 
-    if (rental.status !== 'active') {
-      const err = new Error('Rental is not active');
+    let allCustomItems = [];
+    if (primary.custom_items) {
+      try {
+        const parsed = typeof primary.custom_items === 'string' ? JSON.parse(primary.custom_items) : primary.custom_items;
+        if (Array.isArray(parsed)) allCustomItems = parsed;
+      } catch {}
+    }
+
+    const hasExplicitSelection = Array.isArray(body.selected_rental_ids) || Array.isArray(body.selected_custom_indices);
+    let selectedRows;
+    let unselectedRows;
+    let selectedCustomItems;
+    let remainingCustomItems;
+
+    if (hasExplicitSelection) {
+      const selectedIdSet = new Set(
+        (Array.isArray(body.selected_rental_ids) ? body.selected_rental_ids : [])
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && n > 0)
+      );
+      selectedRows = rentals.filter((r) => selectedIdSet.has(Number(r.id)));
+      unselectedRows = rentals.filter((r) => !selectedIdSet.has(Number(r.id)));
+
+      const selectedCustomIdxSet = new Set(
+        (Array.isArray(body.selected_custom_indices) ? body.selected_custom_indices : [])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n >= 0)
+      );
+      selectedCustomItems = allCustomItems.filter((_, idx) => selectedCustomIdxSet.has(idx));
+      remainingCustomItems = allCustomItems.filter((_, idx) => !selectedCustomIdxSet.has(idx));
+    } else {
+      selectedRows = rentals;
+      unselectedRows = [];
+      selectedCustomItems = allCustomItems;
+      remainingCustomItems = [];
+    }
+
+    const selectedInventoryRows = selectedRows.filter((r) => r.rental_inventory_id);
+    if (selectedRows.length === 0 && selectedCustomItems.length === 0) {
+      const err = new Error('يرجى اختيار قطعة واحدة على الأقل لتحويلها للبيع');
       err.statusCode = 400;
       throw err;
     }
 
-    if (!rental.rental_inventory_id) {
+    if (selectedRows.some((r) => !['active', 'booked'].includes(r.status))) {
+      const err = new Error('لا يمكن تحويل هذا الحجز للبيع (الحالة الحالية لا تسمح بذلك)');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (selectedRows.length > 0 && selectedInventoryRows.length === 0 && selectedCustomItems.length === 0) {
       const err = new Error('Rental inventory item not found');
       err.statusCode = 404;
       throw err;
     }
 
-    const salesInventoryId = await getOrCreateSalesInventoryForRental(tx, rental.rental_inventory_id, price);
-    const orderOfflineUuid = newUuid(offlineUuid);
-    finalPaymentMethod = normalizePaymentMethod(methodVal || rental.payment_method || 'cash');
-    let r_cash = 0;
-    let r_card = 0;
-    let r_wallet = 0;
-    let r_bank = 0;
-    if (finalPaymentMethod === 'cash') r_cash = price;
-    else if (finalPaymentMethod === 'card') r_card = price;
-    else if (finalPaymentMethod === 'wallet') r_wallet = price;
-    else if (finalPaymentMethod === 'bank_transfer') r_bank = price;
+    isPartial = unselectedRows.length > 0 || remainingCustomItems.length > 0;
+    const bookedSelectedInvRows = selectedInventoryRows.filter((r) => r.status === 'booked');
+    const wasBooked = bookedSelectedInvRows.length > 0;
 
+    // Deduct branch rental stock only for selected items that are still 'booked'
+    if (wasBooked) {
+      const sortedForStock = [...bookedSelectedInvRows].sort((a, b) => Number(a.rental_inventory_id) - Number(b.rental_inventory_id));
+      for (const r of sortedForStock) {
+        const stockCheck = await tx.query(
+          'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2 FOR UPDATE',
+          [r.rental_inventory_id, r.branch_id]
+        );
+        if (!stockCheck.rows.length || Number(stockCheck.rows[0].stock_level) < 1) {
+          const err = new Error('رصيد إحدى القطع غير كافٍ في مخزون التأجير لتحويلها للبيع');
+          err.statusCode = 400;
+          throw err;
+        }
+        await tx.query(
+          'UPDATE rental_inventory_branches SET stock_level = stock_level - 1 WHERE rental_inventory_id = $1 AND branch_id = $2',
+          [r.rental_inventory_id, r.branch_id]
+        );
+      }
+    }
+
+    // Load rental inventory metadata for selected inventory rows
+    const uniqueInvIds = Array.from(new Set(selectedInventoryRows.map((r) => Number(r.rental_inventory_id))));
+    const invMetaMap = new Map();
+    if (uniqueInvIds.length > 0) {
+      const { rows: metaRows } = await tx.query(
+        'SELECT id, name, category, size_cut, color, barcode, price FROM rental_inventory WHERE id = ANY($1::int[])',
+        [uniqueInvIds]
+      );
+      metaRows.forEach((m) => invMetaMap.set(Number(m.id), m));
+    }
+
+    // Distribute sell_price proportionally across selected items so item prices sum to sell_price
+    const rawItems = [
+      ...selectedInventoryRows.map((r) => {
+        const meta = invMetaMap.get(Number(r.rental_inventory_id)) || {};
+        return {
+          rental_id: r.id,
+          rental_inventory_id: Number(r.rental_inventory_id),
+          name: meta.name || 'قطعة تأجير',
+          category: meta.category || '',
+          size: meta.size_cut || '',
+          color: meta.color || '',
+          barcode: meta.barcode || '',
+          base_price: Math.max(0, Number(meta.price || 0)),
+          is_custom: false,
+        };
+      }),
+      ...selectedCustomItems.map((ci) => ({
+        rental_id: primary.id,
+        rental_inventory_id: null,
+        name: ci.name || ci.product_name || 'ملحق إضافي',
+        category: ci.category || 'إكسسوار',
+        size: ci.size || '',
+        color: ci.color || '',
+        barcode: '',
+        base_price: Math.max(0, Number(ci.price || 0)),
+        is_custom: true,
+      })),
+    ];
+
+    const totalBaseWeight = rawItems.reduce((s, it) => s + it.base_price, 0);
+    let allocatedSoFar = 0;
+    soldItems = rawItems.map((it, idx) => {
+      let itemPrice;
+      if (idx === rawItems.length - 1) {
+        itemPrice = Math.max(0, roundCurrency(price - allocatedSoFar));
+      } else if (totalBaseWeight > 0) {
+        itemPrice = roundCurrency((it.base_price / totalBaseWeight) * price);
+      } else {
+        itemPrice = roundCurrency(price / rawItems.length);
+      }
+      allocatedSoFar = roundCurrency(allocatedSoFar + itemPrice);
+      return {
+        ...it,
+        quantity: 1,
+        price: itemPrice,
+      };
+    });
+
+    // Deduct previously paid rental deposit/payments so cash drawer never double-counts
+    const alreadyPaid = roundCurrency(Number(primary.paid_amount ?? primary.deposit ?? 0));
+    const defaultDeduct = isPartial ? 0 : Math.min(price, alreadyPaid);
+    const hasExplicitDeduct = body.deduct_paid_amount !== undefined && body.deduct_paid_amount !== null && body.deduct_paid_amount !== '';
+    const requestedDeduct = hasExplicitDeduct ? roundCurrency(Number(body.deduct_paid_amount)) : defaultDeduct;
+    if (!Number.isFinite(requestedDeduct) || requestedDeduct < 0) {
+      const err = new Error('قيمة الخصم من المدفوع مسبقاً غير صالحة');
+      err.statusCode = 400;
+      throw err;
+    }
+    deductedPaid = Math.min(price, alreadyPaid, Math.max(0, requestedDeduct));
+    netAmountDue = Math.max(0, roundCurrency(price - deductedPaid));
+
+    // Calculate payment breakdown strictly for netAmountDue collected now
+    const rawMethod = body.payment_method ?? body.paymentMethod;
+    r_cash = 0;
+    r_card = 0;
+    r_wallet = 0;
+    r_bank = 0;
+    r_customer_credit = 0;
+    paymentSplitsJson = null;
+
+    if (netAmountDue > 0) {
+      if (rawMethod === 'split') {
+        let splits = body.payment_splits;
+        if (typeof splits === 'string') {
+          try { splits = JSON.parse(splits); } catch { splits = []; }
+        }
+        const cleanSplits = Array.isArray(splits)
+          ? splits
+              .map((s) => ({
+                method: normalizePaymentMethod(s.method || s.payment_method || s.id || 'cash'),
+                amount: roundCurrency(Number(s.amount || 0)),
+              }))
+              .filter((s) => Number.isFinite(s.amount) && s.amount > 0)
+          : [];
+
+        if (cleanSplits.length === 0) {
+          const err = new Error('يرجى إدخال تفاصيل الدفع المجزأ بشكل صحيح');
+          err.statusCode = 400;
+          throw err;
+        }
+        const splitsSum = roundCurrency(cleanSplits.reduce((s, x) => s + x.amount, 0));
+        if (Math.abs(splitsSum - netAmountDue) > 0.05) {
+          const err = new Error(`مجموع مبالغ الدفع المجزأ (${splitsSum}) لا يساوي الصافي المطلوب (${netAmountDue})`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        for (const s of cleanSplits) {
+          if (s.method === 'card') r_card = roundCurrency(r_card + s.amount);
+          else if (s.method === 'wallet') r_wallet = roundCurrency(r_wallet + s.amount);
+          else if (s.method === 'bank_transfer') r_bank = roundCurrency(r_bank + s.amount);
+          else if (s.method === 'customer_credit') r_customer_credit = roundCurrency(r_customer_credit + s.amount);
+          else r_cash = roundCurrency(r_cash + s.amount);
+        }
+
+        finalPaymentMethod = cleanSplits.length === 1 ? cleanSplits[0].method : 'split';
+        paymentSplitsJson = cleanSplits.length > 1 ? JSON.stringify(cleanSplits) : null;
+      } else {
+        const normM = normalizePaymentMethod(rawMethod || primary.payment_method || 'cash');
+        finalPaymentMethod = normM === 'split' ? 'cash' : normM;
+        if (finalPaymentMethod === 'card') r_card = netAmountDue;
+        else if (finalPaymentMethod === 'wallet') r_wallet = netAmountDue;
+        else if (finalPaymentMethod === 'bank_transfer') r_bank = netAmountDue;
+        else if (finalPaymentMethod === 'customer_credit') r_customer_credit = netAmountDue;
+        else r_cash = netAmountDue;
+      }
+    } else {
+      const normM = normalizePaymentMethod(rawMethod || primary.payment_method || 'cash');
+      finalPaymentMethod = normM === 'split' ? 'cash' : normM;
+    }
+
+    const orderOfflineUuid = newUuid(body.offline_uuid);
     const orderResult = await tx.query(
       `INSERT INTO orders (
         customer_id, total_amount, order_date, branch_id, payment_method, seller_id,
         paid_amount, change_amount, order_source, branch_invoice_number, offline_uuid,
-        cash_amount, card_amount, wallet_amount, bank_transfer_amount
+        cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, payment_splits
       )
-       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $2, 0, 'rental_sale', NULL, $6, $7, $8, $9, $10)
+       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, 0, 'rental_sale', NULL, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id`,
-      [rental.customer_id, price, rental.branch_id, finalPaymentMethod, rental.seller_id || null, orderOfflineUuid, r_cash, r_card, r_wallet, r_bank]
+      [
+        primary.customer_id,
+        price,
+        primary.branch_id,
+        finalPaymentMethod,
+        primary.seller_id || null,
+        orderOfflineUuid,
+        netAmountDue,
+        r_cash,
+        r_card,
+        r_wallet,
+        r_bank,
+        r_customer_credit,
+        paymentSplitsJson,
+      ]
     );
     createdOrderId = orderResult.rows[0].id;
 
-    await tx.query(
-      'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time) VALUES ($1, $2, $3, $4)',
-      [createdOrderId, salesInventoryId, 1, price]
-    );
+    if (r_customer_credit > 0 && primary.customer_id) {
+      const debitTx = await applyWalletMutationPg(tx, {
+        customerId: primary.customer_id,
+        type: 'payment',
+        direction: 'debit',
+        amount: r_customer_credit,
+        paymentMethod: 'customer_credit',
+        referenceType: 'order',
+        referenceId: createdOrderId,
+        referenceUuid: orderOfflineUuid,
+        branchId: primary.branch_id,
+        createdBy: user?.id || null,
+        notes: `دفع من رصيد المحفظة - تحويل حجز إيجار #${soldBranchInvoiceNumber} لبيع`,
+      });
+      if (debitTx) {
+        await queueSyncOperation(tx, req, 'customer_wallet_transaction', 'create', debitTx.id, primary.branch_id, debitTx);
+      }
+    }
 
-    await tx.query('UPDATE customers SET total_spent = COALESCE(total_spent, 0) + $1 WHERE id = $2', [price, rental.customer_id]);
+    // Create order_items for EVERY selected inventory suit
+    const inventorySoldItems = soldItems.filter((it) => it.rental_inventory_id);
+    for (const it of inventorySoldItems) {
+      const salesInventoryId = await getOrCreateSalesInventoryForRental(tx, it.rental_inventory_id, it.price);
+      await tx.query(
+        'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, size, color) VALUES ($1, $2, $3, $4, $5, $6)',
+        [createdOrderId, salesInventoryId, 1, it.price, it.size || null, it.color || null]
+      );
+    }
 
-    await tx.query(
-      `UPDATE rentals 
-       SET status = 'sold', actual_return_date = ${CAIRO_DATE_SQL}, total_price = $1, sale_order_id = $2 
-       WHERE id = $3`,
-      [price, createdOrderId, id]
-    );
+    let soldGroupUuid = primary.rental_group_uuid || null;
+    let remainingRentalTotal = null;
+    let remainingRentalPaid = null;
+    let remainingRentalBalance = null;
+    const origGroupUuid = primary.rental_group_uuid || newUuid();
+
+    if (!isPartial) {
+      await tx.query(
+        `UPDATE rentals
+         SET status = 'sold',
+             actual_return_date = ${CAIRO_DATE_SQL},
+             total_price = CASE WHEN id = $2 THEN $1 ELSE 0 END,
+             remaining = 0,
+             sale_order_id = $3
+         WHERE id = ANY($4::int[])`,
+        [price, primary.id, createdOrderId, rentals.map((r) => r.id)]
+      );
+    } else {
+      const origTotal = roundCurrency(Number(primary.total_price || 0));
+      const totalItemsCount = Math.max(1, rentals.filter((r) => r.rental_inventory_id).length + allCustomItems.length);
+      const unselectedItemsCount = unselectedRows.filter((r) => r.rental_inventory_id).length + remainingCustomItems.length;
+
+      const hasExplicitRemTotal = body.remaining_rental_total !== undefined && body.remaining_rental_total !== null && body.remaining_rental_total !== '';
+      remainingRentalTotal = hasExplicitRemTotal
+        ? Math.max(0, roundCurrency(Number(body.remaining_rental_total)))
+        : (unselectedRows.length === 0 && remainingCustomItems.length === 0
+            ? 0
+            : roundCurrency(origTotal * (unselectedItemsCount / totalItemsCount)));
+
+      // Seed payment channel buckets if older row lacked breakdown
+      let origCash = Number(primary.cash_amount || 0);
+      let origCard = Number(primary.card_amount || 0);
+      let origWallet = Number(primary.wallet_amount || 0);
+      let origBank = Number(primary.bank_transfer_amount || 0);
+      let origCustCredit = Number(primary.customer_credit_amount || 0);
+      if (origCash === 0 && origCard === 0 && origWallet === 0 && origBank === 0 && origCustCredit === 0 && alreadyPaid > 0) {
+        const om = normalizePaymentMethod(primary.payment_method || 'cash');
+        if (om === 'card') origCard = alreadyPaid;
+        else if (om === 'wallet') origWallet = alreadyPaid;
+        else if (om === 'bank_transfer') origBank = alreadyPaid;
+        else if (om === 'customer_credit') origCustCredit = alreadyPaid;
+        else origCash = alreadyPaid;
+      }
+
+      const deductRatio = alreadyPaid > 0 ? Math.min(1, Math.max(0, deductedPaid / alreadyPaid)) : 0;
+      const { sold: soldBuckets, remaining: remBuckets } = allocateProportionalShares(
+        {
+          paid_amount: alreadyPaid,
+          deposit: Number(primary.deposit || 0),
+          cash_amount: origCash,
+          card_amount: origCard,
+          wallet_amount: origWallet,
+          bank_transfer_amount: origBank,
+          customer_credit_amount: origCustCredit,
+        },
+        deductRatio
+      );
+      // Guarantee exact sum match for paid_amount
+      soldBuckets.paid_amount = deductedPaid;
+      remBuckets.paid_amount = Math.max(0, roundCurrency(alreadyPaid - deductedPaid));
+
+      remainingRentalPaid = remBuckets.paid_amount;
+      remainingRentalBalance = Math.max(0, roundCurrency(remainingRentalTotal - remainingRentalPaid));
+
+      if (unselectedRows.length > 0) {
+        const remainingPrimary = unselectedRows[0];
+        const remCustomJson = remainingCustomItems.length > 0 ? JSON.stringify(remainingCustomItems) : null;
+        await tx.query(
+          `UPDATE rentals
+           SET rental_group_uuid = $1,
+               total_price = $2,
+               paid_amount = $3,
+               deposit = $4,
+               remaining = $5,
+               cash_amount = $6,
+               card_amount = $7,
+               wallet_amount = $8,
+               bank_transfer_amount = $9,
+               customer_credit_amount = $10,
+               custom_items = $11
+           WHERE id = $12`,
+          [
+            origGroupUuid,
+            remainingRentalTotal,
+            remBuckets.paid_amount,
+            remBuckets.deposit,
+            remainingRentalBalance,
+            remBuckets.cash_amount,
+            remBuckets.card_amount,
+            remBuckets.wallet_amount,
+            remBuckets.bank_transfer_amount,
+            remBuckets.customer_credit_amount,
+            remCustomJson,
+            remainingPrimary.id,
+          ]
+        );
+        const remSecondaryIds = unselectedRows.slice(1).map((r) => r.id);
+        if (remSecondaryIds.length > 0) {
+          await tx.query(
+            `UPDATE rentals
+             SET rental_group_uuid = $1,
+                 total_price = 0,
+                 paid_amount = 0,
+                 deposit = 0,
+                 remaining = 0,
+                 cash_amount = 0,
+                 card_amount = 0,
+                 wallet_amount = 0,
+                 bank_transfer_amount = 0,
+                 customer_credit_amount = 0,
+                 custom_items = NULL
+             WHERE id = ANY($2::int[])`,
+            [origGroupUuid, remSecondaryIds]
+          );
+        }
+        if (primary.id !== remainingPrimary.id && remBuckets.paid_amount >= soldBuckets.paid_amount) {
+          await tx.query('UPDATE rental_payments SET rental_id = $1 WHERE rental_id = $2', [remainingPrimary.id, primary.id]);
+        }
+      }
+
+      if (selectedRows.length > 0) {
+        soldGroupUuid = newUuid();
+        const soldPrimary = selectedRows[0];
+        const soldCustomJson = selectedCustomItems.length > 0 ? JSON.stringify(selectedCustomItems) : null;
+        await tx.query(
+          `UPDATE rentals
+           SET status = 'sold',
+               actual_return_date = ${CAIRO_DATE_SQL},
+               rental_group_uuid = $1,
+               total_price = $2,
+               paid_amount = $3,
+               deposit = $4,
+               remaining = 0,
+               cash_amount = $5,
+               card_amount = $6,
+               wallet_amount = $7,
+               bank_transfer_amount = $8,
+               customer_credit_amount = $9,
+               custom_items = $10,
+               sale_order_id = $11
+           WHERE id = $12`,
+          [
+            soldGroupUuid,
+            price,
+            soldBuckets.paid_amount,
+            soldBuckets.deposit,
+            soldBuckets.cash_amount,
+            soldBuckets.card_amount,
+            soldBuckets.wallet_amount,
+            soldBuckets.bank_transfer_amount,
+            soldBuckets.customer_credit_amount,
+            soldCustomJson,
+            createdOrderId,
+            soldPrimary.id,
+          ]
+        );
+        const soldSecondaryIds = selectedRows.slice(1).map((r) => r.id);
+        if (soldSecondaryIds.length > 0) {
+          await tx.query(
+            `UPDATE rentals
+             SET status = 'sold',
+                 actual_return_date = ${CAIRO_DATE_SQL},
+                 rental_group_uuid = $1,
+                 total_price = 0,
+                 paid_amount = 0,
+                 deposit = 0,
+                 remaining = 0,
+                 cash_amount = 0,
+                 card_amount = 0,
+                 wallet_amount = 0,
+                 bank_transfer_amount = 0,
+                 customer_credit_amount = 0,
+                 custom_items = NULL,
+                 sale_order_id = $2
+             WHERE id = ANY($3::int[])`,
+            [soldGroupUuid, createdOrderId, soldSecondaryIds]
+          );
+        }
+      }
+    }
+
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
+
+    await recalculateCustomerTotalSpent(tx, primary.customer_id);
 
     if (user) {
       await logActivity(
         user.id,
         user.username,
         'تحويل إيجار لبيع',
-        `تم تحويل الحجز #${id} إلى بيع بقيمة ${price} ج.م (طلب #${createdOrderId})`,
+        `تم تحويل ${isPartial ? 'جزء من الحجز' : 'الحجز'} #${soldBranchInvoiceNumber} (${soldItems.length} قطعة) إلى بيع بقيمة ${price} ج.م (مخصوم ${deductedPaid} ج.م، الصافي المحصل ${netAmountDue} ج.م - طلب #${createdOrderId})`,
         'Rental',
-        rental.branch_id
+        primary.branch_id
       );
     }
 
-    await queueSyncOperation(tx, req, 'rental_status', 'sell', id, rental.branch_id, {
-      rental_id: rental.id,
-      rental_offline_uuid: rental.offline_uuid,
+    await queueSyncOperation(tx, req, 'rental_status', 'sell', primary.id, primary.branch_id, {
+      rental_id: primary.id,
+      rental_offline_uuid: primary.offline_uuid,
+      rental_group_uuid: primary.rental_group_uuid || origGroupUuid,
+      orig_group_uuid: origGroupUuid,
+      sold_group_uuid: soldGroupUuid,
+      is_partial: isPartial,
+      rental_ids: rentals.map((r) => r.id),
+      selected_rental_ids: selectedRows.map((r) => r.id),
+      selected_offline_uuids: selectedRows.map((r) => r.offline_uuid).filter(Boolean),
+      was_booked: wasBooked,
       sell_price: price,
+      deducted_paid_amount: deductedPaid,
+      net_amount_due: netAmountDue,
+      remaining_rental_total: remainingRentalTotal,
+      remaining_rental_paid: remainingRentalPaid,
+      remaining_rental_balance: remainingRentalBalance,
+      remaining_custom_items: remainingCustomItems,
+      selected_custom_items: selectedCustomItems,
       payment_method: finalPaymentMethod,
+      payment_splits: paymentSplitsJson ? JSON.parse(paymentSplitsJson) : null,
+      cash_amount: r_cash,
+      card_amount: r_card,
+      wallet_amount: r_wallet,
+      bank_transfer_amount: r_bank,
+      customer_credit_amount: r_customer_credit,
+      items: soldItems,
       order_offline_uuid: orderOfflineUuid,
       order_date: new Date().toISOString(),
     });
@@ -2343,9 +3041,22 @@ async function sellRental(id, sellPrice, paymentMethod, offlineUuid, user, req) 
   return {
     success: true,
     orderId: createdOrderId,
-    invoice_number: `RENT#${id}`,
+    order_id: createdOrderId,
+    invoice_number: `RENT#${soldBranchInvoiceNumber || id}`,
+    branch_id: soldBranchId,
+    seller_id: soldSellerId,
     sell_price: price,
+    deducted_paid_amount: deductedPaid,
+    net_amount_due: netAmountDue,
+    is_partial: isPartial,
     payment_method: finalPaymentMethod,
+    payment_splits: paymentSplitsJson ? JSON.parse(paymentSplitsJson) : null,
+    cash_amount: r_cash,
+    card_amount: r_card,
+    wallet_amount: r_wallet,
+    bank_transfer_amount: r_bank,
+    customer_credit_amount: r_customer_credit,
+    items: soldItems,
     order_date: new Date().toISOString(),
   };
 }
@@ -2373,6 +3084,11 @@ async function updateRentalStatus(id, newStatus, options = {}, user = null, req 
     }
 
     const currentStatus = rentals[0].status;
+    if (currentStatus === 'sold') {
+      const err = new Error('لا يمكن تغيير حالة عقد تم تحويله لبيع نهائي');
+      err.statusCode = 400;
+      throw err;
+    }
     if (currentStatus === newStatus) {
       return;
     }
@@ -2422,26 +3138,32 @@ async function updateRentalStatus(id, newStatus, options = {}, user = null, req 
        WHERE id = ANY($3::int[])`,
       [newStatus, noteAppend, rentals.map((r) => r.id)]
     );
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
+
+    if (currentStatus === 'cancelled' || newStatus === 'cancelled') {
+      await recalculateCustomerTotalSpent(tx, rentals[0].customer_id);
+    }
 
     if (user) {
       await logActivity(
         user.id,
         user.username,
         'تعديل حالة حجز',
-        `تم تعديل حالة الحجز #${id} (${rentals.length} منتج) من "${currentStatus}" إلى "${newStatus}"`,
+        `تم تعديل حالة الحجز #${rentals[0].branch_invoice_number || id} (${rentals.length} منتج) من "${currentStatus}" إلى "${newStatus}"`,
         'Rental',
         branchId
       );
     }
 
-    for (const rental of rentals) {
-      await queueSyncOperation(tx, req, 'rental_status', 'update', rental.id, rental.branch_id, {
-        rental_id: rental.id,
-        rental_offline_uuid: rental.offline_uuid,
-        status: newStatus,
-        notes: noteAppend,
-      });
-    }
+    await queueSyncOperation(tx, req, 'rental_status', 'update', rentals[0].id, branchId, {
+      id: rentals[0].id,
+      rental_id: rentals[0].id,
+      rental_offline_uuid: rentals[0].offline_uuid || null,
+      rental_group_uuid: rentals[0].rental_group_uuid || null,
+      rental_ids: rentals.map((r) => r.id),
+      status: newStatus,
+      notes: noteAppend,
+    });
   });
 
   return { success: true, newStatus };
@@ -2474,7 +3196,7 @@ async function handleScanAction(body = {}, user = null) {
   let idFilter = '';
   if (isNumericId) {
     searchParams.push(parseInt(cleanId, 10));
-    idFilter = `OR r.id = $${searchParams.length}`;
+    idFilter = `OR r.id = $${searchParams.length} OR r.branch_invoice_number = $${searchParams.length}`;
   }
 
   const matchingRentals = await db.query(`
@@ -2533,7 +3255,42 @@ async function handleScanAction(body = {}, user = null) {
     };
   }
 
-  const target = matchingRentals.rows[0];
+  let target = matchingRentals.rows[0];
+  if (target.rental_group_uuid) {
+    const groupRes = await db.query(
+      `SELECT r.*,
+              c.name as customer_name,
+              c.phone as customer_phone,
+              ri.name as inventory_name,
+              ri.category as inventory_category,
+              ri.barcode as inventory_barcode,
+              ri.color as inventory_color,
+              ri.size_cut as inventory_size,
+              b.name as branch_name,
+              e.name as seller_name
+       FROM rentals r
+       LEFT JOIN customers c ON r.customer_id = c.id
+       LEFT JOIN rental_inventory ri ON r.rental_inventory_id = ri.id
+       LEFT JOIN branches b ON r.branch_id = b.id
+       LEFT JOIN employees e ON r.seller_id = e.id
+       WHERE r.rental_group_uuid = $1
+       ORDER BY r.id ASC`,
+      [target.rental_group_uuid]
+    );
+    if (groupRes.rows.length > 0) {
+      const grp = groupRes.rows;
+      const primary = grp[0];
+      target = {
+        ...primary,
+        total_price: roundCurrency(grp.reduce((s, x) => s + Number(x.total_price || 0), 0)),
+        deposit: roundCurrency(grp.reduce((s, x) => s + Number(x.deposit || 0), 0)),
+        paid_amount: roundCurrency(grp.reduce((s, x) => s + Number(x.paid_amount || 0), 0)),
+        remaining: roundCurrency(grp.reduce((s, x) => s + Number(x.remaining || 0), 0)),
+        item_count: grp.length,
+        inventory_name: grp.map((x) => x.inventory_name).filter(Boolean).join(' + ') || primary.inventory_name,
+      };
+    }
+  }
   const remaining = Number(target.remaining || 0);
 
   // Case 1: Status is BOOKED (Pickup flow)
@@ -2714,6 +3471,8 @@ async function getRentalPreparationList(query = {}, user = null) {
 
   const { rows } = await db.query(`
     SELECT r.id,
+           r.branch_invoice_number,
+           r.booking_date,
            r.rental_group_uuid,
            r.customer_id,
            c.name as customer_name,
@@ -2849,15 +3608,19 @@ async function getRentalHistoryLedger(query = {}, user = null) {
     statusFilter = `AND r.status = $${params.length}`;
   }
 
-  const { rows } = await db.query(`
+  const { rows: rawRows } = await db.query(`
     SELECT r.id,
+           COALESCE(r.branch_invoice_number, r.id) AS branch_invoice_number,
+           r.rental_group_uuid,
            r.customer_id,
            c.name as customer_name,
            c.phone as customer_phone,
+           ri.id as rental_inventory_id,
            ri.name as inventory_name,
            ri.barcode as inventory_barcode,
            ri.color as inventory_color,
            ri.size_cut as inventory_size,
+           r.booking_date,
            r.pickup_date,
            r.return_date,
            r.actual_return_date,
@@ -2873,6 +3636,7 @@ async function getRentalHistoryLedger(query = {}, user = null) {
            r.wallet_amount,
            r.bank_transfer_amount,
            r.payment_splits,
+           r.custom_items,
            e.name as seller_name,
            b.name as branch_name,
            r.notes
@@ -2888,8 +3652,53 @@ async function getRentalHistoryLedger(query = {}, user = null) {
     )
     ${statusFilter}
     ${branchFilter}
-    ORDER BY r.id DESC
+    ORDER BY COALESCE(r.branch_invoice_number, r.id) DESC, r.id DESC
   `, params);
+
+  const groupedLedgerMap = new Map();
+  for (const row of rawRows) {
+    const grpKey = row.rental_group_uuid ? String(row.rental_group_uuid) : `single_${row.id}`;
+    const itemDesc = row.inventory_name ? `${row.inventory_name}${row.inventory_size ? ` (${row.inventory_size})` : ''}` : null;
+    if (!groupedLedgerMap.has(grpKey)) {
+      groupedLedgerMap.set(grpKey, {
+        ...row,
+        branch_invoice_number: row.branch_invoice_number || row.id,
+        booking_date: row.booking_date ? dateOnly(row.booking_date) : null,
+        pickup_date: row.pickup_date ? dateOnly(row.pickup_date) : null,
+        return_date: row.return_date ? dateOnly(row.return_date) : null,
+        actual_return_date: row.actual_return_date ? dateOnly(row.actual_return_date) : null,
+        item_names: itemDesc ? [itemDesc] : [],
+        barcodes: row.inventory_barcode ? [row.inventory_barcode] : [],
+        item_count: itemDesc ? 1 : 0,
+      });
+    } else {
+      const existing = groupedLedgerMap.get(grpKey);
+      if (itemDesc) existing.item_names.push(itemDesc);
+      if (row.inventory_barcode) existing.barcodes.push(row.inventory_barcode);
+      existing.item_count += itemDesc ? 1 : 0;
+      existing.total_price = roundCurrency(Number(existing.total_price || 0) + Number(row.total_price || 0));
+      existing.deposit = roundCurrency(Number(existing.deposit || 0) + Number(row.deposit || 0));
+      existing.paid_amount = roundCurrency(Number(existing.paid_amount || 0) + Number(row.paid_amount || 0));
+      existing.remaining = roundCurrency(Number(existing.remaining || 0) + Number(row.remaining || 0));
+      existing.fine_amount = roundCurrency(Number(existing.fine_amount || 0) + Number(row.fine_amount || 0));
+      existing.cash_amount = roundCurrency(Number(existing.cash_amount || 0) + Number(row.cash_amount || 0));
+      existing.card_amount = roundCurrency(Number(existing.card_amount || 0) + Number(row.card_amount || 0));
+      existing.wallet_amount = roundCurrency(Number(existing.wallet_amount || 0) + Number(row.wallet_amount || 0));
+      existing.bank_transfer_amount = roundCurrency(Number(existing.bank_transfer_amount || 0) + Number(row.bank_transfer_amount || 0));
+      if (row.id < existing.id) {
+        existing.id = row.id;
+        existing.branch_invoice_number = row.branch_invoice_number || row.id;
+        if (row.payment_method) existing.payment_method = row.payment_method;
+        if (row.payment_splits) existing.payment_splits = row.payment_splits;
+      }
+    }
+  }
+
+  const rows = Array.from(groupedLedgerMap.values()).map((r) => ({
+    ...r,
+    inventory_name: r.item_names.length > 0 ? r.item_names.join(' + ') : (r.inventory_name || 'بدلة تأجير'),
+    inventory_barcode: r.barcodes.join(' , '),
+  }));
 
   const summary = {
     total_count: rows.length,
@@ -3036,10 +3845,17 @@ async function addRentalItems(id, body, user) {
       throw err;
     }
 
-    if (mainRental.status === 'cancelled' || mainRental.status === 'returned') {
-      const err = new Error('لا يمكن إضافة قطع لعقد ملغي أو مسترجع');
+    if (['cancelled', 'returned', 'sold'].includes(mainRental.status)) {
+      const err = new Error('لا يمكن إضافة قطع لعقد ملغي أو مسترجع أو محول لبيع');
       err.statusCode = 400;
       throw err;
+    }
+
+    let groupUuid = mainRental.rental_group_uuid;
+    if (!groupUuid) {
+      groupUuid = newUuid();
+      await tx.query('UPDATE rentals SET rental_group_uuid = $1 WHERE id = $2', [groupUuid, mainRental.id]);
+      mainRental.rental_group_uuid = groupUuid;
     }
 
     let existingCustom = [];
@@ -3081,23 +3897,25 @@ async function addRentalItems(id, body, user) {
         throw err;
       }
 
+      const { rows: invItemMeta } = await tx.query('SELECT barcode, name, size_cut, color FROM rental_inventory WHERE id = $1 LIMIT 1', [invId]);
       const itemOfflineUuid = newUuid();
       await tx.query(
         `INSERT INTO rentals (
-           customer_id, rental_inventory_id, branch_id, pickup_date, return_date,
+           customer_id, rental_inventory_id, branch_id, branch_invoice_number, pickup_date, return_date,
            total_price, national_id, deposit, remaining, paid_amount,
            id_card_guarantee, notes, status, daily_fine, seller_id,
-           payment_method, rental_group_uuid, offline_uuid
+           payment_method, rental_group_uuid, offline_uuid, booking_date
          ) VALUES (
-           $1, $2, $3, $4, $5,
-           0, $6, 0, 0, 0,
-           $7, $8, $9, $10, $11,
-           $12, $13, $14
+           $1, $2, $3, $4, $5, $6,
+           0, $7, 0, 0, 0,
+           $8, $9, $10, $11, $12,
+           $13, $14, $15, $16
          )`,
         [
           mainRental.customer_id,
           invId,
           b_id,
+          mainRental.branch_invoice_number || null,
           mainRental.pickup_date,
           mainRental.return_date,
           mainRental.national_id,
@@ -3109,6 +3927,7 @@ async function addRentalItems(id, body, user) {
           mainRental.payment_method,
           mainRental.rental_group_uuid,
           itemOfflineUuid,
+          mainRental.booking_date || null,
         ]
       );
 
@@ -3121,6 +3940,10 @@ async function addRentalItems(id, body, user) {
 
       addedInventoryItemsSync.push({
         rental_inventory_id: invId,
+        barcode: invItemMeta[0]?.barcode || null,
+        name: invItemMeta[0]?.name || null,
+        size_cut: invItemMeta[0]?.size_cut || null,
+        color: invItemMeta[0]?.color || null,
         offline_uuid: itemOfflineUuid,
         price: invPrice,
         status: mainRental.status,
@@ -3175,18 +3998,31 @@ async function addRentalItems(id, body, user) {
       [newTotal, newRemaining, newDeposit, newPaid, newCashAmt, newCardAmt, newWalletAmt, newBankAmt, JSON.stringify(existingCustom), updatedNotes, mainRental.id]
     );
 
+    let extraDepositPaymentSync = null;
     if (extraDepNum > 0) {
+      const extraPmtUuid = newUuid();
+      const extraPmtNotes = `[عربون إضافي عند إضافة قطع: ${extraDepNum} ج.م]`;
       await tx.query(
-        `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-         VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
-        [mainRental.id, extraDepNum, extraMethod, b_id, user?.employee_id || mainRental.seller_id || null, `[عربون إضافي عند إضافة قطع: ${extraDepNum} ج.م]`]
+        `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+         VALUES ($1, $2, $3, 'settlement', ${CAIRO_NOW_SQL}, $4, $5, $6, $7)`,
+        [mainRental.id, extraDepNum, extraMethod, b_id, user?.employee_id || mainRental.seller_id || null, extraPmtNotes, extraPmtUuid]
       );
+      extraDepositPaymentSync = {
+        amount: extraDepNum,
+        payment_method: extraMethod,
+        payment_type: 'settlement',
+        notes: extraPmtNotes,
+        offline_uuid: extraPmtUuid,
+      };
     }
+
+    await markRentalsPendingSyncIfBranch(tx, rentals.map((r) => r.id));
 
     await queueSyncOperation(tx, null, 'rental', 'add_items', mainRental.id, b_id, {
       id: mainRental.id,
       offline_uuid: mainRental.offline_uuid || null,
       rental_group_uuid: mainRental.rental_group_uuid || null,
+      branch_invoice_number: mainRental.branch_invoice_number || null,
       total_price: newTotal,
       remaining: newRemaining,
       deposit: newDeposit,
@@ -3199,9 +4035,10 @@ async function addRentalItems(id, body, user) {
       notes: updatedNotes,
       added_inventory_ids: addedInventoryItemsSync.map((it) => it.rental_inventory_id),
       added_inventory_items: addedInventoryItemsSync,
+      extra_payment: extraDepositPaymentSync,
     });
 
-    await recalculateCustomerTotalSpent(tx, primaryRow.customer_id);
+    await recalculateCustomerTotalSpent(tx, mainRental.customer_id);
 
     if (user) {
       await logActivity(
@@ -3382,24 +4219,19 @@ async function updateRental(id, body = {}, user = null, req = null) {
       }
     }
 
-    // Financial & payment calculation
+    // Financial & payment calculation (supports separated booking deposit vs pickup settlement payments)
     const nextTotal = body.total_price !== undefined
       ? Math.max(0, roundCurrency(Number(body.total_price || 0)))
       : roundCurrency(Number(primary.total_price || 0));
-    const nextPaid = body.paid_amount !== undefined
-      ? Math.max(0, roundCurrency(Number(body.paid_amount || 0)))
-      : roundCurrency(Number(primary.paid_amount || 0));
-    const nextDeposit = body.deposit !== undefined
-      ? Math.max(0, roundCurrency(Math.min(Number(body.deposit || 0), nextPaid)))
-      : Math.min(roundCurrency(Number(primary.deposit || 0)), nextPaid);
-    const nextRemaining = body.remaining !== undefined
-      ? Math.max(0, roundCurrency(Number(body.remaining || 0)))
-      : Math.max(0, roundCurrency(nextTotal - nextPaid));
-    const nextDailyFine = body.daily_fine !== undefined ? Math.max(0, Number(body.daily_fine || 0)) : Number(primary.daily_fine || 0);
-    const nextNotes = body.notes !== undefined ? body.notes : primary.notes;
-    const nextNationalId = body.national_id !== undefined ? body.national_id : primary.national_id;
-    const nextIdGuarantee = body.id_card_guarantee !== undefined ? Boolean(body.id_card_guarantee) : Boolean(primary.id_card_guarantee);
 
+    const hasSeparatedPayments =
+      body.deposit_amount !== undefined ||
+      body.deposit_payment_method !== undefined ||
+      body.pickup_paid_amount !== undefined ||
+      body.pickup_payment_method !== undefined;
+
+    let nextPaid;
+    let nextDeposit;
     let nextPaymentMethod = body.payment_method !== undefined ? (body.payment_method || 'cash') : (primary.payment_method || 'cash');
     let nextSplitsJson = primary.payment_splits || null;
     let cashAmount = Number(primary.cash_amount || 0);
@@ -3407,46 +4239,144 @@ async function updateRental(id, body = {}, user = null, req = null) {
     let walletAmount = Number(primary.wallet_amount || 0);
     let bankTransferAmount = Number(primary.bank_transfer_amount || 0);
     let customerCreditAmount = Number(primary.customer_credit_amount || 0);
+    let syncSettlementPayments = false;
+    const settlementPaymentsForSync = [];
 
-    const paymentChanged = body.payment_method !== undefined || body.payment_splits !== undefined || body.paid_amount !== undefined;
-    if (paymentChanged) {
+    if (hasSeparatedPayments) {
+      const bookingPaidNum = Math.max(0, roundCurrency(Number(
+        body.deposit_amount !== undefined ? body.deposit_amount : (body.paid_amount !== undefined ? body.paid_amount : primary.deposit || 0)
+      )));
+      const bookingMethod = normalizePaymentMethod(body.deposit_payment_method || body.payment_method || primary.payment_method || 'cash');
+      const safeBookingMethod = bookingMethod === 'split' ? 'cash' : bookingMethod;
+
+      const pickupPaidNum = Math.max(0, roundCurrency(Number(body.pickup_paid_amount ?? 0)));
+      const pickupMethod = normalizePaymentMethod(body.pickup_payment_method || 'cash');
+      const safePickupMethod = pickupMethod === 'split' ? 'cash' : pickupMethod;
+
+      nextDeposit = Math.max(0, roundCurrency(Number(body.insurance_deposit !== undefined ? body.insurance_deposit : (body.deposit !== undefined ? body.deposit : bookingPaidNum))));
+      nextPaid = roundCurrency(bookingPaidNum + pickupPaidNum);
+
       cashAmount = 0;
       cardAmount = 0;
       walletAmount = 0;
       bankTransferAmount = 0;
       customerCreditAmount = 0;
-      let parsedSplits = null;
-      if (Array.isArray(body.payment_splits) && body.payment_splits.length > 0) {
-        parsedSplits = body.payment_splits;
-      } else if (typeof body.payment_splits === 'string' && body.payment_splits.trim()) {
-        try { parsedSplits = JSON.parse(body.payment_splits); } catch {}
-      }
 
-      if (Array.isArray(parsedSplits) && parsedSplits.length > 0) {
-        const cleanSplits = parsedSplits
-          .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: roundCurrency(Number(s.amount || 0)) }))
-          .filter((s) => s.amount > 0);
-        for (const s of cleanSplits) {
-          if (s.method === 'cash') cashAmount = roundCurrency(cashAmount + s.amount);
-          else if (s.method === 'card') cardAmount = roundCurrency(cardAmount + s.amount);
-          else if (s.method === 'wallet') walletAmount = roundCurrency(walletAmount + s.amount);
-          else if (s.method === 'bank_transfer') bankTransferAmount = roundCurrency(bankTransferAmount + s.amount);
-          else if (s.method === 'customer_credit') customerCreditAmount = roundCurrency(customerCreditAmount + s.amount);
-        }
-        nextPaymentMethod = cleanSplits.length === 1 ? cleanSplits[0].method : 'split';
-        nextSplitsJson = JSON.stringify(cleanSplits);
+      const addBucket = (method, amt) => {
+        if (amt <= 0) return;
+        if (method === 'card') cardAmount = roundCurrency(cardAmount + amt);
+        else if (method === 'bank_transfer') bankTransferAmount = roundCurrency(bankTransferAmount + amt);
+        else if (method === 'wallet') walletAmount = roundCurrency(walletAmount + amt);
+        else if (method === 'customer_credit') customerCreditAmount = roundCurrency(customerCreditAmount + amt);
+        else cashAmount = roundCurrency(cashAmount + amt);
+      };
+      addBucket(safeBookingMethod, bookingPaidNum);
+      addBucket(safePickupMethod, pickupPaidNum);
+
+      const channelBuckets = [];
+      if (cashAmount > 0) channelBuckets.push({ method: 'cash', amount: cashAmount });
+      if (cardAmount > 0) channelBuckets.push({ method: 'card', amount: cardAmount });
+      if (bankTransferAmount > 0) channelBuckets.push({ method: 'bank_transfer', amount: bankTransferAmount });
+      if (walletAmount > 0) channelBuckets.push({ method: 'wallet', amount: walletAmount });
+      if (customerCreditAmount > 0) channelBuckets.push({ method: 'customer_credit', amount: customerCreditAmount });
+
+      if (channelBuckets.length > 1) {
+        nextPaymentMethod = 'split';
+        nextSplitsJson = JSON.stringify(channelBuckets);
+      } else if (channelBuckets.length === 1) {
+        nextPaymentMethod = channelBuckets[0].method;
+        nextSplitsJson = null;
       } else {
-        const normM = normalizePaymentMethod(nextPaymentMethod);
-        if (normM === 'cash') cashAmount = nextPaid;
-        else if (normM === 'card') cardAmount = nextPaid;
-        else if (normM === 'wallet') walletAmount = nextPaid;
-        else if (normM === 'bank_transfer') bankTransferAmount = nextPaid;
-        else if (normM === 'customer_credit') customerCreditAmount = nextPaid;
-        else cashAmount = nextPaid;
-        nextPaymentMethod = normM;
+        nextPaymentMethod = safeBookingMethod;
         nextSplitsJson = null;
       }
+
+      // Sync rental_payments (settlements) with pickupPaidNum
+      const existingSettRowsRes = await tx.query(
+        "SELECT id, payment_date FROM rental_payments WHERE rental_id = $1 AND COALESCE(payment_type, 'settlement') = 'settlement' ORDER BY id ASC",
+        [primary.id]
+      );
+      const preservedDate = existingSettRowsRes.rows[0]?.payment_date || null;
+      await tx.query(
+        "DELETE FROM rental_payments WHERE rental_id = $1 AND COALESCE(payment_type, 'settlement') = 'settlement'",
+        [primary.id]
+      );
+      syncSettlementPayments = true;
+      if (pickupPaidNum > 0) {
+        const spUuid = newUuid();
+        const contractDisplayNo = primary.branch_invoice_number || primary.id;
+        const spNotes = `مبلغ الاستلام المعدل عقد #${contractDisplayNo}`;
+        await tx.query(
+          `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
+           VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)`,
+          [primary.id, pickupPaidNum, safePickupMethod, preservedDate, branchId, nextSellerId || primary.seller_id || null, spNotes, spUuid]
+        );
+        settlementPaymentsForSync.push({
+          amount: pickupPaidNum,
+          payment_method: safePickupMethod,
+          payment_type: 'settlement',
+          payment_date: preservedDate,
+          seller_id: nextSellerId || primary.seller_id || null,
+          notes: spNotes,
+          offline_uuid: spUuid,
+        });
+      }
+    } else {
+      nextPaid = body.paid_amount !== undefined
+        ? Math.max(0, roundCurrency(Number(body.paid_amount || 0)))
+        : roundCurrency(Number(primary.paid_amount || 0));
+      nextDeposit = body.deposit !== undefined
+        ? Math.max(0, roundCurrency(Math.min(Number(body.deposit || 0), nextPaid)))
+        : Math.min(roundCurrency(Number(primary.deposit || 0)), nextPaid);
+
+      const paymentChanged = body.payment_method !== undefined || body.payment_splits !== undefined || body.paid_amount !== undefined;
+      if (paymentChanged) {
+        cashAmount = 0;
+        cardAmount = 0;
+        walletAmount = 0;
+        bankTransferAmount = 0;
+        customerCreditAmount = 0;
+        let parsedSplits = null;
+        if (Array.isArray(body.payment_splits) && body.payment_splits.length > 0) {
+          parsedSplits = body.payment_splits;
+        } else if (typeof body.payment_splits === 'string' && body.payment_splits.trim()) {
+          try { parsedSplits = JSON.parse(body.payment_splits); } catch {}
+        }
+
+        if (Array.isArray(parsedSplits) && parsedSplits.length > 0) {
+          const cleanSplits = parsedSplits
+            .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: roundCurrency(Number(s.amount || 0)) }))
+            .filter((s) => s.amount > 0);
+          for (const s of cleanSplits) {
+            if (s.method === 'cash') cashAmount = roundCurrency(cashAmount + s.amount);
+            else if (s.method === 'card') cardAmount = roundCurrency(cardAmount + s.amount);
+            else if (s.method === 'wallet') walletAmount = roundCurrency(walletAmount + s.amount);
+            else if (s.method === 'bank_transfer') bankTransferAmount = roundCurrency(bankTransferAmount + s.amount);
+            else if (s.method === 'customer_credit') customerCreditAmount = roundCurrency(customerCreditAmount + s.amount);
+          }
+          nextPaymentMethod = cleanSplits.length === 1 ? cleanSplits[0].method : 'split';
+          nextSplitsJson = JSON.stringify(cleanSplits);
+        } else {
+          const normM = normalizePaymentMethod(nextPaymentMethod);
+          if (normM === 'cash') cashAmount = nextPaid;
+          else if (normM === 'card') cardAmount = nextPaid;
+          else if (normM === 'wallet') walletAmount = nextPaid;
+          else if (normM === 'bank_transfer') bankTransferAmount = nextPaid;
+          else if (normM === 'customer_credit') customerCreditAmount = nextPaid;
+          else cashAmount = nextPaid;
+          nextPaymentMethod = normM;
+          nextSplitsJson = null;
+        }
+      }
     }
+
+    const nextRemaining = body.remaining !== undefined
+      ? Math.max(0, roundCurrency(Number(body.remaining || 0)))
+      : Math.max(0, roundCurrency(nextTotal - nextPaid));
+    const nextDailyFine = body.daily_fine !== undefined ? Math.max(0, Number(body.daily_fine || 0)) : Number(primary.daily_fine || 0);
+    const nextNotes = body.notes !== undefined ? body.notes : primary.notes;
+    const nextNationalId = body.national_id !== undefined ? body.national_id : primary.national_id;
+    const nextIdGuarantee = body.id_card_guarantee !== undefined ? Boolean(body.id_card_guarantee) : Boolean(primary.id_card_guarantee);
 
     // Update customer name/phone/national_id if explicitly edited
     if (primary.customer_id && (body.customer_name || body.customer_phone || body.national_id !== undefined)) {
@@ -3623,6 +4553,7 @@ async function updateRental(id, body = {}, user = null, req = null) {
 
     // Update customer total_spent accurately
     await recalculateCustomerTotalSpent(tx, primary.customer_id);
+    await markRentalsPendingSyncIfBranch(tx, [primary.id, ...updatedSecondaryIds]);
 
     // Queue branch-to-central sync operation for full edit
     const syncItemsMeta = desiredSlots.map((itemId) => ({
@@ -3656,6 +4587,8 @@ async function updateRental(id, body = {}, user = null, req = null) {
       customer_credit_amount: customerCreditAmount,
       custom_items: customItemsJson,
       items: syncItemsMeta,
+      sync_settlement_payments: syncSettlementPayments,
+      settlement_payments: settlementPaymentsForSync,
     });
 
     if (user) {

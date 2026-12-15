@@ -828,7 +828,11 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   try { sqlite.exec("ALTER TABLE branches ADD COLUMN rental_footer TEXT"); } catch {}
 
   try { sqlite.exec("ALTER TABLE order_items ADD COLUMN size TEXT"); } catch {}
+  try { sqlite.exec("ALTER TABLE order_items ADD COLUMN color TEXT"); } catch {}
   try { sqlite.exec("ALTER TABLE return_items ADD COLUMN size TEXT"); } catch {}
+  try { sqlite.exec("ALTER TABLE return_items ADD COLUMN color TEXT"); } catch {}
+  try { sqlite.exec("ALTER TABLE rental_payments ADD COLUMN payment_type TEXT DEFAULT 'settlement'"); } catch {}
+  try { sqlite.exec("ALTER TABLE rental_payments ADD COLUMN offline_uuid TEXT"); } catch {}
   try { sqlite.exec("ALTER TABLE customers ADD COLUMN wallet_balance REAL DEFAULT 0"); } catch {}
   try { sqlite.exec("ALTER TABLE employees ADD COLUMN join_date TEXT"); } catch {}
   try { sqlite.exec("ALTER TABLE employees ADD COLUMN offline_uuid TEXT"); } catch {}
@@ -1189,6 +1193,28 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
       WHERE color_name IS NULL OR TRIM(color_name) = ''
     `);
   } catch {}
+  // Reconcile SQLite inventory_branches stock_level when inventory_sizes has positive stock
+  try {
+    sqlite.exec(`
+      INSERT INTO inventory_branches (inventory_id, branch_id, stock_level)
+      SELECT isz.inventory_id, COALESCE(isz.branch_id, 1), SUM(MAX(COALESCE(isz.stock_level, 0), 0))
+      FROM inventory_sizes isz
+      GROUP BY isz.inventory_id, COALESCE(isz.branch_id, 1)
+      HAVING SUM(MAX(COALESCE(isz.stock_level, 0), 0)) > 0
+      ON CONFLICT (inventory_id, branch_id)
+      DO UPDATE SET stock_level = MAX(COALESCE(inventory_branches.stock_level, 0), excluded.stock_level)
+      WHERE COALESCE(inventory_branches.stock_level, 0) < excluded.stock_level;
+
+      UPDATE inventory
+      SET stock_level = MAX(
+        COALESCE(stock_level, 0),
+        COALESCE((SELECT SUM(MAX(COALESCE(ib.stock_level, 0), 0)) FROM inventory_branches ib WHERE ib.inventory_id = inventory.id), 0)
+      )
+      WHERE EXISTS (SELECT 1 FROM inventory_branches ib WHERE ib.inventory_id = inventory.id AND ib.stock_level > 0);
+    `);
+  } catch (err) {
+    console.warn('Could not reconcile inventory_branches from inventory_sizes in SQLite:', err.message);
+  }
   try {
     sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN sizes_data TEXT');
   } catch {}

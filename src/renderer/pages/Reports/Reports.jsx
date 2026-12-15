@@ -1904,7 +1904,7 @@ export function Reports() {
                         <div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <p className="text-sm font-black text-slate-900">{formatDate(day.date)}</p>
-                            {Number(day.revenue || 0) === 0 && (
+                            {Number(day.transactions_count || 0) === 0 && Number(day.revenue || 0) === 0 && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-100 text-slate-600 border border-slate-200">
                                 بدون مبيعات
                               </span>

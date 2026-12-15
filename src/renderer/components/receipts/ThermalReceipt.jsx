@@ -102,6 +102,7 @@ export function ThermalReceipt({
 
   const effectiveStorePhone = storePhone || branchObj?.phone || '';
   const effectiveStoreAddress = branchName || branchObj?.name || storeAddress || branchObj?.location || '';
+  const effectiveFooterMessage = footerMessage || (type === 'rental' ? (branchObj?.rental_footer || '') : (branchObj?.cashier_footer || ''));
 
   // Derive title based on receipt type
   const receiptTitle =
@@ -232,7 +233,7 @@ export function ThermalReceipt({
               </span>
             </div>
             <div className="text-left pl-1 flex items-baseline gap-1">
-              <span className="text-[9.5px] text-black font-black">التاريخ:</span>
+              <span className="text-[9.5px] text-black font-black">{type === 'rental' ? 'تاريخ الحجز:' : 'التاريخ:'}</span>
               <span dir="ltr" className="font-black text-black text-[10.5px]">
                 {formattedDateTime}
               </span>
@@ -543,9 +544,9 @@ export function ThermalReceipt({
 
         {/* STORE POLICY & TERMS FOOTER */}
         <div className="text-center pt-0.5 space-y-0 text-[8.5px] text-black font-black leading-tight">
-          {footerMessage ? (
+          {effectiveFooterMessage ? (
             <p className="font-black text-black whitespace-pre-line">
-              {footerMessage}
+              {effectiveFooterMessage}
             </p>
           ) : (
             <>

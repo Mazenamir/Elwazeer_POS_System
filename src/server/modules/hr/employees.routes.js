@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const employeesController = require('./employees.controller');
 const { requirePermission } = require('../../middleware/auth.middleware');
+const { requireSensitiveOperation } = require('../../middleware/sensitiveOperation.middleware');
 const { hasPermission } = require('../../../shared/constants/permissions');
 const authService = require('../auth/auth.service');
 
@@ -72,9 +73,15 @@ function requireTransactionPermission(req, res, next) {
   return res.status(403).json({ error: 'Forbidden' });
 }
 router.post('/employee_transactions', requireTransactionPermission, employeesController.createEmployeeTransaction);
+router.put(
+  '/employee_transactions/:id',
+  requirePermission('employees.advances.create', 'employees.payroll.execute'),
+  employeesController.updateEmployeeTransaction
+);
 router.delete(
   '/employee_transactions/:id',
   requirePermission('employees.advances.create', 'employees.payroll.execute'),
+  requireSensitiveOperation('salary', 'advance_delete'),
   employeesController.deleteEmployeeTransaction
 );
 

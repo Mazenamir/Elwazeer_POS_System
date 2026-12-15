@@ -7,10 +7,10 @@ export const rentalsService = {
   },
   getById: (id) => api.get(`/rentals/${id}`),
   create: (data) => api.post('/rentals', data),
-  updateStatus: (id, status, data = {}) => api.patch(`/rentals/${id}/status`, { status, ...data }),
+  updateStatus: (id, status, data = {}) => api.put(`/rentals/${id}/status`, { status, ...data }),
   returnRental: (id, data) => api.put(`/rentals/${id}/return`, data),
   settlePayment: (id, data) => api.put(`/rentals/${id}/settle-payment`, data),
-  convertToSale: (id, data) => api.post(`/rentals/${id}/convert-to-sale`, data),
+  convertToSale: (id, data) => api.put(`/rentals/${id}/sell`, data),
   
   // Rental Inventory Items
   listInventory: (params = {}) => {

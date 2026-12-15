@@ -1567,13 +1567,13 @@ async function getDailyHistory(query = {}, user = null) {
     ),
     ${daysCte},
     orders_d AS (
-      SELECT order_date::date as report_date, SUM(total_amount) as total
+      SELECT order_date::date as report_date, SUM(total_amount) as total, COUNT(*)::int as cnt
       FROM orders, bounds
       WHERE status <> 'cancelled' AND order_date >= bounds.start_day AND order_date < bounds.end_day ${branchFilter}
       GROUP BY 1
     ),
     returns_d AS (
-      SELECT return_date::date as report_date, SUM(total_return_amount) as total
+      SELECT return_date::date as report_date, SUM(total_return_amount) as total, COUNT(*)::int as cnt
       FROM returns, bounds
       WHERE return_date >= bounds.start_day AND return_date < bounds.end_day ${branchFilter}
       GROUP BY 1
@@ -1585,13 +1585,25 @@ async function getDailyHistory(query = {}, user = null) {
       GROUP BY 1
     ),
     rentals_d AS (
-      SELECT booking_date::date as report_date, SUM(total_price) as total
+      SELECT booking_date::date as report_date, SUM(total_price) as total, COUNT(*)::int as cnt
       FROM rentals, bounds
       WHERE status NOT IN ('cancelled', 'sold') AND booking_date >= bounds.start_day AND booking_date < bounds.end_day ${branchFilter}
       GROUP BY 1
     ),
+    order_pmts_d AS (
+      SELECT payment_date::date as report_date, COUNT(*)::int as cnt
+      FROM order_payments, bounds
+      WHERE payment_date >= bounds.start_day AND payment_date < bounds.end_day ${branchFilter}
+      GROUP BY 1
+    ),
+    rental_pmts_d AS (
+      SELECT payment_date::date as report_date, COUNT(*)::int as cnt
+      FROM rental_payments, bounds
+      WHERE payment_date >= bounds.start_day AND payment_date < bounds.end_day ${branchFilter}
+      GROUP BY 1
+    ),
     tailoring_d AS (
-      SELECT payment_date::date as report_date, SUM(amount) as total
+      SELECT payment_date::date as report_date, SUM(amount) as total, COUNT(*)::int as cnt
       FROM tailoring_payments, bounds
       WHERE payment_date >= bounds.start_day AND payment_date < bounds.end_day ${branchFilter}
       GROUP BY 1
@@ -1653,12 +1665,15 @@ async function getDailyHistory(query = {}, user = null) {
            COALESCE(expenses_d.total, 0) as expenses,
            COALESCE(salaries_d.total, 0) as salaries,
            COALESCE(cogs_d.total, 0) - COALESCE(return_cogs_d.total, 0) as cogs,
-           COALESCE(attendance_d.attendance_count, 0) as attendance_count
+           COALESCE(attendance_d.attendance_count, 0) as attendance_count,
+           (COALESCE(orders_d.cnt, 0) + COALESCE(returns_d.cnt, 0) + COALESCE(rentals_d.cnt, 0) + COALESCE(order_pmts_d.cnt, 0) + COALESCE(rental_pmts_d.cnt, 0) + COALESCE(tailoring_d.cnt, 0)) as transactions_count
     FROM days d
     LEFT JOIN orders_d ON orders_d.report_date = d.report_date
     LEFT JOIN returns_d ON returns_d.report_date = d.report_date
     LEFT JOIN fines_d ON fines_d.report_date = d.report_date
     LEFT JOIN rentals_d ON rentals_d.report_date = d.report_date
+    LEFT JOIN order_pmts_d ON order_pmts_d.report_date = d.report_date
+    LEFT JOIN rental_pmts_d ON rental_pmts_d.report_date = d.report_date
     LEFT JOIN tailoring_d ON tailoring_d.report_date = d.report_date
     LEFT JOIN expenses_d ON expenses_d.report_date = d.report_date
     LEFT JOIN salaries_d ON salaries_d.report_date = d.report_date
@@ -1681,8 +1696,9 @@ async function getDailyHistory(query = {}, user = null) {
     const net_profit = totalRev - (expenses + salaries + cogs);
     const gross_profit = totalRev - cogs;
     const attendance_count = Number(r.attendance_count || 0);
-    const has_sales = totalRev !== 0;
-    const has_activity = totalRev !== 0 || expenses !== 0 || salaries !== 0 || cogs !== 0 || attendance_count > 0;
+    const transactions_count = Number(r.transactions_count || 0);
+    const has_sales = totalRev !== 0 || transactions_count > 0;
+    const has_activity = totalRev !== 0 || transactions_count > 0 || expenses !== 0 || salaries !== 0 || cogs !== 0 || attendance_count > 0;
     return {
       date: r.report_date,
       revenue: totalRev,
@@ -1697,6 +1713,7 @@ async function getDailyHistory(query = {}, user = null) {
       salaries,
       cogs,
       attendance_count,
+      transactions_count,
       has_sales,
       has_activity,
       gross_profit,
@@ -3508,20 +3525,28 @@ async function getExtendedDailyReport(query = {}, user = null) {
     db.query(`
       SELECT 
         r.id,
-        ('عقد-' || r.id::text) as invoice_number,
+        COALESCE(r.branch_invoice_number, r.id) as branch_inv_no,
+        COALESCE(r.rental_group_uuid::text, r.id::text) as rental_group_key,
+        r.status as rental_status,
+        ('عقد-' || COALESCE(r.branch_invoice_number, r.id)::text) as invoice_number,
         TO_CHAR(r.booking_date, 'YYYY-MM-DD') as invoice_date,
         '12:00 PM' as invoice_time,
-        ('إيجار: ' || COALESCE(i.name, 'صنف مؤجر')) as description,
+        COALESCE(i.name, 'صنف مؤجر') as item_name,
+        ('إيجار: ' || COALESCE(i.name, 'صنف مؤجر') || COALESCE(' - ' || c.name, '')) as description,
         CASE WHEN r.status = 'sold' AND r.sale_order_id IS NOT NULL THEN 0 ELSE r.total_price END as total_amount,
         GREATEST(0, COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
         ), 0)) as paid_amount,
         CASE WHEN r.status = 'sold' AND r.sale_order_id IS NOT NULL THEN 0 ELSE GREATEST(r.total_price - GREATEST(0, COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
         ), 0)), 0) END as remaining_amount,
         COALESCE(e.name, 'غير محدد') as seller_name,
         TO_CHAR(COALESCE(r.pickup_date, r.booking_date), 'YYYY-MM-DD') as delivery_date,
@@ -3531,30 +3556,40 @@ async function getExtendedDailyReport(query = {}, user = null) {
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
             AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'cash'
         ), 0)) as cash_amount,
         GREATEST(0, COALESCE(r.card_amount, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
             AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('card', 'visa')
         ), 0)) as card_amount,
         GREATEST(0, COALESCE(r.bank_transfer_amount, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
             AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} IN ('bank_transfer', 'instapay')
         ), 0)) as bank_transfer_amount,
         GREATEST(0, COALESCE(r.wallet_amount, 0) - COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
             AND ${normalizedPaymentMethodSql('rp_sub.payment_method')} = 'wallet'
         ), 0)) as wallet_amount,
         COALESCE((
           SELECT SUM(rp_sub.amount)
           FROM rental_payments rp_sub
           WHERE rp_sub.rental_id = r.id
+            AND COALESCE(rp_sub.payment_type, 'settlement') = 'settlement'
+            AND rp_sub.amount > 0
         ), 0) as settled_total,
         r.payment_splits,
         'rental' as transaction_type,
@@ -3563,7 +3598,11 @@ async function getExtendedDailyReport(query = {}, user = null) {
       LEFT JOIN rental_inventory i ON r.rental_inventory_id = i.id
       LEFT JOIN customers c ON r.customer_id = c.id
       LEFT JOIN employees e ON r.seller_id = e.id
-      WHERE r.status <> 'cancelled'
+      WHERE (
+          r.status <> 'cancelled'
+          OR COALESCE(NULLIF(r.paid_amount, 0), r.deposit, 0) > 0
+          OR EXISTS (SELECT 1 FROM rental_payments rp_any WHERE rp_any.rental_id = r.id)
+        )
         AND r.booking_date >= $1::date AND r.booking_date < $2::date
         ${branchFilterRentals}
       ORDER BY r.booking_date ASC, r.id ASC
@@ -3573,10 +3612,10 @@ async function getExtendedDailyReport(query = {}, user = null) {
     db.query(`
       SELECT 
         r.id,
-        ('غرامة-' || r.id::text) as invoice_number,
+        ('غرامة-' || COALESCE(r.branch_invoice_number, r.id)::text) as invoice_number,
         TO_CHAR(r.actual_return_date, 'YYYY-MM-DD') as invoice_date,
         '12:00 PM' as invoice_time,
-        ('غرامة تأخير إيجار #' || r.id::text || COALESCE(' (' || i.name || ')', '')) as description,
+        ('غرامة تأخير إيجار #' || COALESCE(r.branch_invoice_number, r.id)::text || COALESCE(' (' || i.name || ')', '')) as description,
         r.fine_amount as total_amount,
         CASE WHEN r.notes LIKE '%خصم%من التأمين%' THEN 0 ELSE r.fine_amount END as paid_amount,
         0 as remaining_amount,
@@ -3662,6 +3701,10 @@ async function getExtendedDailyReport(query = {}, user = null) {
     db.query(`
       SELECT 
         ret.id,
+        o.id as order_id,
+        COALESCE(o.branch_invoice_number::text, o.id::text) as branch_inv_no,
+        COALESCE(o.status, 'returned') as order_status,
+        ret.reason as return_reason,
         ('مرتجع-' || COALESCE(o.branch_invoice_number::text, o.id::text)) as invoice_number,
         TO_CHAR(ret.return_date, 'YYYY-MM-DD') as invoice_date,
         TO_CHAR(ret.return_date, 'HH12:MI AM') as invoice_time,
@@ -3671,15 +3714,15 @@ async function getExtendedDailyReport(query = {}, user = null) {
         0 as remaining_amount,
         COALESCE(e.name, oe.name, 'غير محدد') as seller_name,
         TO_CHAR(ret.return_date, 'YYYY-MM-DD') as delivery_date,
-        COALESCE(ret.refund_method, ${normalizedPaymentMethodSql('o.payment_method')}) as payment_method,
+        ${normalizedPaymentMethodSql("COALESCE(ret.refund_method, o.payment_method, 'cash')")} as payment_method,
         COALESCE(ret.refund_method, o.payment_method) as raw_payment_method,
-        CASE WHEN COALESCE(ret.refund_method, 'cash') = 'cash' THEN -ret.total_return_amount ELSE 0 END as cash_amount,
-        CASE WHEN COALESCE(ret.refund_method, 'cash') IN ('card', 'visa') THEN -ret.total_return_amount ELSE 0 END as card_amount,
-        CASE WHEN COALESCE(ret.refund_method, 'cash') IN ('bank_transfer', 'instapay') THEN -ret.total_return_amount ELSE 0 END as bank_transfer_amount,
-        CASE WHEN COALESCE(ret.refund_method, 'cash') IN ('wallet', 'vodafone') THEN -ret.total_return_amount ELSE 0 END as wallet_amount,
+        CASE WHEN ${normalizedPaymentMethodSql("COALESCE(ret.refund_method, o.payment_method, 'cash')")} = 'cash' THEN -ret.total_return_amount ELSE 0 END as cash_amount,
+        CASE WHEN ${normalizedPaymentMethodSql("COALESCE(ret.refund_method, o.payment_method, 'cash')")} IN ('card', 'visa') THEN -ret.total_return_amount ELSE 0 END as card_amount,
+        CASE WHEN ${normalizedPaymentMethodSql("COALESCE(ret.refund_method, o.payment_method, 'cash')")} IN ('bank_transfer', 'instapay') THEN -ret.total_return_amount ELSE 0 END as bank_transfer_amount,
+        CASE WHEN ${normalizedPaymentMethodSql("COALESCE(ret.refund_method, o.payment_method, 'cash')")} = 'wallet' THEN -ret.total_return_amount ELSE 0 END as wallet_amount,
         null as payment_splits,
         'return' as transaction_type,
-        'مرتجع' as type_label
+        CASE WHEN o.status = 'partially_returned' THEN 'مرتجع جزئي' ELSE 'مرتجع كلي' END as type_label
       FROM returns ret
       JOIN orders o ON ret.order_id = o.id
       LEFT JOIN employees e ON ret.seller_id = e.id
@@ -3805,15 +3848,26 @@ async function getExtendedDailyReport(query = {}, user = null) {
       ORDER BY op.payment_date ASC, op.id ASC
     `, params),
 
-    // 11. Rental Remaining Payments settled today
+    // 11. Rental Remaining Payments & Cancellation Refunds settled today
     db.query(`
       SELECT 
         rp.id,
-        ('سداد متبقي عقد-' || r.id::text) as invoice_number,
+        rp.rental_id,
+        COALESCE(r.branch_invoice_number, r.id) as branch_inv_no,
+        COALESCE(rp.payment_type, CASE WHEN rp.amount < 0 THEN 'cancellation_refund' ELSE 'settlement' END) as payment_type,
+        CASE
+          WHEN COALESCE(rp.payment_type, '') = 'cancellation_refund' OR rp.amount < 0
+            THEN ('مرتجع إلغاء عقد-' || COALESCE(r.branch_invoice_number, r.id)::text)
+          ELSE ('سداد متبقي عقد-' || COALESCE(r.branch_invoice_number, r.id)::text)
+        END as invoice_number,
         TO_CHAR(rp.payment_date, 'YYYY-MM-DD') as invoice_date,
         TO_CHAR(rp.payment_date, 'HH12:MI AM') as invoice_time,
-        ('سداد متبقي إيجار #' || r.id::text || COALESCE(' - ' || c.name, '')) as description,
-        0 as total_amount,
+        CASE
+          WHEN COALESCE(rp.payment_type, '') = 'cancellation_refund' OR rp.amount < 0
+            THEN COALESCE(NULLIF(rp.notes, ''), ('مرتجع إلغاء حجز إيجار عقد #' || COALESCE(r.branch_invoice_number, r.id)::text || COALESCE(' - ' || c.name, '')))
+          ELSE ('سداد متبقي إيجار #' || COALESCE(r.branch_invoice_number, r.id)::text || COALESCE(' - ' || c.name, ''))
+        END as description,
+        CASE WHEN COALESCE(rp.payment_type, '') = 'cancellation_refund' OR rp.amount < 0 THEN rp.amount ELSE 0 END as total_amount,
         rp.amount as paid_amount,
         0 as remaining_amount,
         COALESCE(e.name, 'غير محدد') as seller_name,
@@ -3825,8 +3879,14 @@ async function getExtendedDailyReport(query = {}, user = null) {
         CASE WHEN ${normalizedPaymentMethodSql('rp.payment_method')} IN ('bank_transfer', 'instapay') THEN rp.amount ELSE 0 END as bank_transfer_amount,
         CASE WHEN ${normalizedPaymentMethodSql('rp.payment_method')} = 'wallet' THEN rp.amount ELSE 0 END as wallet_amount,
         null as payment_splits,
-        'rental_payment' as transaction_type,
-        'سداد متبقي إيجار' as type_label
+        CASE
+          WHEN COALESCE(rp.payment_type, '') = 'cancellation_refund' OR rp.amount < 0 THEN 'rental_refund'
+          ELSE 'rental_payment'
+        END as transaction_type,
+        CASE
+          WHEN COALESCE(rp.payment_type, '') = 'cancellation_refund' OR rp.amount < 0 THEN 'مرتجع إلغاء حجز'
+          ELSE 'سداد متبقي إيجار'
+        END as type_label
       FROM rental_payments rp
       JOIN rentals r ON rp.rental_id = r.id
       LEFT JOIN customers c ON r.customer_id = c.id
@@ -3840,7 +3900,11 @@ async function getExtendedDailyReport(query = {}, user = null) {
     db.query(`
       SELECT 
         r.id,
-        ('استلام عقد-' || r.id::text) as invoice_number,
+        COALESCE(r.branch_invoice_number, r.id) as branch_inv_no,
+        COALESCE(r.rental_group_uuid::text, r.id::text) as rental_group_key,
+        COALESCE(ri.name, 'بدلة تأجير') as item_name,
+        COALESCE(c.name, '') as customer_name,
+        ('استلام عقد-' || COALESCE(r.branch_invoice_number, r.id)::text) as invoice_number,
         TO_CHAR(COALESCE(r.actual_pickup_date, r.pickup_date), 'YYYY-MM-DD') as invoice_date,
         '02:00 PM' as invoice_time,
         ('استلام بدلة تأجير: ' || COALESCE(ri.name, 'بدلة تأجير') || COALESCE(' - ' || c.name, '')) as description,
@@ -3936,14 +4000,117 @@ async function getExtendedDailyReport(query = {}, user = null) {
     };
   };
 
+  const groupRentalDailyRows = (rawRows, isPickup = false) => {
+    const grpMap = new Map();
+    for (const r of (rawRows || [])) {
+      const key = r.rental_group_key || String(r.id);
+      if (!grpMap.has(key)) {
+        grpMap.set(key, {
+          ...r,
+          _items: r.item_name ? [r.item_name] : [],
+        });
+      } else {
+        const g = grpMap.get(key);
+        if (r.item_name) g._items.push(r.item_name);
+        g.total_amount = Number(g.total_amount || 0) + Number(r.total_amount || 0);
+        g.paid_amount = Number(g.paid_amount || 0) + Number(r.paid_amount || 0);
+        g.remaining_amount = Number(g.remaining_amount || 0) + Number(r.remaining_amount || 0);
+        g.cash_amount = Number(g.cash_amount || 0) + Number(r.cash_amount || 0);
+        g.card_amount = Number(g.card_amount || 0) + Number(r.card_amount || 0);
+        g.bank_transfer_amount = Number(g.bank_transfer_amount || 0) + Number(r.bank_transfer_amount || 0);
+        g.wallet_amount = Number(g.wallet_amount || 0) + Number(r.wallet_amount || 0);
+        g.settled_total = Number(g.settled_total || 0) + Number(r.settled_total || 0);
+        if (!g.payment_splits && r.payment_splits) g.payment_splits = r.payment_splits;
+      }
+    }
+    return Array.from(grpMap.values()).map((g) => {
+      const uniqueItems = Array.from(new Set(g._items));
+      const itemsText = uniqueItems.join(' + ');
+      const custText = g.customer_name ? ` - ${g.customer_name}` : '';
+      const cancelTag = g.rental_status === 'cancelled' ? ' [ملغي]' : '';
+      return mapSplits({
+        ...g,
+        description: isPickup
+          ? `استلام بدلة تأجير: ${itemsText || 'بدلة تأجير'}${custText}`
+          : `إيجار: ${itemsText || 'صنف مؤجر'}${custText}${cancelTag}`,
+      });
+    });
+  };
+
+  // Enrich returns with exact returned item names, colors, sizes, and partial vs full label
+  let rawReturnRows = returnsRes.rows || [];
+  if (rawReturnRows.length > 0) {
+    const retIds = Array.from(new Set(rawReturnRows.map((r) => Number(r.id)).filter(Boolean)));
+    const itemsByReturnId = new Map();
+    if (retIds.length > 0) {
+      try {
+        const ph = retIds.map((_, idx) => `$${idx + 1}`).join(', ');
+        const { rows: retItemRows } = await db.query(
+          `SELECT ri.return_id, ri.quantity, COALESCE(NULLIF(TRIM(ri.color), ''), i.color) AS color,
+                  COALESCE(ri.size, i.size_cut) AS size, COALESCE(i.name, 'صنف') AS item_name
+           FROM return_items ri
+           LEFT JOIN inventory i ON ri.inventory_id = i.id
+           WHERE ri.return_id IN (${ph})
+           ORDER BY ri.id ASC`,
+          retIds
+        );
+        for (const it of (retItemRows || [])) {
+          const rid = Number(it.return_id);
+          if (!itemsByReturnId.has(rid)) itemsByReturnId.set(rid, []);
+          itemsByReturnId.get(rid).push(it);
+        }
+      } catch {}
+    }
+    rawReturnRows = rawReturnRows.map((row) => {
+      const retItems = itemsByReturnId.get(Number(row.id)) || [];
+      const isPartial = String(row.order_status || '') === 'partially_returned';
+      const prefix = isPartial ? 'مرتجع جزئي' : 'مرتجع كلي';
+      const itemsSummary = retItems.map((it) => {
+        const meta = [it.color, it.size].filter(Boolean).join(' - ');
+        return `${it.item_name}${meta ? ` (${meta})` : ''}${Number(it.quantity) > 1 ? ` ×${it.quantity}` : ''}`;
+      }).join(' + ');
+      const reasonSuffix = row.return_reason ? ` (${row.return_reason})` : '';
+      return {
+        ...row,
+        description: `${prefix} فاتورة #${row.branch_inv_no}${itemsSummary ? `: ${itemsSummary}` : ''}${reasonSuffix}`,
+      };
+    });
+  }
+
+  // Disambiguate split settlement rows for the same rental so two identical lines don't confuse accountants
+  let rawRentalPaymentRows = (rentalPaymentsRes?.rows || []);
+  const methodLabelAr = (pm) => {
+    const m = String(pm || '').toLowerCase();
+    if (m === 'bank_transfer' || m === 'instapay') return 'انستاباي';
+    if (m === 'card' || m === 'visa') return 'فيزا';
+    if (m === 'wallet') return 'فودافون كاش';
+    return 'كاش';
+  };
+  const settlementCountByInv = new Map();
+  for (const rp of rawRentalPaymentRows) {
+    if (rp.transaction_type === 'rental_payment') {
+      const k = rp.invoice_number;
+      settlementCountByInv.set(k, (settlementCountByInv.get(k) || 0) + 1);
+    }
+  }
+  rawRentalPaymentRows = rawRentalPaymentRows.map((rp) => {
+    if (rp.transaction_type === 'rental_payment' && (settlementCountByInv.get(rp.invoice_number) || 0) > 1) {
+      return {
+        ...rp,
+        description: `${rp.description} (${methodLabelAr(rp.payment_method)})`,
+      };
+    }
+    return rp;
+  });
+
   const mappedOrders = ordersRes.rows.map(mapSplits);
-  const mappedRentals = rentalsRes.rows.map(mapSplits);
+  const mappedRentals = groupRentalDailyRows(rentalsRes.rows, false);
   const mappedRentalFines = rentalFinesRes.rows.map(mapSplits);
   const mappedTailoring = tailoringRes.rows.map(mapSplits);
-  const mappedReturns = returnsRes.rows.map(mapSplits);
+  const mappedReturns = rawReturnRows.map(mapSplits);
   const mappedOrderPayments = (orderPaymentsRes?.rows || []).map(mapSplits);
-  const mappedRentalPayments = (rentalPaymentsRes?.rows || []).map(mapSplits);
-  const mappedRentalPickups = (rentalPickupsRes?.rows || []).map(mapSplits);
+  const mappedRentalPayments = rawRentalPaymentRows.map(mapSplits);
+  const mappedRentalPickups = groupRentalDailyRows(rentalPickupsRes?.rows || [], true);
 
   // Unified list of all daily transactions for tables and Excel export
   const allDailyTransactions = [
@@ -4145,7 +4312,12 @@ async function getExtendedDailyReport(query = {}, user = null) {
         else if (m === 'customer_credit' || m === 'store_credit') { /* pre-paid customer wallet; do not add to drawer */ }
         else cashCollected += a;
       });
-    } else if ((Number(inv.cash_amount || 0) + Number(inv.card_amount || 0) + Number(inv.bank_transfer_amount || 0) + Number(inv.wallet_amount || 0)) > 0) {
+    } else if (
+      Number(inv.cash_amount || 0) !== 0 ||
+      Number(inv.card_amount || 0) !== 0 ||
+      Number(inv.bank_transfer_amount || 0) !== 0 ||
+      Number(inv.wallet_amount || 0) !== 0
+    ) {
       cashCollected += Number(inv.cash_amount || 0);
       cardCollected += Number(inv.card_amount || 0);
       bankCollected += Number(inv.bank_transfer_amount || 0);
@@ -4956,7 +5128,7 @@ async function updateDailyAttendanceQuick(data = {}, user = null) {
     totalHours = 0;
   }
 
-  const attBranchId = body?.branch_id ? Number(body.branch_id) : (emp?.branch_id ? Number(emp.branch_id) : null);
+  const attBranchId = data?.branch_id ? Number(data.branch_id) : (emp?.branch_id ? Number(emp.branch_id) : null);
   const res = await db.query(`
     INSERT INTO attendance (employee_id, branch_id, date, check_in, check_out, total_hours, late_minutes, early_departure_minutes, overtime_minutes, notes, status)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -4987,7 +5159,7 @@ async function updateDailyAttendanceQuick(data = {}, user = null) {
   ]);
 
   try {
-    const { queueSyncOperation } = require('../sync/sync.service');
+    const { queueSyncOperation } = require('../../database/sync.helpers');
     if (res.rows[0]) {
       const row = res.rows[0];
       await queueSyncOperation(db, null, 'attendance', 'upsert', row.id, emp.branch_id, {

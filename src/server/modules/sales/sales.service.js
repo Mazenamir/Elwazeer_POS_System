@@ -145,7 +145,7 @@ async function listOrders(query = {}, user = null, req = null) {
              'name', i.name,
               'category', i.category,
               'barcode', i.barcode,
-              'color', i.color,
+              'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
               'size', COALESCE(oi.size, i.size_cut),
               'image_url', i.image_url,
               'quantity', oi.quantity, 
@@ -394,7 +394,7 @@ async function createOrder(body, user, req) {
 
       // Lock and validate global inventory row
       const globalStockCheck = await tx.query(
-        'SELECT id, name, price, COALESCE(cost_price, 0) as cost_price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
+        'SELECT id, name, barcode, price, COALESCE(cost_price, 0) as cost_price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
         [itemId]
       );
       if (globalStockCheck.rows.length === 0) {
@@ -405,23 +405,23 @@ async function createOrder(body, user, req) {
       const globalRow = globalStockCheck.rows[0];
       canonicalProducts.set(itemId, globalRow);
 
-      // Lock and validate branch inventory row (only seed from branch sizes when no inventory_branches row exists yet)
+      // Lock and validate branch inventory row (reconcile with inventory_sizes sum if sizes hold stock)
       const branchStockCheck = await tx.query(
         'SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE',
         [itemId, b_id]
       );
       let branchStock = branchStockCheck.rows.length > 0 ? Number(branchStockCheck.rows[0].stock_level || 0) : 0;
-      if (branchStockCheck.rows.length === 0) {
+      if (branchStock < requiredQty) {
         const branchSizeSumRes = await tx.query(
-          'SELECT COALESCE(SUM(stock_level), 0) AS sz_total FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2',
+          'SELECT COALESCE(SUM(GREATEST(stock_level, 0)), 0) AS sz_total FROM inventory_sizes WHERE inventory_id = $1 AND branch_id = $2',
           [itemId, b_id]
         );
         const branchSizeTotal = Number(branchSizeSumRes.rows[0]?.sz_total || 0);
-        if (branchSizeTotal >= requiredQty && branchSizeTotal > branchStock) {
+        if (branchSizeTotal > branchStock) {
           await tx.query(
             `INSERT INTO inventory_branches (inventory_id, branch_id, stock_level)
              VALUES ($1, $2, $3)
-             ON CONFLICT (inventory_id, branch_id) DO UPDATE SET stock_level = EXCLUDED.stock_level`,
+             ON CONFLICT (inventory_id, branch_id) DO UPDATE SET stock_level = GREATEST(COALESCE(inventory_branches.stock_level, 0), EXCLUDED.stock_level)`,
             [itemId, b_id, branchSizeTotal]
           );
           branchStock = branchSizeTotal;
@@ -483,6 +483,8 @@ async function createOrder(body, user, req) {
 
       processedOrderItems.push({
         inventory_id: itemId,
+        barcode: item.barcode || productObj.barcode || null,
+        name: productObj.name || item.name || null,
         quantity: itemQty,
         price_at_time: canonicalPrice,
         discount: discountVal,
@@ -733,8 +735,8 @@ async function createOrder(body, user, req) {
     let firstOrderItem = null;
     for (const item of processedOrderItems) {
       const oiRes = await tx.query(
-        'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
-        [newOrderId, item.inventory_id, item.quantity, item.price_at_time, item.discount, item.discount_type, item.size]
+        'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size, color) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id',
+        [newOrderId, item.inventory_id, item.quantity, item.price_at_time, item.discount, item.discount_type, item.size, item.color]
       );
       if (!firstOrderItem) {
         firstOrderItem = {
@@ -794,6 +796,8 @@ async function createOrder(body, user, req) {
       },
       items: processedOrderItems.map((item) => ({
         inventory_id: item.inventory_id,
+        barcode: item.barcode || null,
+        name: item.name || null,
         quantity: item.quantity,
         price: item.price_at_time,
         discount: item.discount,
@@ -1096,20 +1100,22 @@ async function getOrderDetails(id, user) {
   }
 
   const { rows: itemRows } = await db.query(
-    `SELECT oi.*, i.name, i.barcode, i.category, i.size_cut, i.color,
+    `SELECT oi.*, i.name, i.barcode, i.category, i.size_cut, COALESCE(NULLIF(TRIM(oi.color), ''), i.color) as color,
             COALESCE(SUM(ret.returned_qty), 0)::int as returned_quantity
      FROM order_items oi
      LEFT JOIN inventory i ON oi.inventory_id = i.id
      LEFT JOIN (
        SELECT ri.inventory_id,
               LOWER(TRIM(COALESCE(ri.size, ''))) as size_key,
+              LOWER(TRIM(COALESCE(ri.color, ''))) as color_key,
               COALESCE(SUM(ri.quantity), 0) as returned_qty
        FROM returns r
        JOIN return_items ri ON r.id = ri.return_id
        WHERE r.order_id = $1
-       GROUP BY ri.inventory_id, LOWER(TRIM(COALESCE(ri.size, '')))
+       GROUP BY ri.inventory_id, LOWER(TRIM(COALESCE(ri.size, ''))), LOWER(TRIM(COALESCE(ri.color, '')))
      ) ret ON ret.inventory_id = oi.inventory_id
           AND (ret.size_key = '' OR ret.size_key = LOWER(TRIM(COALESCE(oi.size, ''))))
+          AND (ret.color_key = '' OR COALESCE(NULLIF(TRIM(oi.color), ''), '') = '' OR ret.color_key = LOWER(TRIM(COALESCE(oi.color, ''))))
      WHERE oi.order_id = $1
      GROUP BY oi.id, i.name, i.barcode, i.category, i.size_cut, i.color`,
     [resolvedId]
@@ -1250,7 +1256,7 @@ async function updateOrder(id, body, user, req = null) {
     const canonicalProducts = new Map();
     for (const itemId of allItemIds) {
       const globalRes = await tx.query(
-        'SELECT id, name, price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
+        'SELECT id, name, barcode, price, stock_level FROM inventory WHERE id = $1 FOR UPDATE',
         [itemId]
       );
       if (globalRes.rows.length === 0) {
@@ -1326,13 +1332,17 @@ async function updateOrder(id, body, user, req = null) {
       const lineNet = Math.max(0, roundCurrency((canonicalPrice * qty) - lineDiscount));
       calculatedSubtotal = roundCurrency(calculatedSubtotal + lineNet);
 
+      const canonicalProd = canonicalProducts.get(itemId);
       processedNewItems.push({
         inventory_id: itemId,
+        barcode: item.barcode || canonicalProd?.barcode || null,
+        name: canonicalProd?.name || item.name || null,
         quantity: qty,
         price_at_time: canonicalPrice,
         discount: discountVal,
         discount_type: discountType,
-        size: item.size || null,
+        size: String(item.size || item.size_cut || '').trim() || null,
+        color: String(item.color || item.color_name || '').trim() || null,
       });
     }
 
@@ -1506,9 +1516,9 @@ async function updateOrder(id, body, user, req = null) {
 
     for (const item of processedNewItems) {
       await tx.query(
-        `INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size) 
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [resolvedId, item.inventory_id, item.quantity, item.price_at_time, item.discount, item.discount_type, item.size || null]
+        `INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size, color) 
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [resolvedId, item.inventory_id, item.quantity, item.price_at_time, item.discount, item.discount_type, item.size || null, item.color || null]
       );
     }
 
@@ -1606,7 +1616,7 @@ async function searchOrders(queryStr, branchId, user) {
                 'name', i.name,
                 'category', i.category,
                 'barcode', i.barcode,
-                'color', i.color,
+                'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
                 'size', COALESCE(oi.size, i.size_cut),
                 'image_url', i.image_url,
                 'quantity', oi.quantity, 
@@ -1671,7 +1681,7 @@ async function searchOrders(queryStr, branchId, user) {
               'name', i.name,
               'category', i.category,
                'barcode', i.barcode,
-               'color', i.color,
+               'color', COALESCE(NULLIF(TRIM(oi.color), ''), i.color),
                'size', COALESCE(oi.size, i.size_cut),
                'image_url', i.image_url,
                'quantity', oi.quantity, 
@@ -1766,40 +1776,59 @@ async function createReturn(body, user, req) {
 
     // 2. Fetch original order items to validate return quantities and prices
     const { rows: originalOrderItems } = await tx.query(
-      'SELECT inventory_id, quantity, price_at_time, discount, discount_type, size FROM order_items WHERE order_id = $1',
+      `SELECT oi.inventory_id, oi.quantity, oi.price_at_time, oi.discount, oi.discount_type, oi.size, oi.color,
+              i.barcode, i.name
+       FROM order_items oi
+       LEFT JOIN inventory i ON i.id = oi.inventory_id
+       WHERE oi.order_id = $1`,
       [order_id]
     );
-    const origItemMap = new Map();
+    const makeReturnVariantKey = (invId, size, color) =>
+      `${Number(invId)}::${String(size || '').trim().toLowerCase()}::${String(color || '').trim().toLowerCase()}`;
+
+    const origVariantMap = new Map();
+    const origByItemIdMap = new Map();
     let totalOriginalQty = 0;
     for (const oi of originalOrderItems) {
       const invId = Number(oi.inventory_id);
       const q = Number(oi.quantity || 0);
-      if (origItemMap.has(invId)) {
-        const existing = origItemMap.get(invId);
-        origItemMap.set(invId, {
-          ...existing,
-          quantity: Number(existing.quantity || 0) + q,
-        });
-      } else {
-        origItemMap.set(invId, { ...oi, quantity: q });
-      }
       totalOriginalQty += q;
+
+      const vKey = makeReturnVariantKey(invId, oi.size, oi.color);
+      if (origVariantMap.has(vKey)) {
+        const ex = origVariantMap.get(vKey);
+        ex.quantity += q;
+      } else {
+        origVariantMap.set(vKey, { ...oi, quantity: q });
+      }
+
+      if (origByItemIdMap.has(invId)) {
+        const exById = origByItemIdMap.get(invId);
+        exById.quantity += q;
+      } else {
+        origByItemIdMap.set(invId, { ...oi, quantity: q });
+      }
     }
 
     // Fetch prior returns on this order to prevent double/over returns
     const { rows: priorReturnRows } = await tx.query(
-      `SELECT ri.inventory_id, COALESCE(SUM(ri.quantity), 0)::int as returned_qty
+      `SELECT ri.inventory_id, COALESCE(ri.size, '') AS size, COALESCE(ri.color, '') AS color,
+              COALESCE(SUM(ri.quantity), 0)::int as returned_qty
        FROM returns r
        JOIN return_items ri ON r.id = ri.return_id
        WHERE r.order_id = $1
-       GROUP BY ri.inventory_id`,
+       GROUP BY ri.inventory_id, COALESCE(ri.size, ''), COALESCE(ri.color, '')`,
       [order_id]
     );
-    const priorReturnMap = new Map();
+    const priorReturnVariantMap = new Map();
+    const priorReturnByItemMap = new Map();
     let totalPriorReturnedQty = 0;
     for (const pr of priorReturnRows) {
       const q = Number(pr.returned_qty || 0);
-      priorReturnMap.set(Number(pr.inventory_id), q);
+      const invId = Number(pr.inventory_id);
+      const vk = makeReturnVariantKey(invId, pr.size, pr.color);
+      priorReturnVariantMap.set(vk, (priorReturnVariantMap.get(vk) || 0) + q);
+      priorReturnByItemMap.set(invId, (priorReturnByItemMap.get(invId) || 0) + q);
       totalPriorReturnedQty += q;
     }
 
@@ -1826,6 +1855,7 @@ async function createReturn(body, user, req) {
     // Calculate total net before invoice discount across original order items
     let orderOriginalNetSubtotal = 0;
     const itemLineNets = new Map();
+    const variantLineNets = new Map();
     for (const oi of originalOrderItems) {
       const oPrice = roundCurrency(Number(oi.price_at_time || 0));
       const oQty = Math.max(1, Number(oi.quantity || 1));
@@ -1838,7 +1868,9 @@ async function createReturn(body, user, req) {
       }
       const lNet = Math.max(0, roundCurrency((oPrice * oQty) - lDisc));
       const invId = Number(oi.inventory_id);
+      const vk = makeReturnVariantKey(invId, oi.size, oi.color);
       itemLineNets.set(invId, roundCurrency((itemLineNets.get(invId) || 0) + lNet));
+      variantLineNets.set(vk, roundCurrency((variantLineNets.get(vk) || 0) + lNet));
       orderOriginalNetSubtotal = roundCurrency(orderOriginalNetSubtotal + lNet);
     }
 
@@ -1858,19 +1890,31 @@ async function createReturn(body, user, req) {
     let currentReturnQty = 0;
     const validatedReturnItems = [];
     const batchReturnedByItem = new Map();
+    const batchReturnedByVariant = new Map();
 
     for (const item of sortedReturnItems) {
       const itemId = Number(item.id ?? item.inventory_id);
       const qty = parsePositiveInt(item.quantity, 'quantity');
-      const origItem = origItemMap.get(itemId);
+      const reqSize = String(item.size || '').trim();
+      const reqColor = String(item.color || item.color_name || '').trim();
+      const exactKey = makeReturnVariantKey(itemId, reqSize, reqColor);
+      const exactOrig = origVariantMap.get(exactKey);
+      const sizeOnlyOrig = !exactOrig
+        ? Array.from(origVariantMap.values()).find((o) => Number(o.inventory_id) === itemId && String(o.size || '').trim().toLowerCase() === reqSize.toLowerCase())
+        : null;
+      const fallbackOrig = origByItemIdMap.get(itemId);
+      const origItem = exactOrig || sizeOnlyOrig || fallbackOrig;
       if (!origItem) {
         const err = new Error(`الصنف #${itemId} غير موجود في الفاتورة الأصلية`);
         err.statusCode = 400;
         throw err;
       }
 
+      const useVariantKey = exactOrig ? exactKey : (sizeOnlyOrig ? makeReturnVariantKey(itemId, sizeOnlyOrig.size, sizeOnlyOrig.color) : null);
       const origQty = Number(origItem.quantity || 0);
-      const alreadyReturned = (priorReturnMap.get(itemId) || 0) + (batchReturnedByItem.get(itemId) || 0);
+      const alreadyReturned = useVariantKey
+        ? ((priorReturnVariantMap.get(useVariantKey) || 0) + (batchReturnedByVariant.get(useVariantKey) || 0))
+        : ((priorReturnByItemMap.get(itemId) || 0) + (batchReturnedByItem.get(itemId) || 0));
       const remainingReturnable = origQty - alreadyReturned;
 
       if (remainingReturnable <= 0) {
@@ -1884,9 +1928,12 @@ async function createReturn(body, user, req) {
         throw err;
       }
       batchReturnedByItem.set(itemId, (batchReturnedByItem.get(itemId) || 0) + qty);
+      if (useVariantKey) {
+        batchReturnedByVariant.set(useVariantKey, (batchReturnedByVariant.get(useVariantKey) || 0) + qty);
+      }
 
       const origPrice = roundCurrency(Number(origItem.price_at_time || 0));
-      const itemLineNet = itemLineNets.get(itemId) || 0;
+      const itemLineNet = useVariantKey ? (variantLineNets.get(useVariantKey) || itemLineNets.get(itemId) || 0) : (itemLineNets.get(itemId) || 0);
       const itemInvDiscShare = roundCurrency(itemLineNet * invDiscRatio);
       const itemEffectiveNet = Math.max(0, roundCurrency(itemLineNet - itemInvDiscShare));
       const effectiveUnitPrice = origQty > 0 ? roundCurrency(itemEffectiveNet / origQty) : origPrice;
@@ -1896,10 +1943,12 @@ async function createReturn(body, user, req) {
 
       validatedReturnItems.push({
         id: itemId,
+        barcode: origItem.barcode || item.barcode || null,
+        name: origItem.name || item.name || null,
         quantity: qty,
         price: effectiveUnitPrice,
         size: item.size || origItem.size || null,
-        color: item.color || null,
+        color: (reqColor || origItem.color || null),
       });
 
       // Lock global inventory and branch stock rows in ascending order
@@ -1933,8 +1982,8 @@ async function createReturn(body, user, req) {
     // 4. Add return items and update inventory
     for (const item of validatedReturnItems) {
       await tx.query(
-        'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time, size) VALUES ($1, $2, $3, $4, $5)',
-        [returnId, item.id, item.quantity, item.price, item.size || null]
+        'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time, size, color) VALUES ($1, $2, $3, $4, $5, $6)',
+        [returnId, item.id, item.quantity, item.price, item.size || null, item.color || null]
       );
 
       // Return stock across sizes, branch, and global canonical level
@@ -1994,6 +2043,8 @@ async function createReturn(body, user, req) {
       seller_id: s_id,
       items: validatedReturnItems.map((item) => ({
         inventory_id: item.id,
+        barcode: item.barcode || null,
+        name: item.name || null,
         quantity: item.quantity,
         price: item.price,
         size: item.size || null,
@@ -2032,7 +2083,7 @@ async function listReturns(query = {}, user = null, req = null) {
              'name', i.name,
              'category', i.category,
              'barcode', i.barcode,
-             'color', i.color,
+             'color', COALESCE(NULLIF(TRIM(ri.color), ''), i.color),
              'size', COALESCE(ri.size, i.size_cut),
              'image_url', i.image_url,
              'quantity', ri.quantity,

@@ -84,20 +84,53 @@ function sanitizeDate(val) {
   return null;
 }
 
+function formatDateAsCairoWallClock(dateObj) {
+  if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return null;
+  const yCheck = dateObj.getUTCFullYear();
+  if (yCheck < 1900 || yCheck > 2200) return null;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(dateObj).reduce((acc, part) => {
+    acc[part.type] = part.value;
+    return acc;
+  }, {});
+  const hh = parts.hour === '24' ? '00' : parts.hour;
+  return `${parts.year}-${parts.month}-${parts.day} ${hh}:${parts.minute}:${parts.second}`;
+}
+
 function sanitizeTimestamp(val) {
   if (isJunkValue(val)) return null;
   if (val instanceof Date) {
-    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+    return formatDateAsCairoWallClock(val);
   }
   const str = String(val).trim();
   // Pure YYYY-MM-DD is valid for PG ::timestamp / ::timestamptz as well
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
     return sanitizeDate(str);
   }
+  // Preserve naive wall-clock timestamps (e.g. Cairo local time from SQLite datetime('now', 'localtime'))
+  // without converting through Node OS timezone + UTC .toISOString(), which caused a -2h shift on ::timestamp casts.
+  const naiveMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/);
+  if (naiveMatch) {
+    const datePart = sanitizeDate(`${naiveMatch[1]}-${naiveMatch[2]}-${naiveMatch[3]}`);
+    const hh = Number(naiveMatch[4]);
+    const mi = Number(naiveMatch[5]);
+    const ss = naiveMatch[6] !== undefined ? Number(naiveMatch[6]) : 0;
+    if (datePart && hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59 && ss >= 0 && ss <= 59) {
+      return `${datePart} ${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+    }
+    return null;
+  }
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
-    const y = parsed.getUTCFullYear();
-    if (y >= 1900 && y <= 2200) return parsed.toISOString();
+    return formatDateAsCairoWallClock(parsed);
   }
   return null;
 }

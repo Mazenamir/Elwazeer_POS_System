@@ -1,5 +1,5 @@
 const { getInitialsFromName, newUuid } = require('../../../../shared/utils/string');
-const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
+const { CAIRO_DATE_SQL, CAIRO_NOW_SQL } = require('../../../../shared/constants/system');
 const { parsePositiveInt, roundCurrency } = require('../../../../shared/utils/numbers');
 const { logActivity } = require('../../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../../reports/reports.helpers');
@@ -48,8 +48,11 @@ async function applyOrderOperation(tx, operation, payload) {
             entry.oldQ += Number(oi.quantity || 0);
             variantMap.set(vKey, entry);
           }
+          const resolvedNewItems = [];
           for (const ni of (orderData.items || [])) {
-            const iId = Number(ni.inventory_id ?? ni.id);
+            const resolvedInvId = await resolveInventoryIdForSync(tx, ni.inventory_id ?? ni.id, ni.barcode, ni.name);
+            const iId = Number(resolvedInvId || ni.inventory_id || ni.id);
+            resolvedNewItems.push({ ...ni, resolved_inventory_id: iId });
             const vKey = makeVariantKey(iId, ni.size, ni.color);
             const entry = variantMap.get(vKey) || { itemId: iId, size: ni.size || null, color: ni.color || null, oldQ: 0, newQ: 0 };
             entry.newQ += Number(ni.quantity || 0);
@@ -119,18 +122,19 @@ async function applyOrderOperation(tx, operation, payload) {
           );
 
           await tx.query('DELETE FROM order_items WHERE order_id = $1', [centralOrderId]);
-          for (const item of (orderData.items || [])) {
+          for (const item of resolvedNewItems) {
             await tx.query(
-              `INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              `INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size, color)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
               [
                 centralOrderId,
-                item.inventory_id ?? item.id,
+                item.resolved_inventory_id,
                 Number(item.quantity || 1),
                 Number(item.price_at_time ?? item.price ?? 0),
                 Number(item.discount || 0),
                 item.discount_type || 'amount',
                 item.size || null,
+                item.color ? String(item.color).trim() : null,
               ]
             );
           }
@@ -191,7 +195,7 @@ async function applyOrderOperation(tx, operation, payload) {
               const pmtSellerId = await resolveEmployeeForSync(tx, orderData.seller_id);
               await tx.query(
                 `INSERT INTO order_payments (order_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-                 VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
+                 VALUES ($1, $2, $3, ${CAIRO_NOW_SQL}, $4, $5, $6)`,
                 [centralOrderId, settledAmt, settledMethod, centralBranchId, pmtSellerId, pmtNotes]
               );
             }
@@ -270,7 +274,7 @@ async function applyOrderOperation(tx, operation, payload) {
           branch_invoice_number, offline_uuid,
           cash_amount, card_amount, wallet_amount, bank_transfer_amount, payment_splits
         )
-         VALUES ($1, $2, COALESCE($12::timestamp, timezone('utc', now())), $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, $14, $15, $16, $17)
+         VALUES ($1, $2, COALESCE($12::timestamp, ${CAIRO_NOW_SQL}), $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, $14, $15, $16, $17)
          ON CONFLICT (offline_uuid) DO NOTHING
          RETURNING id`,
         [
@@ -291,14 +295,19 @@ async function applyOrderOperation(tx, operation, payload) {
       }
       const orderId = insertOrderRes.rows[0].id;
 
-      // Pre-sort items ascending by inventory_id to prevent deadlocks during replay
-      const sortedSyncItems = [...(payload.items || [])].sort((a, b) => Number(a.inventory_id) - Number(b.inventory_id));
+      // Resolve each item's Central inventory_id by barcode first, then pre-sort ascending to prevent deadlocks
+      const resolvedItems = [];
+      for (const rawItem of (payload.items || [])) {
+        const resolvedInvId = await resolveInventoryIdForSync(tx, rawItem.inventory_id, rawItem.barcode, rawItem.name);
+        resolvedItems.push({ ...rawItem, inventory_id: resolvedInvId || rawItem.inventory_id });
+      }
+      const sortedSyncItems = resolvedItems.sort((a, b) => Number(a.inventory_id) - Number(b.inventory_id));
 
       for (const item of sortedSyncItems) {
         const qty = parsePositiveInt(item.quantity, 'quantity');
         await tx.query(
-          'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-          [orderId, item.inventory_id, qty, item.price || 0, item.discount || 0, item.discount_type || 'amount', item.size || null]
+          'INSERT INTO order_items (order_id, inventory_id, quantity, price_at_time, discount, discount_type, size, color) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+          [orderId, item.inventory_id, qty, item.price || 0, item.discount || 0, item.discount_type || 'amount', item.size || null, item.color ? String(item.color).trim() : null]
         );
 
         // Check & lock branch stock
@@ -409,25 +418,26 @@ async function applyOrderOperation(tx, operation, payload) {
       const normRefundMethod = normalizePaymentMethod(payload.refund_method || 'cash');
       const returnOfflineUuid = payload.offline_uuid || operation.operation_uuid || newUuid();
       const returnRes = await tx.query(
-        'INSERT INTO returns (order_id, total_return_amount, branch_id, seller_id, offline_uuid, refund_method, return_date) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamp, CURRENT_TIMESTAMP)) RETURNING id',
+        `INSERT INTO returns (order_id, total_return_amount, branch_id, seller_id, offline_uuid, refund_method, return_date) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamp, ${CAIRO_NOW_SQL})) RETURNING id`,
         [resolvedOrderId, finalReturnAmount, branchId, sellerId, returnOfflineUuid, normRefundMethod, payload.return_date || null]
       );
       const returnId = returnRes.rows[0].id;
       for (const item of payload.items || []) {
         const qty = parsePositiveInt(item.quantity, 'quantity');
+        const resolvedInvId = (await resolveInventoryIdForSync(tx, item.inventory_id, item.barcode, item.name)) || item.inventory_id;
         try {
           await tx.query(
-            'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time, size) VALUES ($1, $2, $3, $4, $5)',
-            [returnId, item.inventory_id, qty, item.price || 0, item.size || null]
+            'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time, size, color, discount, discount_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+            [returnId, resolvedInvId, qty, item.price || 0, item.size || null, item.color ? String(item.color).trim() : null, Number(item.discount || 0), item.discount_type || 'amount']
           );
         } catch {
           await tx.query(
-            'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time) VALUES ($1, $2, $3, $4)',
-            [returnId, item.inventory_id, qty, item.price || 0]
+            'INSERT INTO return_items (return_id, inventory_id, quantity, price_at_time, size) VALUES ($1, $2, $3, $4, $5)',
+            [returnId, resolvedInvId, qty, item.price || 0, item.size || null]
           );
         }
         await adjustInventoryStock(tx, {
-          inventoryId: item.inventory_id,
+          inventoryId: resolvedInvId,
           branchId,
           quantityDelta: qty,
           size: item.size || null,

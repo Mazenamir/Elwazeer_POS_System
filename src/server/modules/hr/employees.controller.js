@@ -123,7 +123,7 @@ async function recordManualAttendance(req, res, next) {
 
 async function getAttendanceReport(req, res, next) {
   try {
-    const result = await employeesService.getAttendanceReport(req.params.id, req.user);
+    const result = await employeesService.getAttendanceReport(req.params.id, req.user, req.query || {});
     res.json(result);
   } catch (err) {
     next(err);
@@ -133,6 +133,15 @@ async function getAttendanceReport(req, res, next) {
 async function createEmployeeTransaction(req, res, next) {
   try {
     const result = await employeesService.createEmployeeTransaction(req.body, req.user);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateEmployeeTransaction(req, res, next) {
+  try {
+    const result = await employeesService.updateEmployeeTransaction(req.params.id, req.body, req.user);
     res.json(result);
   } catch (err) {
     next(err);
@@ -217,6 +226,7 @@ module.exports = {
   recordManualAttendance,
   getAttendanceReport,
   createEmployeeTransaction,
+  updateEmployeeTransaction,
   deleteEmployeeTransaction,
   getEmployeeSummary,
   getEmployeePayslip,

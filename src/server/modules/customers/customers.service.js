@@ -46,6 +46,9 @@ async function listCustomers(req, user) {
       params.push(likePattern(req.query.phone));
       where.push('c.phone LIKE ?');
     }
+    if (req.query.include_inactive !== 'true') {
+      where.push("COALESCE(c.status, 'نشط') != 'غير نشط'");
+    }
     const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const total = db.sqlite.prepare(`SELECT COUNT(*) as count FROM customers c ${whereClause}`).get(...params).count;
 
@@ -138,6 +141,9 @@ async function listCustomers(req, user) {
   if (req.query.branch_id && req.query.branch_id !== 'all' && user && user.role === 'admin') {
     params.push(req.query.branch_id);
     where.push(`c.branch_id = $${params.length}`);
+  }
+  if (req.query.include_inactive !== 'true') {
+    where.push("COALESCE(c.status, 'نشط') != 'غير نشط' AND COALESCE(c.is_active, TRUE) = TRUE");
   }
 
   if (where.length) {

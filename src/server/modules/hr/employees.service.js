@@ -838,8 +838,9 @@ async function updateEmployee(id, body, user) {
 }
 
 async function transferEmployee(id, targetBranchId, user) {
-  if (!user || user.role !== 'admin') {
-    const err = new Error('Admin access required');
+  const isAdmin = user && user.role === 'admin';
+  if (!user || (!isAdmin && !hasPermission(user, 'employees.edit'))) {
+    const err = new Error('ليس لديك صلاحية نقل الموظفين');
     err.statusCode = 403;
     throw err;
   }
@@ -850,9 +851,20 @@ async function transferEmployee(id, targetBranchId, user) {
   }
 
   const result = await db.transaction(async (tx) => {
-    const emp = await tx.query('SELECT id, name, branch_id, offline_uuid FROM employees WHERE id = $1', [id]);
+    const emp = await tx.query('SELECT id, name, branch_id, branch_scope, branch_ids, offline_uuid FROM employees WHERE id = $1', [id]);
     if (emp.rows.length === 0) {
       const err = new Error('Employee not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!isAdmin && !hasEmployeeBranchAccess(user, emp.rows[0])) {
+      const err = new Error('غير مصرح لك بنقل هذا الموظف');
+      err.statusCode = 403;
+      throw err;
+    }
+    const branchCheck = await tx.query('SELECT id FROM branches WHERE id = $1', [Number(targetBranchId)]);
+    if (branchCheck.rows.length === 0) {
+      const err = new Error('الفرع المستهدف غير موجود');
       err.statusCode = 404;
       throw err;
     }
@@ -876,6 +888,14 @@ async function transferEmployee(id, targetBranchId, user) {
     await tx.query('UPDATE users SET branch_id = $1 WHERE employee_id = $2', [targetBranchId, id]);
     if (config.IS_BRANCH_MODE) {
       try {
+        await queueSyncOperation(tx, null, 'employee_branch_transfer', 'create', id, Number(targetBranchId), {
+          employee_id: Number(id),
+          employee_offline_uuid: emp.rows[0].offline_uuid,
+          employee_name: emp.rows[0].name,
+          from_branch_id: prevBranchId,
+          to_branch_id: Number(targetBranchId),
+          transferred_by: user?.id || null,
+        });
         await queueSyncOperation(tx, null, 'employee', 'update', id, targetBranchId, {
           id,
           branch_id: targetBranchId,
@@ -1391,7 +1411,7 @@ async function recordManualAttendance(id, body, user) {
   return { action: 'manual_update', attendance: result.rows[0] };
 }
 
-async function getAttendanceReport(id, user) {
+async function getAttendanceReport(id, user, query = {}) {
   const isAdmin = user && user.role === 'admin';
   const isBranchUser = user && user.role !== 'admin';
 
@@ -1414,6 +1434,24 @@ async function getAttendanceReport(id, user) {
     throw err;
   }
 
+  const dateFilter = query?.date && /^\d{4}-\d{2}-\d{2}$/.test(String(query.date).trim())
+    ? String(query.date).trim()
+    : null;
+  const monthFilter = !dateFilter && query?.month && /^\d{4}-\d{2}$/.test(String(query.month).trim())
+    ? String(query.month).trim()
+    : null;
+
+  const params = [id];
+  let extraWhere = '';
+  if (dateFilter) {
+    params.push(dateFilter);
+    extraWhere = ` AND TO_CHAR(a.date, 'YYYY-MM-DD') = $${params.length}`;
+  } else if (monthFilter) {
+    params.push(monthFilter);
+    extraWhere = ` AND TO_CHAR(a.date, 'YYYY-MM') = $${params.length}`;
+  }
+  const limitNum = (dateFilter || monthFilter) ? 500 : 180;
+
   const attendanceRes = await db.query(
     `SELECT
       TO_CHAR(a.date, 'YYYY-MM-DD') as day,
@@ -1429,10 +1467,10 @@ async function getAttendanceReport(id, user) {
       a.overtime_minutes
      FROM attendance a
      LEFT JOIN branches ab ON a.branch_id = ab.id
-     WHERE a.employee_id = $1
+     WHERE a.employee_id = $1${extraWhere}
      ORDER BY a.date DESC
-     LIMIT 180`,
-    [id]
+     LIMIT ${limitNum}`,
+    params
   );
 
   const healedRows = (attendanceRes.rows || []).map((row) => {
@@ -1528,6 +1566,97 @@ async function createEmployeeTransaction(body, user) {
     branch_id: branchId,
   });
   return transRow;
+}
+
+async function updateEmployeeTransaction(txId, body, user) {
+  const isAdmin = user && user.role === 'admin';
+  const isBranchUser = user && user.role !== 'admin';
+
+  if (!isAdmin && !isBranchUser) {
+    const err = new Error('Unauthorized');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const txRes = await db.query(
+    `SELECT et.*, TO_CHAR(et.transaction_date, 'YYYY-MM-DD') AS tx_date_str,
+            e.name AS emp_name, e.phone AS emp_phone, e.branch_id AS emp_branch_id, e.branch_scope, e.branch_ids, e.offline_uuid AS emp_offline_uuid
+     FROM employee_transactions et
+     JOIN employees e ON e.id = et.employee_id
+     WHERE et.id = $1`,
+    [txId]
+  );
+  if (txRes.rows.length === 0) {
+    const err = new Error('الحركة المالية غير موجودة');
+    err.statusCode = 404;
+    throw err;
+  }
+  const row = txRes.rows[0];
+
+  if (!isAdmin) {
+    if (!hasEmployeeBranchAccess(user, { branch_id: row.emp_branch_id, branch_scope: row.branch_scope, branch_ids: row.branch_ids })) {
+      const err = new Error('غير مصرح لك بالوصول إلى هذا الموظف');
+      err.statusCode = 403;
+      throw err;
+    }
+    if (row.type === 'advance') {
+      if (!hasPermission(user, 'employees.advances.create')) {
+        const err = new Error('ليس لديك صلاحية تعديل السلف');
+        err.statusCode = 403;
+        throw err;
+      }
+      const cairoNow = await getDatabaseCairoNow();
+      const txDateStr = String(row.tx_date_str || '').slice(0, 10);
+      if (txDateStr !== cairoNow.date) {
+        const err = new Error('لا يمكن تعديل السلفة إلا في نفس يوم تسجيلها فقط');
+        err.statusCode = 403;
+        throw err;
+      }
+    } else if (!hasPermission(user, 'employees.payroll.execute')) {
+      const err = new Error('ليس لديك صلاحية تعديل حركات الرواتب والخصومات والمكافآت');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
+  const nextAmount = body?.amount !== undefined ? Number(body.amount) : Number(row.amount);
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    const err = new Error('يرجى إدخال مبلغ صحيح أكبر من صفر');
+    err.statusCode = 400;
+    throw err;
+  }
+  const nextNotes = body?.notes !== undefined ? (String(body.notes).trim() || null) : row.notes;
+  const offlineUuid = row.offline_uuid || newUuid();
+
+  const updatedRes = await db.query(
+    `UPDATE employee_transactions
+     SET amount = $1, notes = $2, offline_uuid = COALESCE(offline_uuid, $3)
+     WHERE id = $4
+     RETURNING *`,
+    [nextAmount, nextNotes, offlineUuid, txId]
+  );
+  const updatedRow = updatedRes.rows[0];
+  const branchId = updatedRow.branch_id || row.emp_branch_id || user?.branch_id || config.BRANCH_ID || 1;
+
+  await queueSyncOperation(db, null, 'employee_transaction', 'update', updatedRow.id, branchId, {
+    id: updatedRow.id,
+    employee_id: updatedRow.employee_id,
+    employee_ref: {
+      name: row.emp_name,
+      phone: row.emp_phone,
+      offline_uuid: row.emp_offline_uuid,
+    },
+    type: updatedRow.type,
+    amount: updatedRow.amount,
+    transaction_date: updatedRow.transaction_date,
+    notes: updatedRow.notes,
+    payment_method: updatedRow.payment_method || 'cash',
+    paid_from_drawer: Boolean(updatedRow.paid_from_drawer),
+    offline_uuid: updatedRow.offline_uuid || offlineUuid,
+    branch_id: branchId,
+  });
+
+  return updatedRow;
 }
 
 async function deleteEmployeeTransaction(txId, user) {
@@ -2589,6 +2718,7 @@ module.exports = {
   recordManualAttendance,
   getAttendanceReport,
   createEmployeeTransaction,
+  updateEmployeeTransaction,
   deleteEmployeeTransaction,
   getEmployeeSummary,
   getEmployeeFinancialSummary: getEmployeeSummary,

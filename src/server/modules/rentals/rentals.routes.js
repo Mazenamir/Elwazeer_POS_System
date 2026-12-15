@@ -1,6 +1,7 @@
 const express = require('express');
 const controller = require('./rentals.controller');
 const { requirePermission } = require('../../middleware/auth.middleware');
+const { requireSensitiveOperation } = require('../../middleware/sensitiveOperation.middleware');
 const { productUploadMiddleware } = require('../../middleware/upload.middleware');
 const { requireBranchRentalsEnabled } = require('../../middleware/branchScope.middleware');
 
@@ -30,7 +31,7 @@ router.get('/rentals/history-ledger', requirePermission('rentals.contracts.view'
 router.post('/rentals/scan-action', requirePermission('rentals.contracts.edit', 'rentals.contracts.return', 'rentals.contracts.create'), controller.handleScanAction);
 router.get('/rentals', requirePermission('rentals.contracts.view', 'rentals.contracts.create', 'rentals.contracts.edit'), controller.listRentals);
 router.post('/rentals', requirePermission('rentals.contracts.create'), controller.createRental);
-router.put('/rentals/:id', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.updateRental);
+router.put('/rentals/:id', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), requireSensitiveOperation('invoice_edit', 'rental_edit'), controller.updateRental);
 router.put('/rentals/:id/prepare', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.setRentalPrepared);
 router.put('/rentals/:id/status', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.updateRentalStatus);
 router.put('/rentals/:id/pickup', requirePermission('rentals.contracts.edit', 'rentals.contracts.create'), controller.pickupRental);

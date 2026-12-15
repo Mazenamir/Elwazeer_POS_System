@@ -99,7 +99,11 @@ function ensureSqliteCoreColumns(sqlite) {
   ensureSqliteColumn(sqlite, 'rental_inventory', 'size_id', 'INTEGER');
   ensureSqliteColumn(sqlite, 'rental_inventory', 'gender', "TEXT DEFAULT 'both'");
   ensureSqliteColumn(sqlite, 'order_items', 'size', 'TEXT');
+  ensureSqliteColumn(sqlite, 'order_items', 'color', 'TEXT');
   ensureSqliteColumn(sqlite, 'return_items', 'size', 'TEXT');
+  ensureSqliteColumn(sqlite, 'return_items', 'color', 'TEXT');
+  ensureSqliteColumn(sqlite, 'rental_payments', 'payment_type', "TEXT DEFAULT 'settlement'");
+  ensureSqliteColumn(sqlite, 'rental_payments', 'offline_uuid', 'TEXT');
   ensureSqliteColumn(sqlite, 'returns', 'refund_method', "TEXT DEFAULT 'cash'");
   ensureSqliteColumn(sqlite, 'customers', 'wallet_balance', 'REAL DEFAULT 0');
   ensureSqliteColumn(sqlite, 'orders', 'customer_credit_amount', 'REAL DEFAULT 0');
@@ -274,6 +278,24 @@ function registerSqliteFunctions(dbInstance) {
     if (isNaN(d.getTime())) return String(val);
     if (fmt === 'YYYY-MM-DD') return d.toISOString().slice(0, 10);
     if (fmt === 'YYYY-MM') return d.toISOString().slice(0, 7);
+    if (fmt === 'YYYY-MM-DD"T"HH24:MI:SS' || fmt === 'YYYY-MM-DD HH24:MI:SS') {
+      const sep = fmt.includes('"T"') ? 'T' : ' ';
+      const naiveMatch = rawStr.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
+      if (naiveMatch && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawStr)) {
+        return `${naiveMatch[1]}${sep}${naiveMatch[2]}`;
+      }
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Cairo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(d).reduce((acc, p) => { acc[p.type] = p.value; return acc; }, {});
+      return `${parts.year}-${parts.month}-${parts.day}${sep}${parts.hour}:${parts.minute}:${parts.second}`;
+    }
     if (fmt === 'DD/MM') {
       return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
     }

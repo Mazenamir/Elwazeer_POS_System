@@ -1,5 +1,5 @@
 const { getInitialsFromName, newUuid } = require('../../../../shared/utils/string');
-const { CAIRO_DATE_SQL } = require('../../../../shared/constants/system');
+const { CAIRO_DATE_SQL, CAIRO_NOW_SQL } = require('../../../../shared/constants/system');
 const { parsePositiveInt, roundCurrency } = require('../../../../shared/utils/numbers');
 const { logActivity } = require('../../../database/sync.helpers');
 const { normalizePaymentMethod } = require('../../reports/reports.helpers');
@@ -326,7 +326,7 @@ async function applyCustomerOperation(tx, operation, payload) {
         `INSERT INTO tailoring_orders
           (invoice_number, customer_name, customer_phone, product_description, measurements, total_amount,
            paid_amount, remaining_amount, payment_method, seller_id, branch_id, created_by, offline_uuid, created_at, due_date)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14::timestamp, timezone('utc', now())), $15::date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14::timestamp, ${CAIRO_NOW_SQL}), $15::date)
          ON CONFLICT (offline_uuid) DO NOTHING
          RETURNING id, created_at`,
         [

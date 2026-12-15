@@ -11,6 +11,9 @@
  */
 export function formatReceiptDate(dateInput) {
   try {
+    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+      return dateInput.trim().replace(/-/g, '/');
+    }
     const d = dateInput ? new Date(dateInput) : new Date();
     if (isNaN(d.getTime())) return '';
 

@@ -63,7 +63,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
     const getOrCreateBucket = (type) => {
       let bucket = pendingByEntityType.get(type);
       if (!bucket) {
-        bucket = { ids: new Set(), uuids: new Set() };
+        bucket = { ids: new Set(), uuids: new Set(), groupUuids: new Set() };
         pendingByEntityType.set(type, bucket);
       }
       return bucket;
@@ -79,9 +79,18 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         try {
           const p = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
           if (p?.id) bucket.ids.add(Number(p.id));
+          if (p?.rental_id) bucket.ids.add(Number(p.rental_id));
+          if (Array.isArray(p?.rental_ids)) {
+            for (const rid of p.rental_ids) {
+              if (rid) bucket.ids.add(Number(rid));
+            }
+          }
           if (p?.offline_uuid) bucket.uuids.add(String(p.offline_uuid));
+          if (p?.rental_offline_uuid) bucket.uuids.add(String(p.rental_offline_uuid));
           if (p?.order?.offline_uuid) bucket.uuids.add(String(p.order.offline_uuid));
           if (p?.rental?.offline_uuid) bucket.uuids.add(String(p.rental.offline_uuid));
+          if (p?.rental_group_uuid) bucket.groupUuids.add(String(p.rental_group_uuid));
+          if (p?.rental?.rental_group_uuid) bucket.groupUuids.add(String(p.rental.rental_group_uuid));
           if (p?.operation_uuid) bucket.uuids.add(String(p.operation_uuid));
         } catch {}
       }
@@ -93,7 +102,16 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         const bucket = getOrCreateBucket(op.entity_type);
         const p = op.payload || {};
         if (p?.id) bucket.ids.add(Number(p.id));
+        if (p?.rental_id) bucket.ids.add(Number(p.rental_id));
+        if (Array.isArray(p?.rental_ids)) {
+          for (const rid of p.rental_ids) {
+            if (rid) bucket.ids.add(Number(rid));
+          }
+        }
         if (p?.offline_uuid) bucket.uuids.add(String(p.offline_uuid));
+        if (p?.rental_offline_uuid) bucket.uuids.add(String(p.rental_offline_uuid));
+        if (p?.rental_group_uuid) bucket.groupUuids.add(String(p.rental_group_uuid));
+        if (p?.rental?.rental_group_uuid) bucket.groupUuids.add(String(p.rental.rental_group_uuid));
         if (op.operation_uuid) bucket.uuids.add(String(op.operation_uuid));
       }
     } catch {}
@@ -101,14 +119,18 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
     const getPendingSyncTracker = (entityTypes) => {
       const ids = new Set();
       const uuids = new Set();
+      const groupUuids = new Set();
       const typesList = Array.isArray(entityTypes) ? entityTypes : [entityTypes];
       for (const t of typesList) {
         const bucket = pendingByEntityType.get(t);
         if (!bucket) continue;
         for (const id of bucket.ids) ids.add(id);
         for (const u of bucket.uuids) uuids.add(u);
+        if (bucket.groupUuids) {
+          for (const gu of bucket.groupUuids) groupUuids.add(gu);
+        }
       }
-      return { ids, uuids };
+      return { ids, uuids, groupUuids };
     };
 
     const ensuredColsCache = new Map();
@@ -689,11 +711,29 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         );
       }
 
+      // Explicit deleted customer IDs from server
+      if (Array.isArray(catalog.deleted_customer_ids) && catalog.deleted_customer_ids.length > 0) {
+        const markCustDeletedStmt = sqlite.prepare("UPDATE customers SET status = 'غير نشط', is_active = 0 WHERE id = ?");
+        const hardDelCustStmt = sqlite.prepare('DELETE FROM customers WHERE id = ?');
+        const checkCustHistStmt = sqlite.prepare(
+          'SELECT (SELECT COUNT(*) FROM orders WHERE customer_id = ?) + (SELECT COUNT(*) FROM rentals WHERE customer_id = ?) AS cnt'
+        );
+        for (const delCustId of catalog.deleted_customer_ids) {
+          if (pendingCustomers.ids.has(Number(delCustId))) continue;
+          const cnt = checkCustHistStmt.get(delCustId, delCustId)?.cnt || 0;
+          if (cnt === 0) {
+            hardDelCustStmt.run(delCustId);
+          } else {
+            markCustDeletedStmt.run(delCustId);
+          }
+        }
+      }
+
       // Reconcile customers omitted from server catalog
       try {
         const incomingCustIds = new Set(catalog.customers.map((c) => Number(c.id)));
-        const allLocalCusts = sqlite.prepare("SELECT id, offline_uuid FROM customers WHERE status != 'غير نشط'").all();
-        const markCustInactiveStmt = sqlite.prepare("UPDATE customers SET status = 'غير نشط' WHERE id = ?");
+        const allLocalCusts = sqlite.prepare("SELECT id, offline_uuid FROM customers WHERE COALESCE(status, 'نشط') != 'غير نشط'").all();
+        const markCustInactiveStmt = sqlite.prepare("UPDATE customers SET status = 'غير نشط', is_active = 0 WHERE id = ?");
         for (const c of allLocalCusts) {
           const isPending = pendingCustomers.ids.has(Number(c.id)) || (c.offline_uuid && pendingCustomers.uuids.has(String(c.offline_uuid)));
           if (!isPending && !incomingCustIds.has(Number(c.id))) {
@@ -1578,6 +1618,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       ensureCol('orders', 'payment_splits', 'TEXT');
       ensureCol('orders', 'pending_sync', 'INTEGER DEFAULT 1');
       ensureCol('order_items', 'size', 'TEXT');
+      ensureCol('order_items', 'color', 'TEXT');
       ensureCol('order_payments', 'offline_uuid', 'TEXT');
       ensureCol('order_payments', 'pending_sync', 'INTEGER DEFAULT 1');
 
@@ -1681,8 +1722,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         }
         const delOiStmt = sqlite.prepare('DELETE FROM order_items WHERE order_id = ?');
         const oiStmt = sqlite.prepare(`
-          INSERT INTO order_items (id, order_id, inventory_id, quantity, price_at_time, discount, discount_type, size)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO order_items (id, order_id, inventory_id, quantity, price_at_time, discount, discount_type, size, color)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             order_id = excluded.order_id,
             inventory_id = excluded.inventory_id,
@@ -1690,7 +1731,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
             price_at_time = excluded.price_at_time,
             discount = excluded.discount,
             discount_type = excluded.discount_type,
-            size = excluded.size
+            size = excluded.size,
+            color = COALESCE(excluded.color, order_items.color)
         `);
         for (const ord of catalog.orders) {
           const oid = Number(ord.id);
@@ -1706,7 +1748,8 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
               Number(oi.price_at_time || 0),
               Number(oi.discount || 0),
               oi.discount_type || 'amount',
-              oi.size || null
+              oi.size || null,
+              oi.color || null
             );
           }
         }
@@ -1763,6 +1806,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       ensureCol('returns', 'refund_method', "TEXT DEFAULT 'cash'");
       ensureCol('returns', 'pending_sync', 'INTEGER DEFAULT 1');
       ensureCol('return_items', 'size', 'TEXT');
+      ensureCol('return_items', 'color', 'TEXT');
       ensureCol('return_items', 'discount', 'REAL DEFAULT 0');
       ensureCol('return_items', 'discount_type', "TEXT DEFAULT 'amount'");
 
@@ -1814,14 +1858,15 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         }
         const delRiStmt = sqlite.prepare('DELETE FROM return_items WHERE return_id = ?');
         const riStmt = sqlite.prepare(`
-          INSERT INTO return_items (id, return_id, inventory_id, quantity, price_at_time, size, discount, discount_type)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO return_items (id, return_id, inventory_id, quantity, price_at_time, size, color, discount, discount_type)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             return_id = excluded.return_id,
             inventory_id = excluded.inventory_id,
             quantity = excluded.quantity,
             price_at_time = excluded.price_at_time,
             size = excluded.size,
+            color = COALESCE(excluded.color, return_items.color),
             discount = excluded.discount,
             discount_type = excluded.discount_type
         `);
@@ -1838,6 +1883,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
               Number(ri.quantity || 1),
               Number(ri.price_at_time || 0),
               ri.size || null,
+              ri.color || null,
               Number(ri.discount || 0),
               ri.discount_type || 'amount'
             );
@@ -1867,15 +1913,32 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       ensureCol('rentals', 'payment_splits', 'TEXT');
       ensureCol('rentals', 'custom_items', 'TEXT');
       ensureCol('rentals', 'pending_sync', 'INTEGER DEFAULT 1');
+      ensureCol('rental_payments', 'payment_type', "TEXT DEFAULT 'settlement'");
       ensureCol('rental_payments', 'offline_uuid', 'TEXT');
       ensureCol('rental_payments', 'pending_sync', 'INTEGER DEFAULT 1');
 
       const pendingRentals = getPendingSyncTracker(['rental', 'rental_status']);
       try {
-        const localPendingRents = sqlite.prepare('SELECT id, offline_uuid FROM rentals WHERE pending_sync = 1').all();
+        const localPendingRents = sqlite.prepare('SELECT id, offline_uuid, rental_group_uuid FROM rentals WHERE pending_sync = 1').all();
         for (const lr of localPendingRents) {
           if (lr.id) pendingRentals.ids.add(Number(lr.id));
           if (lr.offline_uuid) pendingRentals.uuids.add(String(lr.offline_uuid));
+          if (lr.rental_group_uuid) pendingRentals.groupUuids.add(String(lr.rental_group_uuid));
+        }
+        // Also propagate group_uuid protection across all local siblings of any pending rental ID/UUID
+        if (pendingRentals.ids.size > 0 || pendingRentals.uuids.size > 0) {
+          const allLocalGroups = sqlite.prepare('SELECT id, offline_uuid, rental_group_uuid FROM rentals WHERE rental_group_uuid IS NOT NULL').all();
+          for (const gr of allLocalGroups) {
+            if (pendingRentals.ids.has(Number(gr.id)) || (gr.offline_uuid && pendingRentals.uuids.has(String(gr.offline_uuid)))) {
+              pendingRentals.groupUuids.add(String(gr.rental_group_uuid));
+            }
+          }
+          for (const gr of allLocalGroups) {
+            if (pendingRentals.groupUuids.has(String(gr.rental_group_uuid))) {
+              pendingRentals.ids.add(Number(gr.id));
+              if (gr.offline_uuid) pendingRentals.uuids.add(String(gr.offline_uuid));
+            }
+          }
         }
       } catch {}
       const findRentByUuidStmt = sqlite.prepare('SELECT id FROM rentals WHERE offline_uuid = ? AND id != ?');
@@ -1940,7 +2003,11 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       `);
 
       for (const r of catalog.rentals) {
-        if (pendingRentals.ids.has(Number(r.id)) || (r.offline_uuid && pendingRentals.uuids.has(String(r.offline_uuid)))) continue;
+        if (
+          pendingRentals.ids.has(Number(r.id)) ||
+          (r.offline_uuid && pendingRentals.uuids.has(String(r.offline_uuid))) ||
+          (r.rental_group_uuid && pendingRentals.groupUuids.has(String(r.rental_group_uuid)))
+        ) continue;
         if (r.offline_uuid) {
           const dupR = findRentByUuidStmt.get(r.offline_uuid, r.id);
           if (dupR) {
@@ -2004,12 +2071,13 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         const delRpStmt = sqlite.prepare('DELETE FROM rental_payments WHERE rental_id = ?');
         const cleanStaleRpUuidStmt = sqlite.prepare('DELETE FROM rental_payments WHERE offline_uuid = ? AND id != ?');
         const rpStmt = sqlite.prepare(`
-          INSERT INTO rental_payments (id, rental_id, amount, payment_method, payment_date, branch_id, seller_id, notes, offline_uuid, pending_sync)
-          VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, 0)
+          INSERT INTO rental_payments (id, rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid, pending_sync)
+          VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, 0)
           ON CONFLICT(id) DO UPDATE SET
             rental_id = excluded.rental_id,
             amount = excluded.amount,
             payment_method = excluded.payment_method,
+            payment_type = COALESCE(excluded.payment_type, rental_payments.payment_type, 'settlement'),
             payment_date = COALESCE(excluded.payment_date, rental_payments.payment_date),
             branch_id = excluded.branch_id,
             seller_id = excluded.seller_id,
@@ -2019,7 +2087,11 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
         `);
         for (const r of catalog.rentals) {
           const rid = Number(r.id);
-          if (pendingRentals.ids.has(rid) || (r.offline_uuid && pendingRentals.uuids.has(String(r.offline_uuid)))) continue;
+          if (
+            pendingRentals.ids.has(rid) ||
+            (r.offline_uuid && pendingRentals.uuids.has(String(r.offline_uuid))) ||
+            (r.rental_group_uuid && pendingRentals.groupUuids.has(String(r.rental_group_uuid)))
+          ) continue;
           delRpStmt.run(rid);
           const list = pmsByRental.get(rid) || [];
           for (const rp of list) {
@@ -2029,6 +2101,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
               rid,
               Number(rp.amount || 0),
               rp.payment_method || 'cash',
+              rp.payment_type || (Number(rp.amount || 0) < 0 ? 'cancellation_refund' : 'settlement'),
               toSqliteTimestamp(rp.payment_date),
               rp.branch_id || 1,
               rp.seller_id || null,

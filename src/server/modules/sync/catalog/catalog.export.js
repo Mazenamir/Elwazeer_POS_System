@@ -24,7 +24,12 @@ async function exportCatalogForBranch(branchId = null) {
   );
 
   const customersPromise = db.query(
-    'SELECT id, name, initials, email, phone, national_id, join_date, total_spent, COALESCE(wallet_balance, 0) AS wallet_balance, status, branch_id, offline_uuid FROM customers'
+    `SELECT id, name, initials, email, phone, national_id, join_date, total_spent, COALESCE(wallet_balance, 0) AS wallet_balance, status, branch_id, offline_uuid
+     FROM customers
+     WHERE COALESCE(status, 'نشط') != 'غير نشط' AND COALESCE(is_active, TRUE) = TRUE`
+  );
+  const deletedCustomersPromise = db.query(
+    `SELECT id FROM customers WHERE COALESCE(status, 'نشط') = 'غير نشط' OR COALESCE(is_active, TRUE) = FALSE`
   );
 
   const suppliersPromise = db.query(`
@@ -55,6 +60,7 @@ async function exportCatalogForBranch(branchId = null) {
     deletedInvRes,
     deletedRentalRes,
     deletedSuppliersRes,
+    deletedCustomersRes,
     expensesRes,
     attendanceRes,
     empTransRes,
@@ -91,6 +97,7 @@ async function exportCatalogForBranch(branchId = null) {
     db.query('SELECT id FROM inventory WHERE is_deleted = TRUE'),
     db.query('SELECT id FROM rental_inventory WHERE is_deleted = TRUE'),
     deletedSuppliersPromise,
+    deletedCustomersPromise,
     db.query(`
       SELECT id, branch_id, category, amount, TO_CHAR(expense_date, 'YYYY-MM-DD') AS expense_date, notes, offline_uuid,
              COALESCE(payment_method, 'cash') AS payment_method, created_by, updated_by, created_at, updated_at,
@@ -130,18 +137,23 @@ async function exportCatalogForBranch(branchId = null) {
       FROM tailoring_orders
     `),
     db.query(`
-      SELECT id, tailoring_order_id, amount, branch_id, payment_date,
+      SELECT id, tailoring_order_id, amount, branch_id,
+             TO_CHAR(payment_date, 'YYYY-MM-DD"T"HH24:MI:SS') AS payment_date,
              COALESCE(is_remainder, FALSE) AS is_remainder, COALESCE(payment_method, 'cash') AS payment_method, offline_uuid
       FROM tailoring_payments
     `),
     db.query(`
       SELECT id, order_id, customer_id, branch_id, description, COALESCE(status, 'pending') AS status,
-             TO_CHAR(due_date, 'YYYY-MM-DD') AS due_date, created_at, inventory_id,
+             TO_CHAR(due_date, 'YYYY-MM-DD') AS due_date,
+             TO_CHAR(created_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS created_at,
+             inventory_id,
              offline_uuid, order_item_id, product_size
       FROM alterations
     `),
     db.query(`
-      SELECT id, customer_id, seller_id, order_date, total_amount, COALESCE(paid_amount, 0) AS paid_amount,
+      SELECT id, customer_id, seller_id,
+             TO_CHAR(order_date, 'YYYY-MM-DD"T"HH24:MI:SS') AS order_date,
+             total_amount, COALESCE(paid_amount, 0) AS paid_amount,
              COALESCE(change_amount, 0) AS change_amount, COALESCE(status, 'completed') AS status, branch_id,
              COALESCE(payment_method, 'cash') AS payment_method, COALESCE(total_cost_price, 0) AS total_cost_price,
              COALESCE(profit, 0) AS profit, COALESCE(invoice_discount, 0) AS invoice_discount,
@@ -155,20 +167,24 @@ async function exportCatalogForBranch(branchId = null) {
     `),
     db.query(`
       SELECT id, order_id, inventory_id, quantity, price_at_time,
-             COALESCE(discount, 0) AS discount, COALESCE(discount_type, 'amount') AS discount_type, size
+             COALESCE(discount, 0) AS discount, COALESCE(discount_type, 'amount') AS discount_type, size, color
       FROM order_items
     `),
     db.query(`
-      SELECT id, order_id, amount, COALESCE(payment_method, 'cash') AS payment_method, payment_date, branch_id, seller_id, notes, offline_uuid
+      SELECT id, order_id, amount, COALESCE(payment_method, 'cash') AS payment_method,
+             TO_CHAR(payment_date, 'YYYY-MM-DD"T"HH24:MI:SS') AS payment_date,
+             branch_id, seller_id, notes, offline_uuid
       FROM order_payments
     `),
     db.query(`
-      SELECT id, order_id, return_date, total_return_amount, reason, seller_id, branch_id,
+      SELECT id, order_id,
+             TO_CHAR(return_date, 'YYYY-MM-DD"T"HH24:MI:SS') AS return_date,
+             total_return_amount, reason, seller_id, branch_id,
              COALESCE(refund_method, 'cash') AS refund_method, offline_uuid
       FROM returns
     `),
     db.query(`
-      SELECT id, return_id, inventory_id, quantity, price_at_time, size,
+      SELECT id, return_id, inventory_id, quantity, price_at_time, size, color,
              COALESCE(discount, 0) AS discount, COALESCE(discount_type, 'amount') AS discount_type
       FROM return_items
     `),
@@ -196,7 +212,10 @@ async function exportCatalogForBranch(branchId = null) {
       FROM rentals
     `),
     db.query(`
-      SELECT id, rental_id, amount, COALESCE(payment_method, 'cash') AS payment_method, payment_date, branch_id, seller_id, notes, offline_uuid
+      SELECT id, rental_id, amount, COALESCE(payment_method, 'cash') AS payment_method,
+             COALESCE(payment_type, 'settlement') AS payment_type,
+             TO_CHAR(payment_date, 'YYYY-MM-DD"T"HH24:MI:SS') AS payment_date,
+             branch_id, seller_id, notes, offline_uuid
       FROM rental_payments
     `),
     db.query(`
@@ -258,6 +277,7 @@ async function exportCatalogForBranch(branchId = null) {
     deleted_rental_ids: (deletedRentalRes?.rows || []).map((r) => r.id),
     rental_inventory_branches: rentalBranchesRes.rows,
     deleted_supplier_ids: (deletedSuppliersRes?.rows || []).map((r) => r.id),
+    deleted_customer_ids: (deletedCustomersRes?.rows || []).map((r) => r.id),
     colors: colorsRes.rows,
     sizes: sizesRes.rows,
     inventory_sizes: invSizesRes.rows,

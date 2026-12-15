@@ -102,6 +102,17 @@ async function applyHrOperation(tx, operation, payload) {
       }
       const paidFromDrawerBool = payload.paid_from_drawer === true || payload.paid_from_drawer === 1 || payload.paid_from_drawer === '1' || payload.paid_from_drawer === 'true';
       const txBranchId = payload.branch_id || operation.branch_id || null;
+      if (operation.action === 'update' && !payload.offline_uuid && payload.id) {
+        await tx.query(
+          `UPDATE employee_transactions
+           SET amount = COALESCE($1, amount),
+               notes = $2,
+               transaction_date = COALESCE($3::date, transaction_date)
+           WHERE id = $4 AND employee_id = $5`,
+          [payload.amount ?? null, payload.notes ?? null, payload.transaction_date || null, payload.id, empId]
+        );
+        return;
+      }
       await tx.query(
         `INSERT INTO employee_transactions (employee_id, type, amount, transaction_date, notes, payment_method, paid_from_drawer, branch_id, offline_uuid)
          VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, $6, $7, $8, $9)
@@ -354,6 +365,45 @@ async function applyHrOperation(tx, operation, payload) {
         if (empId) {
           await tx.query("UPDATE employees SET status = 'inactive', end_date = COALESCE($2::date, end_date, CURRENT_DATE) WHERE id = $1", [empId, payload.end_date || null]);
         }
+      }
+      return { success: true };
+    }
+
+    if (operation.entity_type === 'employee_branch_transfer') {
+      const empId = await resolveEmployeeForSync(tx, payload.employee_id, payload.employee_ref);
+      if (!empId) return { success: false, not_found: true };
+      const toBranchId = toPositiveIntOrNull(payload.to_branch_id);
+      const fromBranchId = toPositiveIntOrNull(payload.from_branch_id);
+      if (!toBranchId) return { success: false, invalid_branch: true };
+
+      const prevEmpRes = await tx.query('SELECT branch_id, branch_scope, branch_ids FROM employees WHERE id = $1', [empId]);
+      const prevEmp = prevEmpRes.rows[0] || {};
+      await tx.query('UPDATE employees SET branch_id = $1 WHERE id = $2', [toBranchId, empId]);
+
+      const effectiveDate = payload.effective_date || null;
+      const dupCheck = await tx.query(
+        `SELECT id FROM employee_branch_transfers
+         WHERE employee_id = $1
+           AND to_branch_id = $2
+           AND COALESCE(from_branch_id, 0) = COALESCE($3::int, 0)
+           AND effective_date = COALESCE($4::date, ${CAIRO_DATE_SQL})
+         LIMIT 1`,
+        [empId, toBranchId, fromBranchId || prevEmp.branch_id || null, effectiveDate]
+      );
+      if (!dupCheck.rows.length) {
+        const transferredBy = await resolveUserId(tx, payload.transferred_by);
+        await tx.query(
+          `INSERT INTO employee_branch_transfers (employee_id, from_branch_id, to_branch_id, effective_date, notes, transferred_by)
+           VALUES ($1, $2, $3, COALESCE($4::date, ${CAIRO_DATE_SQL}), $5, $6)`,
+          [
+            empId,
+            fromBranchId || prevEmp.branch_id || null,
+            toBranchId,
+            effectiveDate,
+            payload.notes || null,
+            transferredBy,
+          ]
+        );
       }
       return { success: true };
     }

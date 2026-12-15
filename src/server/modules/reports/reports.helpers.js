@@ -591,12 +591,12 @@ function classifyElectronicLabel(method) {
   const m = String(method || '').toLowerCase().trim();
   if (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(m)) return null;
   if (['deposit', 'تأمين', 'خصم من التأمين', 'debt', 'آجل', 'مديونية', 'credit_customer', 'آجل / مديونية'].includes(m)) return null;
-  if (['card', 'visa', 'credit', 'فيزا', 'بطاقة', 'بطاقة (فيزا)', 'فيزا / بطاقة', 'فيزا / بطاقات'].includes(m)) return 'فيزا';
-  if (['bank_transfer', 'bank', 'transfer', 'instapay', 'انستاباي', 'تحويل بنكي', 'انستاباي / تحويل بنكي', 'تحويل بنكي / انستاباي', 'انستاباي / بنكي'].includes(m)) return 'انستاباي';
-  if (['wallet', 'mobile_wallet', 'smart_wallet', 'vodafone', 'vodafone_cash', 'vodafone cash', 'vodafonecash', 'فودافون', 'فودافون كاش', 'محفظة', 'محفظه', 'محافظ', 'محافظ إلكترونية', 'محفظة إلكترونية', 'فودافون كاش / محفظة'].includes(m)) return 'فودافون كاش';
-  if (['customer_credit', 'store_credit', 'رصيد_عميل', 'رصيد عميل'].includes(m)) return 'رصيد عميل';
-  return 'إلكتروني';
-}
+    if (['card', 'visa', 'credit', 'فيزا', 'بطاقة', 'بطاقة (فيزا)', 'فيزا / بطاقة', 'فيزا / بطاقات'].includes(m)) return 'فيزا';
+    if (['bank_transfer', 'bank', 'transfer', 'instapay', 'انستاباي', 'تحويل بنكي', 'انستاباي / تحويل بنكي', 'تحويل بنكي / انستاباي', 'انستاباي / بنكي'].includes(m)) return 'انستاباي';
+    if (['wallet', 'mobile_wallet', 'smart_wallet', 'vodafone', 'vodafone_cash', 'vodafone cash', 'vodafonecash', 'فودافون', 'فودافون كاش', 'محفظة', 'محفظه', 'محافظ', 'محافظ إلكترونية', 'محفظة إلكترونية', 'فودافون كاش / محفظة'].includes(m)) return 'فودافون كاش';
+    if (['customer_credit', 'store_credit', 'رصيد_عميل', 'رصيد عميل'].includes(m)) return 'رصيد عميل';
+    return 'إلكتروني';
+  }
 
 function extractDailyTrackItems(d) {
   const deductionItems = [];
