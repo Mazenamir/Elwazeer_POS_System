@@ -761,9 +761,11 @@ function hydrateSqliteInventoryRows(sqliteDb, rows, bId) {
     let stock;
 
     if (bId) {
-      const ibStock = bIdStockMap.has(r.id) ? bIdStockMap.get(r.id) : 0;
-      const szTotal = sizes.reduce((acc, s) => acc + Math.max(0, Number(s.stock_level || 0)), 0);
-      stock = Math.max(ibStock, szTotal);
+      stock = bIdStockMap.has(r.id) ? bIdStockMap.get(r.id) : 0;
+      if (stock === 0 && sizes.length > 0) {
+        const szTotal = sizes.reduce((acc, s) => acc + Math.max(0, Number(s.stock_level || 0)), 0);
+        if (szTotal > 0) stock = szTotal;
+      }
     } else {
       stock = available_branches.length > 0 ? totalStock : Number(r.stock_level || 0);
     }
@@ -866,7 +868,7 @@ async function listInventory(req, user) {
         }
       }
     }
-    const branchStockSql = `GREATEST(COALESCE((SELECT stock_level FROM inventory_branches WHERE inventory_id = i.id AND branch_id = ${bId}), 0), COALESCE((SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id AND branch_id = ${bId}), 0))`;
+    const branchStockSql = `COALESCE(NULLIF((SELECT stock_level FROM inventory_branches WHERE inventory_id = i.id AND branch_id = ${bId}), 0), (SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id AND branch_id = ${bId}), 0)`;
     if (req.query.stock_status && req.query.stock_status !== 'all') {
       if (req.query.stock_status === 'in_stock') {
         where.push(`${branchStockSql} > 0`);
@@ -979,7 +981,7 @@ async function listInventory(req, user) {
     activeBranchId = parseInt(user.branch_id, 10);
   }
 
-  const totalStockSql = 'GREATEST(COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id), i.stock_level, 0), COALESCE((SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id), 0))';
+  const totalStockSql = 'COALESCE(NULLIF((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id), 0), NULLIF((SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id), 0), i.stock_level, 0)';
   let stockLevelSql = totalStockSql;
   let branchStocksSql = `COALESCE((
     SELECT json_agg(json_build_object(
@@ -1022,7 +1024,7 @@ async function listInventory(req, user) {
   ), '[]'::json)`;
 
   if (activeBranchId && !Number.isNaN(activeBranchId)) {
-    stockLevelSql = `GREATEST(COALESCE((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id AND branch_id = ${activeBranchId}), 0), COALESCE((SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id AND branch_id = ${activeBranchId}), 0))`;
+    stockLevelSql = `COALESCE(NULLIF((SELECT SUM(stock_level) FROM inventory_branches WHERE inventory_id = i.id AND branch_id = ${activeBranchId}), 0), (SELECT SUM(GREATEST(stock_level, 0)) FROM inventory_sizes WHERE inventory_id = i.id AND branch_id = ${activeBranchId}), 0)`;
     sizesSql = `COALESCE((
       SELECT json_agg(json_build_object(
         'id', s.id,
