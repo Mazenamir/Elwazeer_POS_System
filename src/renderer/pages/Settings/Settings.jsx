@@ -7,6 +7,7 @@ import Badge from '../../components/ui/Badge';
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useToast } from '../../context/ToastContext';
+import { useBalancesLock, DEFAULT_BALANCES_MASK_CONFIG } from '../../context/BalancesLockContext';
 import client from '../../services/api/client';
 import ErrorLogsPanel from '../../components/settings/ErrorLogsPanel';
 import { useAppVersion } from '../../hooks/useAppVersion';
@@ -40,6 +41,7 @@ import {
   Check,
   RefreshCw,
   Copy,
+  X,
 } from 'lucide-react';
 import {
   HIERARCHICAL_CATALOG,
@@ -97,12 +99,60 @@ const SENSITIVE_OPERATIONS = [
     icon: Users,
     badgeColor: 'purple',
   },
+  {
+    type: 'balances',
+    title: 'أرصدة الفروع والأرصدة المالية (Balances & Cash)',
+    description: 'إخفاء رصيد الدرج والتوريد اليومي، الأرصدة المالية للفروع والداشبورد والتقارير، كميات مخزون الفروع (Matrix)، أرصدة الموردين، محافظ العملاء، ومتبقي الرواتب بكلمة مرور.',
+    icon: Lock,
+    badgeColor: 'emerald',
+  },
 ];
+
+const BALANCES_MASK_CATEGORIES = [
+  { key: 'drawer', label: 'رصيد الدرج والتوريد اليومي' },
+  { key: 'branch_financial', label: 'الأرصدة المالية للفروع والداشبورد والتقارير' },
+  { key: 'branch_matrix', label: 'كميات المخزون في أرصدة الفروع (Matrix)' },
+  { key: 'suppliers', label: 'أرصدة الموردين وكشوف الحساب' },
+  { key: 'customers', label: 'محافظ وأرصدة العملاء' },
+  { key: 'payroll', label: 'متبقي الرواتب وأرصدة الموظفين' },
+];
+
+function normalizeArabicSearch(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .trim();
+}
+
+function parseBalancesMaskConfig(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { ...DEFAULT_BALANCES_MASK_CONFIG };
+  }
+  return {
+    drawer: parsed.drawer !== false,
+    branch_financial: parsed.branch_financial !== false,
+    branch_matrix: parsed.branch_matrix !== false,
+    suppliers: parsed.suppliers !== false,
+    customers: parsed.customers !== false,
+    payroll: parsed.payroll !== false,
+  };
+}
 
 export function Settings() {
   const { user, isAdmin, hasPermission } = useAuth();
   const { branches, reloadBranches } = useBranch();
   const { toast } = useToast();
+  const { refreshStatus: refreshBalancesStatus } = useBalancesLock();
   const { version: appVersion, edition: appEdition, isElectron, checkingUpdate, checkForUpdates } = useAppVersion();
 
   const [activeTab, setActiveTab] = useState('store');
@@ -111,7 +161,7 @@ export function Settings() {
   const canAccessUsers = Boolean(isAdmin || hasPermission('settings.users.manage'));
   const canAccessSensitive = Boolean(isAdmin || hasPermission('settings.passwords.manage'));
   const canAccessBackup = Boolean(isAdmin || hasPermission('settings.backup.export') || hasPermission('settings.backup.restore'));
-  const canAccessErrorLogs = Boolean(isAdmin);
+  const canAccessErrorLogs = Boolean(isAdmin || hasPermission('settings.error_logs.view'));
 
   const isTabAccessible = useCallback((tab) => {
     if (tab === 'store' || tab === 'profile') return true;
@@ -150,7 +200,10 @@ export function Settings() {
     return: { new_password: '', confirm_password: '', show: false, loading: false },
     inventory: { new_password: '', confirm_password: '', show: false, loading: false },
     salary: { new_password: '', confirm_password: '', show: false, loading: false },
+    balances: { new_password: '', confirm_password: '', show: false, loading: false },
   });
+  const [balancesMaskConfig, setBalancesMaskConfig] = useState(() => ({ ...DEFAULT_BALANCES_MASK_CONFIG }));
+  const [savingMaskConfig, setSavingMaskConfig] = useState(false);
 
   // Sync profileForm with user state
   useEffect(() => {
@@ -291,7 +344,11 @@ export function Settings() {
     try {
       if (!silent) setLoadingSensitive(true);
       const res = await client.get('/sensitive-passwords/status');
-      setSensitiveStatus(res.data || res || {});
+      const statusData = res.data || res || {};
+      setSensitiveStatus(statusData);
+      if (statusData.balances_mask_config !== undefined) {
+        setBalancesMaskConfig(parseBalancesMaskConfig(statusData.balances_mask_config));
+      }
     } catch (err) {
       console.error('Failed to load sensitive password status:', err);
     } finally {
@@ -340,6 +397,8 @@ export function Settings() {
       delete payload.invoice_edit_password;
       delete payload.return_password;
       delete payload.inventory_password;
+      delete payload.balances_password;
+      delete payload.balances_mask_config;
       await client.post('/settings', payload);
       toast({
         title: 'تم الحفظ',
@@ -399,6 +458,9 @@ export function Settings() {
         },
       }));
       loadSensitiveStatus();
+      if (type === 'balances') {
+        refreshBalancesStatus(true);
+      }
     } catch (err) {
       toast({ title: 'خطأ', message: err.message || 'تعذر تحديث كلمة المرور', variant: 'danger' });
       setSensitiveForms((prev) => ({
@@ -437,6 +499,9 @@ export function Settings() {
         },
       }));
       loadSensitiveStatus();
+      if (type === 'balances') {
+        refreshBalancesStatus(true);
+      }
     } catch (err) {
       toast({
         title: 'خطأ',
@@ -447,6 +512,31 @@ export function Settings() {
         ...prev,
         [type]: { ...prev[type], loading: false },
       }));
+    }
+  };
+
+  // Save Balances Mask Config Categories
+  const handleSaveBalancesMaskConfig = async () => {
+    try {
+      setSavingMaskConfig(true);
+      await client.post('/settings', {
+        balances_mask_config: JSON.stringify(balancesMaskConfig),
+      });
+      toast({
+        title: 'تم الحفظ',
+        message: 'تم حفظ إعدادات إخفاء فئات الأرصدة بنجاح',
+        variant: 'success',
+      });
+      await refreshBalancesStatus(true);
+      loadSensitiveStatus(true);
+    } catch (err) {
+      toast({
+        title: 'خطأ في الحفظ',
+        message: err.message || 'تعذر حفظ إعدادات إخفاء الأرصدة',
+        variant: 'danger',
+      });
+    } finally {
+      setSavingMaskConfig(false);
     }
   };
 
@@ -801,14 +891,22 @@ export function Settings() {
   };
 
   const filteredCatalog = React.useMemo(() => {
-    if (!permSearch.trim()) return HIERARCHICAL_CATALOG;
-    const q = permSearch.trim().toLowerCase();
+    const q = normalizeArabicSearch(permSearch);
+    if (!q) return HIERARCHICAL_CATALOG;
     return HIERARCHICAL_CATALOG.map((mod) => {
-      const modMatch = mod.label?.toLowerCase().includes(q) || mod.description?.toLowerCase().includes(q) || mod.moduleId?.toLowerCase().includes(q);
+      const modMatch =
+        normalizeArabicSearch(mod.label).includes(q) ||
+        normalizeArabicSearch(mod.description).includes(q) ||
+        normalizeArabicSearch(mod.moduleId).includes(q);
       const matchedTabs = (mod.tabs || []).map((tab) => {
-        const tabMatch = tab.label?.toLowerCase().includes(q) || tab.tabId?.toLowerCase().includes(q);
+        const tabMatch =
+          normalizeArabicSearch(tab.label).includes(q) ||
+          normalizeArabicSearch(tab.tabId).includes(q);
         const matchedActions = (tab.actions || []).filter((a) =>
-          modMatch || tabMatch || a.label?.toLowerCase().includes(q) || a.id?.toLowerCase().includes(q)
+          modMatch ||
+          tabMatch ||
+          normalizeArabicSearch(a.label).includes(q) ||
+          normalizeArabicSearch(a.id).includes(q)
         );
         if (matchedActions.length > 0 || tabMatch || modMatch) {
           return { ...tab, actions: matchedActions.length > 0 ? matchedActions : tab.actions };
@@ -1320,7 +1418,7 @@ export function Settings() {
                   <div>
                     <h4 className="text-xs font-black text-amber-950">إدارة مركزية لكلمات سر العمليات الحساسة</h4>
                     <p className="text-[11px] font-semibold text-amber-850 mt-0.5">
-                      تم نقل كلمات سر الأرباح وتعديل الفواتير وصرف المرتجعات وإدارة المخزون والرواتب إلى قسم أمني مخصص ومحمي بتشفير bcrypt
+                      تم نقل كلمات سر الأرباح وتعديل الفواتير وصرف المرتجعات وإدارة المخزون والرواتب والأرصدة المالية إلى قسم أمني مخصص ومحمي بتشفير bcrypt
                     </p>
                   </div>
                 </div>
@@ -1809,6 +1907,64 @@ export function Settings() {
                         </div>
                       </div>
                     </div>
+
+                    {op.type === 'balances' && (
+                      <div className="pt-4 border-t border-dashed border-[#E6DECD] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <h5 className="text-xs font-black text-slate-800">
+                              الفئات المشمولة بالإخفاء بكلمة مرور
+                            </h5>
+                            <p className="text-[10px] font-bold text-slate-400 mt-0.5">
+                              اختر الأقسام التي تُعرض كـ (••••••) حتى يتم إدخال كلمة مرور الأرصدة
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {BALANCES_MASK_CATEGORIES.map((cat) => (
+                            <label
+                              key={cat.key}
+                              className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
+                                balancesMaskConfig[cat.key]
+                                  ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+                                  : 'bg-white border-[#E6DECD] text-slate-500 hover:bg-[#FAF6ED]'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                className="rounded text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                                checked={Boolean(balancesMaskConfig[cat.key])}
+                                onChange={(e) =>
+                                  setBalancesMaskConfig((prev) => ({
+                                    ...prev,
+                                    [cat.key]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span className="leading-snug">{cat.label}</span>
+                            </label>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-[10px] font-bold text-slate-400">
+                            ملاحظة: المدير (Admin) ومن يملك صلاحية استثناء الأرصدة يظهران القيم تلقائياً.
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            icon={Save}
+                            loading={savingMaskConfig}
+                            onClick={handleSaveBalancesMaskConfig}
+                            className="shrink-0 !border-emerald-300 !text-emerald-800 hover:!bg-emerald-50"
+                          >
+                            حفظ إعدادات الإخفاء
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -2532,18 +2688,33 @@ export function Settings() {
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder="بحث سريع في الصلاحيات بالاسم أو الكود (مثال: فواتير، تقارير، خصم)..."
+                placeholder="بحث سريع في الصلاحيات بالاسم أو الكود (مثال: مصروف، أرصدة، إلغاء، تحويل)..."
                 value={permSearch}
                 onChange={(e) => setPermSearch(e.target.value)}
-                className="w-full h-10 pr-9 pl-4 rounded-xl border border-[#E6DECD] bg-[#FFFDF9] text-xs font-bold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full h-10 pr-9 pl-9 rounded-xl border border-[#E6DECD] bg-[#FFFDF9] text-xs font-bold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
+              {permSearch && (
+                <button
+                  type="button"
+                  onClick={() => setPermSearch('')}
+                  title="مسح البحث"
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             {/* Collapsible Module Tree */}
             <div className="space-y-3 max-h-[46vh] overflow-y-auto px-1 pr-2 custom-scrollbar">
+              {filteredCatalog.length === 0 && (
+                <div className="p-6 text-center rounded-2xl border border-dashed border-[#E6DECD] bg-[#FAF6ED]/50 text-xs font-bold text-slate-500">
+                  لا توجد صلاحيات مطابقة للبحث "{permSearch}"
+                </div>
+              )}
               {filteredCatalog.map((mod) => {
                 const modState = getModuleSelectionState(mod);
-                const isCollapsed = Boolean(collapsedModules[mod.moduleId]);
+                const isCollapsed = permSearch.trim() ? false : Boolean(collapsedModules[mod.moduleId]);
 
                 return (
                   <div

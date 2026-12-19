@@ -66,7 +66,34 @@ async function apply(req, res, next) {
   }
 
   try {
-    await syncService.applyOperation(operation);
+    const applyResult = await syncService.applyOperation(operation);
+    if (applyResult && (applyResult.success === false || applyResult.not_found === true)) {
+      const errCode = applyResult.error || (applyResult.not_found ? 'ENTITY_NOT_FOUND_ON_CENTRAL' : 'SYNC_APPLY_CONFLICT');
+      errorLogger.logError({
+        source: 'sync',
+        level: 'warn',
+        code: errCode,
+        statusCode: 409,
+        message: `تعارض عند تطبيق عملية مزامنة (${operation.entity_type} / ${operation.action})`,
+        rawMessage: errCode,
+        method: 'POST',
+        path: '/api/sync/apply',
+        branchId: operation.branch_id || null,
+        details: {
+          operation_uuid: operation.operation_uuid,
+          entity_type: operation.entity_type,
+          action: operation.action,
+          entity_id: operation.entity_id,
+          result: applyResult,
+        },
+      });
+      return res.status(409).json({
+        success: false,
+        not_found: Boolean(applyResult.not_found),
+        error: errCode,
+        operation_uuid: operation.operation_uuid,
+      });
+    }
     res.json({ success: true, operation_uuid: operation.operation_uuid });
   } catch (err) {
     console.error('Sync apply failed:', err);

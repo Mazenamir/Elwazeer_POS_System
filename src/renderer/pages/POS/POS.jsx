@@ -42,6 +42,8 @@ import ExpensesManager from '../../components/expenses/ExpensesManager';
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useToast } from '../../context/ToastContext';
+import { useBalancesLock } from '../../context/BalancesLockContext';
+import MaskedBalance from '../../components/common/MaskedBalance';
 import api from '../../services/api/client';
 import useDebounce from '../../hooks/useDebounce';
 import Button from '../../components/ui/Button';
@@ -147,6 +149,7 @@ export function POS() {
   const { activeBranchId, branches, allBranches, activeBranch } = useBranch();
   const transferBranches = Array.isArray(allBranches) && allBranches.length > 0 ? allBranches : branches;
   const toast = useToast();
+  const { isCategoryMasked } = useBalancesLock();
   const [searchParams] = useSearchParams();
   const [lightboxState, setLightboxState] = useState({ open: false, items: [], index: 0 });
   const openPosProductLightbox = useCallback((clickedProduct) => {
@@ -2439,6 +2442,20 @@ export function POS() {
     };
   };
 
+  // Stable unique key per order line item for partial returns (never mix with inventory_id)
+  const getReturnItemKey = (item, idx) => {
+    if (item?.order_item_id != null && item.order_item_id !== '') {
+      return `oi_${item.order_item_id}`;
+    }
+    return `inv_${item?.inventory_id ?? item?.id ?? ''}_${item?.size || item?.size_cut || ''}_${item?.color || ''}_${idx}`;
+  };
+
+  const formatInvoiceNumber = (order) => {
+    if (!order) return '';
+    const num = order.branch_invoice_number || order.id;
+    return order.order_source === 'rental_sale' ? `RENT#${num}` : `#${num}`;
+  };
+
   // Select an order to return
   const selectOrderForReturn = async (order) => {
     try {
@@ -2449,7 +2466,14 @@ export function POS() {
         if (typeof rawItems === 'string') {
           try { rawItems = JSON.parse(rawItems); } catch { rawItems = []; }
         }
-        fullOrder = { ...order, ...(details || {}), items: Array.isArray(rawItems) ? rawItems : [] };
+        const normalizedItems = Array.isArray(rawItems)
+          ? rawItems.map((it) => ({
+              ...it,
+              // /orders/:id/details returns oi.id as `id`
+              order_item_id: it.order_item_id ?? (details?.items ? it.id : null),
+            }))
+          : [];
+        fullOrder = { ...order, ...(details || {}), items: normalizedItems };
       } catch (e) {
         let rawItems = order?.items || [];
         if (typeof rawItems === 'string') {
@@ -2459,17 +2483,14 @@ export function POS() {
       }
       setSelectedReturnOrder(fullOrder);
 
-      // Pre-initialize return quantities
+      // Pre-initialize return quantities strictly under getReturnItemKey(item, idx)
       const initialQtys = {};
       const initialSelection = {};
-      (fullOrder.items || []).forEach((item) => {
+      (fullOrder.items || []).forEach((item, idx) => {
+        const itemKey = getReturnItemKey(item, idx);
         const availableQty = Math.max(0, Number(item.quantity || 1) - Number(item.returned_quantity || 0));
-        initialQtys[item.id] = availableQty;
-        initialSelection[item.id] = availableQty > 0;
-        if (item.inventory_id) {
-          initialQtys[item.inventory_id] = availableQty;
-          initialSelection[item.inventory_id] = availableQty > 0;
-        }
+        initialQtys[itemKey] = availableQty;
+        initialSelection[itemKey] = availableQty > 0;
       });
       setReturnQuantities(initialQtys);
       setReturnSelection(initialSelection);
@@ -2495,9 +2516,10 @@ export function POS() {
   const calculatedReturnAmount = useMemo(() => {
     if (!selectedReturnOrder || !selectedReturnOrder.items) return 0;
     let sum = 0;
-    selectedReturnOrder.items.forEach((item) => {
-      if (returnSelection[item.id]) {
-        const qty = Number(returnQuantities[item.id] || 0);
+    selectedReturnOrder.items.forEach((item, idx) => {
+      const itemKey = getReturnItemKey(item, idx);
+      if (returnSelection[itemKey]) {
+        const qty = Number(returnQuantities[itemKey] || 0);
         const financials = getItemReturnFinancials(selectedReturnOrder, item);
         sum += financials.effectiveUnitPrice * qty;
       }
@@ -2534,19 +2556,22 @@ export function POS() {
     e.preventDefault();
     if (!selectedReturnOrder) return;
 
-    const returnItems = (selectedReturnOrder.items || [])
-      .filter((item) => (returnSelection[item.id] || (item.inventory_id && returnSelection[item.inventory_id])) && Number(returnQuantities[item.id] ?? returnQuantities[item.inventory_id] ?? 0) > 0)
-      .map((item) => {
-        const financials = getItemReturnFinancials(selectedReturnOrder, item);
-        const chosenQty = Number(returnQuantities[item.id] ?? returnQuantities[item.inventory_id] ?? 1);
-        return {
-          id: item.inventory_id || item.id,
-          size: item.size || item.size_cut || null,
-          color: item.color || null,
-          quantity: chosenQty,
-          price: financials.effectiveUnitPrice,
-        };
-      });
+    const selectedReturnEntries = (selectedReturnOrder.items || [])
+      .map((item, idx) => ({ item, idx, key: getReturnItemKey(item, idx) }))
+      .filter(({ key }) => Boolean(returnSelection[key]) && Number(returnQuantities[key] || 0) > 0);
+
+    const returnItems = selectedReturnEntries.map(({ item, key }) => {
+      const financials = getItemReturnFinancials(selectedReturnOrder, item);
+      const chosenQty = Number(returnQuantities[key] || 0);
+      return {
+        order_item_id: item.order_item_id ?? null,
+        id: item.inventory_id || item.id,
+        size: item.size || item.size_cut || null,
+        color: item.color || null,
+        quantity: chosenQty,
+        price: financials.effectiveUnitPrice,
+      };
+    });
 
     if (returnItems.length === 0) {
       toast.warning('يرجى تحديد صنف واحد على الأقل لإرجاعه');
@@ -2587,6 +2612,8 @@ export function POS() {
       setCompletedReturn({
         return_id: res.returnId || res.id,
         original_order_id: selectedReturnOrder.id,
+        original_order_number: formatInvoiceNumber(selectedReturnOrder).replace(/^#/, ''),
+        refund_method: returnRefundMethod,
         created_at: new Date().toISOString(),
         customer_name: selectedReturnOrder.customer_name || 'عميل نقدي',
         customer_phone: selectedReturnOrder.customer_phone || '-',
@@ -2594,16 +2621,17 @@ export function POS() {
         branch_id: chosenBranchId,
         branch_name: chosenBranchObj?.name || 'الفرع الرئيسي',
         branch_logo: chosenBranchObj?.logo_url,
-        items: returnItems.map((ri) => {
-          const original = selectedReturnOrder.items.find((oi) => (oi.inventory_id || oi.id) === ri.id);
+        items: selectedReturnEntries.map(({ item: original, key }) => {
+          const financials = getItemReturnFinancials(selectedReturnOrder, original);
+          const chosenQty = Number(returnQuantities[key] || 0);
           return {
             name: original?.name || 'صنف مرتجع',
             category: original?.category || '',
             barcode: original?.barcode || '',
             color: original?.color || '',
-            size: ri.size || original?.size || '',
-            quantity: ri.quantity,
-            price: ri.price,
+            size: original?.size || original?.size_cut || '',
+            quantity: chosenQty,
+            price: financials.effectiveUnitPrice,
           };
         }),
         total_return_amount: finalReturnRefund,
@@ -2612,6 +2640,7 @@ export function POS() {
       setSelectedReturnOrder(null);
       fetchReturns();
       fetchInventory();
+      fetchHistory();
       setShowReturnReceiptModal(true);
     } catch (err) {
       toast.error(err.message || 'فشل إتمام عملية الإرجاع');
@@ -3322,7 +3351,7 @@ export function POS() {
                     return (
                       <tr key={order.id} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3.5 pr-4 font-bold text-slate-900">
-                          #{order.branch_invoice_number || order.id}
+                          {formatInvoiceNumber(order)}
                         </td>
                         <td className="py-3.5 text-xs text-slate-500" dir="ltr">
                           {new Date(order.created_at || order.order_date).toLocaleString('ar-EG', {
@@ -3421,7 +3450,9 @@ export function POS() {
 
                                   const orderBranch = branches.find((b) => b.id?.toString() === order.branch_id?.toString() || b.name === order.branch_name);
                                   setCompletedOrder({
-                                    order_number: order.branch_invoice_number || order.id,
+                                    order_number: order.order_source === 'rental_sale'
+                                      ? `RENT#${order.branch_invoice_number || order.id}`
+                                      : (order.branch_invoice_number || order.id),
                                     created_at: order.created_at || order.order_date,
                                     customer_name: order.customer_name,
                                     customer_phone: order.customer_phone,
@@ -3669,7 +3700,9 @@ export function POS() {
                         RET-{ret.id}
                       </td>
                       <td className="py-3.5 font-bold text-slate-800">
-                        #{ret.original_branch_invoice_number || ret.original_order_id || ret.order_id}
+                        {ret.original_order_source === 'rental_sale'
+                          ? `RENT#${ret.original_branch_invoice_number || ret.original_order_id || ret.order_id}`
+                          : `#${ret.original_branch_invoice_number || ret.original_order_id || ret.order_id}`}
                       </td>
                       <td className="py-3.5 text-xs text-slate-500" dir="ltr">
                         {new Date(ret.return_date || ret.created_at).toLocaleString('ar-EG', {
@@ -3706,6 +3739,11 @@ export function POS() {
                               setCompletedReturn({
                                 return_id: ret.id,
                                 original_order_id: ret.original_order_id || ret.order_id,
+                                original_order_number:
+                                  ret.original_order_source === 'rental_sale'
+                                    ? `RENT#${ret.original_branch_invoice_number || ret.original_order_id || ret.order_id}`
+                                    : (ret.original_branch_invoice_number || ret.original_order_id || ret.order_id),
+                                refund_method: ret.refund_method || 'cash',
                                 created_at: ret.return_date || ret.created_at,
                                 customer_name: ret.customer_name,
                                 customer_phone: ret.customer_phone,
@@ -3869,7 +3907,7 @@ export function POS() {
                     >
                       <div>
                         <div className="font-black text-slate-900 text-sm">
-                          فاتورة #{ord.branch_invoice_number || ord.id}
+                          فاتورة {formatInvoiceNumber(ord)}
                         </div>
                         <div className="text-xs text-slate-500 font-bold mt-0.5">
                           العميل: {ord.customer_name || 'نقدي'} ({ord.customer_phone || '-'})
@@ -3896,7 +3934,7 @@ export function POS() {
               <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between">
                 <div>
                   <h4 className="font-black text-slate-900">
-                    فاتورة #{selectedReturnOrder.branch_invoice_number || selectedReturnOrder.id}
+                    فاتورة {formatInvoiceNumber(selectedReturnOrder)}
                   </h4>
                   <p className="text-xs font-bold text-slate-500 mt-0.5">
                     العميل: {selectedReturnOrder.customer_name} • الهاتف: {selectedReturnOrder.customer_phone}
@@ -3943,21 +3981,22 @@ export function POS() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-bold text-slate-800">
-                    {(selectedReturnOrder.items || []).map((item) => {
+                    {(selectedReturnOrder.items || []).map((item, idx) => {
+                      const itemKey = getReturnItemKey(item, idx);
                       const maxQty = Math.max(0, Number(item.quantity || 1) - Number(item.returned_quantity || 0));
-                      const isChecked = Boolean(returnSelection[item.id]);
-                      const currentQty = Number(returnQuantities[item.id] || 0);
+                      const isChecked = Boolean(returnSelection[itemKey]);
+                      const currentQty = Number(returnQuantities[itemKey] || 0);
                       const fin = getItemReturnFinancials(selectedReturnOrder, item);
 
                       return (
-                        <tr key={item.id} className={`hover:bg-slate-50 transition-colors ${maxQty === 0 ? 'opacity-40 bg-slate-50/50' : ''}`}>
+                        <tr key={itemKey} className={`hover:bg-slate-50 transition-colors ${maxQty === 0 ? 'opacity-40 bg-slate-50/50' : ''}`}>
                           <td className="p-3 text-center">
                             <input
                               type="checkbox"
                               checked={isChecked}
                               disabled={maxQty === 0}
                               onChange={(e) =>
-                                setReturnSelection({ ...returnSelection, [item.id]: e.target.checked })
+                                setReturnSelection({ ...returnSelection, [itemKey]: e.target.checked })
                               }
                               className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                             />
@@ -3965,7 +4004,7 @@ export function POS() {
                           <td className="p-3">
                             <div className="font-black text-slate-900">{item.name}</div>
                             <div className="text-[10px] text-slate-400 font-normal mt-0.5">
-                              {item.color} {item.size_cut ? `• ${item.size_cut}` : ''}
+                              {item.color} {(item.size || item.size_cut) ? `• ${item.size || item.size_cut}` : ''}
                             </div>
                           </td>
                           <td className="p-3 text-center font-semibold text-slate-500">
@@ -3994,7 +4033,7 @@ export function POS() {
                               onChange={(e) =>
                                 setReturnQuantities({
                                   ...returnQuantities,
-                                  [item.id]: Math.min(maxQty, Math.max(1, Number(e.target.value) || 1)),
+                                  [itemKey]: Math.min(maxQty, Math.max(1, Number(e.target.value) || 1)),
                                 })
                               }
                               className="w-16 bg-white border border-slate-300 rounded-lg p-1 text-center font-bold text-xs outline-none focus:border-indigo-600"
@@ -4200,7 +4239,7 @@ export function POS() {
         isOpen={showPayRemainingModal}
         onClose={() => setShowPayRemainingModal(false)}
         title="سداد المبلغ المتبقي للفاتورة 💵"
-        subtitle={`فاتورة #${selectedOrderForPayment?.branch_invoice_number || selectedOrderForPayment?.id} - العميل: ${selectedOrderForPayment?.customer_name}`}
+        subtitle={`فاتورة ${formatInvoiceNumber(selectedOrderForPayment)} - العميل: ${selectedOrderForPayment?.customer_name}`}
         maxWidth="max-w-md"
       >
         <form onSubmit={handlePayRemainingSubmit} className="space-y-4">
@@ -4318,7 +4357,7 @@ export function POS() {
         isOpen={showEditInvoiceModal}
         onClose={() => setShowEditInvoiceModal(false)}
         title="تعديل الفاتورة ✏️"
-        subtitle={`فاتورة #${selectedOrderForEdit?.branch_invoice_number || selectedOrderForEdit?.id}`}
+        subtitle={`فاتورة ${formatInvoiceNumber(selectedOrderForEdit)}`}
         maxWidth="max-w-4xl"
       >
         <form onSubmit={handleSaveEditInvoice} className="space-y-5">
@@ -4831,12 +4870,17 @@ export function POS() {
             branchId={completedReturn.branch_id || (activeBranchId !== 'all' ? activeBranchId : null) || user?.branch_id}
             branchLogo={completedReturn.branch_logo || completedReturn.branch_logo_url}
             orderNumber={`RET-${completedReturn.return_id}`}
-            originalOrderId={completedReturn.original_order_id}
+            originalOrderId={completedReturn.original_order_number || completedReturn.original_order_id}
             date={completedReturn.created_at}
             customerName={completedReturn.customer_name}
             customerPhone={completedReturn.customer_phone}
             sellerName={completedReturn.seller_name}
-            paymentMethod="كاش"
+            paymentMethod={(() => {
+              const method = completedReturn.refund_method ?? returnRefundMethod ?? 'cash';
+              return method === 'customer_credit' || method === 'wallet_credit'
+                ? 'رصيد محفظة العميل'
+                : getPaymentMethodArabic(method);
+            })()}
             branchName={
               completedReturn.branch_name ||
               (activeBranchId && activeBranchId !== 'all'
@@ -5085,7 +5129,7 @@ export function POS() {
                         <span className="font-bold text-slate-800">{c.name}</span>
                         {Number(c.wallet_balance || 0) > 0 && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            محفظة: {Number(c.wallet_balance).toLocaleString()} ج.م
+                            محفظة: <MaskedBalance value={Number(c.wallet_balance)} category="customers" suffix="ج.م" showIcon={false} />
                           </span>
                         )}
                       </div>
@@ -5113,7 +5157,7 @@ export function POS() {
                 <span>
                   رصيد محفظة العميل المتاح:{' '}
                   <strong className="font-black text-emerald-900">
-                    {selectedCustomerWallet.toLocaleString()} ج.م
+                    <MaskedBalance value={selectedCustomerWallet} category="customers" suffix="ج.م" />
                   </strong>
                 </span>
               </div>
@@ -5213,7 +5257,7 @@ export function POS() {
                   { id: 'bank_transfer', label: 'انستاباي / بنكي', icon: Building2 },
                   { id: 'card', label: 'بطاقة (فيزا)', icon: CreditCard },
                   { id: 'wallet', label: 'فودافون كاش', icon: Phone },
-                  { id: 'customer_credit', label: `محفظة العميل${selectedCustomerWallet > 0 ? ` (${selectedCustomerWallet.toLocaleString()})` : ''}`, icon: Wallet, disabled: selectedCustomerWallet <= 0 },
+                  { id: 'customer_credit', label: `محفظة العميل${selectedCustomerWallet > 0 ? ` (${isCategoryMasked('customers') ? '••••••' : selectedCustomerWallet.toLocaleString()})` : ''}`, icon: Wallet, disabled: selectedCustomerWallet <= 0 },
                   { id: 'debt', label: 'آجل (مديونية)', icon: Clock },
                 ].map((m) => (
                   <button
@@ -5290,7 +5334,7 @@ export function POS() {
                         { id: 'bank_transfer', label: 'انستاباي / بنكي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
-                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${selectedCustomerWallet.toLocaleString()})` }] : []),
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${isCategoryMasked('customers') ? '••••••' : selectedCustomerWallet.toLocaleString()})` }] : []),
                         { id: 'debt', label: 'آجل (متبقي)' },
                       ].map((m) => (
                         <button
@@ -5357,7 +5401,7 @@ export function POS() {
                         { id: 'bank_transfer', label: 'انستاباي / بنكي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
-                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${selectedCustomerWallet.toLocaleString()})` }] : []),
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة العميل (${isCategoryMasked('customers') ? '••••••' : selectedCustomerWallet.toLocaleString()})` }] : []),
                         { id: 'debt', label: 'آجل (متبقي)' },
                       ].map((m) => (
                         <button

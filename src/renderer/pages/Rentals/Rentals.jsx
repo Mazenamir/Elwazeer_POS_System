@@ -31,6 +31,8 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useToast } from '../../context/ToastContext';
+import { useBalancesLock } from '../../context/BalancesLockContext';
+import MaskedBalance from '../../components/common/MaskedBalance';
 import api from '../../services/api/client';
 import useDebounce from '../../hooks/useDebounce';
 import Button from '../../components/ui/Button';
@@ -56,6 +58,7 @@ export function Rentals() {
   const { user, isAdmin, hasPermission } = useAuth();
   const { activeBranchId, branches } = useBranch();
   const toast = useToast();
+  const { isCategoryMasked } = useBalancesLock();
 
   const canCreateRental = Boolean(isAdmin || hasPermission('rentals.contracts.create'));
   const canEditRental = Boolean(isAdmin || hasPermission('rentals.contracts.edit') || hasPermission('rentals.contracts.create'));
@@ -461,8 +464,18 @@ export function Rentals() {
     { method: 'bank_transfer', amount: '' },
   ]);
   const [saleConverting, setSaleConverting] = useState(false);
+  const [salePayMode, setSalePayMode] = useState('full'); // 'full' | 'partial'
+  const [salePaidNow, setSalePaidNow] = useState('');
+  const [salePaidNowManual, setSalePaidNowManual] = useState(false);
   const [showSaleInvoiceModal, setShowSaleInvoiceModal] = useState(false);
   const [saleInvoiceData, setSaleInvoiceData] = useState(null);
+
+  // Sold Rental Pay Remaining Modal State
+  const [showSalePayRemainingModal, setShowSalePayRemainingModal] = useState(false);
+  const [selectedSoldRentalForPayment, setSelectedSoldRentalForPayment] = useState(null);
+  const [salePayRemainingAmount, setSalePayRemainingAmount] = useState('');
+  const [salePayRemainingMethod, setSalePayRemainingMethod] = useState('cash');
+  const [salePayRemainingSubmitting, setSalePayRemainingSubmitting] = useState(false);
 
   // Load Rentals Summary
   const fetchSummary = useCallback(async () => {
@@ -1342,12 +1355,56 @@ export function Rentals() {
     setSalePaymentMethod(prefMethod);
     setSaleIsSplitPayment(false);
     const netDue = Math.max(0, initPrice - initDeduct);
+    setSalePayMode('full');
+    setSalePaidNow(String(netDue));
+    setSalePaidNowManual(false);
     const half = Math.round(netDue / 2);
     setSalePaymentSplits([
       { method: 'cash', amount: half > 0 ? String(half) : '' },
       { method: 'bank_transfer', amount: netDue - half > 0 ? String(netDue - half) : '' },
     ]);
     setShowSaleConversionModal(true);
+  };
+
+  // Open Pay Remaining modal for sold rental invoices
+  const openSalePayRemainingModal = (rental) => {
+    const remaining = Math.max(0, Number(rental?.sale_remaining_amount || 0));
+    setSelectedSoldRentalForPayment(rental);
+    setSalePayRemainingAmount(remaining > 0 ? String(remaining) : '');
+    setSalePayRemainingMethod('cash');
+    setShowSalePayRemainingModal(true);
+  };
+
+  // Submit Pay Remaining for sold rental invoice
+  const handleSalePayRemainingSubmit = async (e) => {
+    e.preventDefault();
+    if (!selectedSoldRentalForPayment?.sale_order_id) return;
+    const maxRemaining = Math.max(0, Number(selectedSoldRentalForPayment.sale_remaining_amount || 0));
+    const amount = Number(salePayRemainingAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast.warning('يرجى إدخال مبلغ سداد صحيح');
+      return;
+    }
+    if (maxRemaining > 0 && amount > maxRemaining + 0.01) {
+      toast.warning(`المبلغ المدخل يتجاوز المتبقي (${maxRemaining.toLocaleString()} ج.م)`);
+      return;
+    }
+    try {
+      setSalePayRemainingSubmitting(true);
+      await api.post(`/orders/${selectedSoldRentalForPayment.sale_order_id}/pay-remaining`, {
+        amount: Math.min(amount, maxRemaining > 0 ? maxRemaining : amount),
+        payment_method: salePayRemainingMethod,
+      });
+      toast.success('تم تسجيل سداد المتبقي بنجاح! 💰');
+      setShowSalePayRemainingModal(false);
+      setSelectedSoldRentalForPayment(null);
+      fetchRentals();
+      fetchSummary();
+    } catch (err) {
+      toast.error(err.message || 'فشل تسجيل الدفعة');
+    } finally {
+      setSalePayRemainingSubmitting(false);
+    }
   };
 
   // Submit Sale Conversion
@@ -1383,15 +1440,24 @@ export function Rentals() {
     const maxDeduct = Math.min(numericPrice, alreadyPaid);
     const deductVal = Math.min(maxDeduct, Math.max(0, Number(saleDeductPaid || 0)));
     const netDue = Math.max(0, Number((numericPrice - deductVal).toFixed(2)));
+    const rawPaidNow = salePayMode === 'full' && !salePaidNowManual
+      ? netDue
+      : (salePaidNow === '' ? 0 : Number(salePaidNow));
+    if (!Number.isFinite(rawPaidNow) || rawPaidNow < 0 || rawPaidNow > netDue + 0.01) {
+      toast.warning(`المبلغ المدفوع الآن يجب أن يكون بين 0 و ${netDue.toLocaleString()} ج.م`);
+      return;
+    }
+    const clampedPaidNow = Math.min(netDue, Math.max(0, Number(rawPaidNow.toFixed(2))));
+    const remainingAfterSale = Math.max(0, Number((netDue - clampedPaidNow).toFixed(2)));
 
     let cleanSplits = null;
-    if (saleIsSplitPayment && netDue > 0) {
+    if (saleIsSplitPayment && clampedPaidNow > 0) {
       cleanSplits = salePaymentSplits
         .map((s) => ({ method: s.method || 'cash', amount: Number(s.amount || 0) }))
         .filter((s) => Number.isFinite(s.amount) && s.amount > 0);
       const splitsSum = Number(cleanSplits.reduce((sum, s) => sum + s.amount, 0).toFixed(2));
-      if (cleanSplits.length === 0 || Math.abs(splitsSum - netDue) > 0.05) {
-        toast.warning(`مجموع الدفع المجزأ (${splitsSum.toLocaleString()} ج.م) يجب أن يساوي الصافي المطلوب (${netDue.toLocaleString()} ج.م)`);
+      if (cleanSplits.length === 0 || Math.abs(splitsSum - clampedPaidNow) > 0.05) {
+        toast.warning(`مجموع الدفع المجزأ (${splitsSum.toLocaleString()} ج.م) يجب أن يساوي المدفوع الآن (${clampedPaidNow.toLocaleString()} ج.م)`);
         return;
       }
     }
@@ -1400,8 +1466,9 @@ export function Rentals() {
       setSaleConverting(true);
       const payload = {
         sell_price: numericPrice,
-        payment_method: saleIsSplitPayment && netDue > 0 ? 'split' : salePaymentMethod,
-        ...(saleIsSplitPayment && netDue > 0 ? { payment_splits: cleanSplits } : {}),
+        paid_now: clampedPaidNow,
+        payment_method: saleIsSplitPayment && clampedPaidNow > 0 ? 'split' : salePaymentMethod,
+        ...(saleIsSplitPayment && clampedPaidNow > 0 ? { payment_splits: cleanSplits } : {}),
         selected_rental_ids: saleSelectedRentalIds,
         selected_custom_indices: saleSelectedCustomIndices,
         deduct_paid_amount: deductVal,
@@ -1409,7 +1476,11 @@ export function Rentals() {
       };
       const res = await api.put(`/rentals/${selectedRentalForSale.id}/sell`, payload);
 
-      toast.success(isPartialSale ? 'تم بيع القطع المختارة مع الإبقاء على باقي الفاتورة! 🏷️' : 'تم تحويل التأجير إلى بيع نهائي بنجاح! 🏷️');
+      toast.success(
+        remainingAfterSale > 0
+          ? `تم تحويل التأجير لبيع مع متبقي ${remainingAfterSale.toLocaleString()} ج.م على العميل 🏷️`
+          : (isPartialSale ? 'تم بيع القطع المختارة مع الإبقاء على باقي الفاتورة! 🏷️' : 'تم تحويل التأجير إلى بيع نهائي بنجاح! 🏷️')
+      );
       setShowSaleConversionModal(false);
 
       const fallbackItems = Array.isArray(selectedRentalForSale.items) && selectedRentalForSale.items.length > 0
@@ -1453,8 +1524,20 @@ export function Rentals() {
           }))
         : fallbackItems;
 
+      const resolvedInvoiceNumber =
+        res.invoice_number ||
+        `RENT#${res.branch_invoice_number || selectedRentalForSale.branch_invoice_number || selectedRentalForSale.id}`;
+      const resolvedDeducted = Number(res.deducted_paid_amount ?? deductVal);
+      const resolvedPaidNow = Number(res.paid_now ?? clampedPaidNow);
+      const resolvedTotalPaid = Number(res.paid_amount ?? (resolvedDeducted + resolvedPaidNow));
+      const resolvedSellPrice = Number(res.sell_price ?? numericPrice);
+      const resolvedRemaining = Math.max(
+        0,
+        Number(res.remaining_amount ?? (resolvedSellPrice - resolvedTotalPaid).toFixed(2))
+      );
+
       setSaleInvoiceData({
-        order_number: res.order_id || res.orderId || selectedRentalForSale.branch_invoice_number || selectedRentalForSale.id,
+        order_number: resolvedInvoiceNumber,
         branch_id: res.branch_id || selectedRentalForSale.branch_id || activeBranchId,
         seller_id: res.seller_id || selectedRentalForSale.seller_id || null,
         seller_name: selectedRentalForSale.seller_name || null,
@@ -1462,11 +1545,14 @@ export function Rentals() {
         customer_phone: selectedRentalForSale.customer_phone,
         inventory_name: selectedRentalForSale.inventory_name,
         items: receiptItems,
-        sell_price: Number(res.sell_price ?? numericPrice),
-        deducted_paid_amount: Number(res.deducted_paid_amount ?? deductVal),
+        sell_price: resolvedSellPrice,
+        deducted_paid_amount: resolvedDeducted,
         net_amount_due: Number(res.net_amount_due ?? netDue),
-        payment_method: res.payment_method || (saleIsSplitPayment && netDue > 0 ? 'split' : salePaymentMethod),
-        payment_splits: res.payment_splits || (saleIsSplitPayment && netDue > 0 ? cleanSplits : null),
+        paid_now: resolvedPaidNow,
+        paid_amount: resolvedTotalPaid,
+        remaining_amount: resolvedRemaining,
+        payment_method: res.payment_method || (saleIsSplitPayment && clampedPaidNow > 0 ? 'split' : salePaymentMethod),
+        payment_splits: res.payment_splits || (saleIsSplitPayment && clampedPaidNow > 0 ? cleanSplits : null),
         cash_amount: Number(res.cash_amount || 0),
         card_amount: Number(res.card_amount || 0),
         wallet_amount: Number(res.wallet_amount || 0),
@@ -2631,16 +2717,34 @@ export function Rentals() {
                             variant: 'neutral',
                           }));
                   const isDelay = r.delay_days > 0 && r.status === 'active';
+                  const hasSoldRemaining =
+                    r.status === 'sold' && Number(r.sale_remaining_amount || 0) > 0 && Boolean(r.sale_order_id);
                   const hasPrimaryActions =
                     (canEditRental && r.status === 'booked') ||
                     (canReturnRental && r.status === 'active') ||
                     (canEditRental && Number(r.remaining || 0) > 0 && !['cancelled', 'sold'].includes(r.status)) ||
+                    (canEditRental && hasSoldRemaining) ||
                     (canCancelRental && r.status === 'booked');
 
                   return (
                     <tr key={r.id} className="hover:bg-[#FAF6ED]/70 transition-colors">
                       <td className="py-3.5 pr-3 pl-2 font-bold text-[#24221F] whitespace-nowrap align-middle">
-                        #{r.branch_invoice_number || r.id}
+                        {r.status === 'sold' ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-purple-50 border border-purple-200 text-purple-800 text-[11px] font-black font-mono" dir="ltr">
+                              {`RENT#${r.sale_branch_invoice_number || r.branch_invoice_number || r.id}`}
+                            </span>
+                            {r.sale_branch_invoice_number &&
+                              r.branch_invoice_number &&
+                              String(r.sale_branch_invoice_number) !== String(r.branch_invoice_number) && (
+                                <div className="text-[10px] text-[#777266] font-mono">
+                                  #{r.branch_invoice_number}
+                                </div>
+                              )}
+                          </div>
+                        ) : (
+                          `#${r.branch_invoice_number || r.id}`
+                        )}
                       </td>
                       <td className="py-3.5 px-3 align-middle">
                         <div className="font-bold text-[#24221F] leading-snug">{r.customer_name}</div>
@@ -2790,7 +2894,22 @@ export function Rentals() {
                         </div>
                       </td>
                       <td className="py-3.5 px-3 whitespace-nowrap align-middle">
-                        {Number(r.remaining || 0) > 0 ? (
+                        {r.status === 'sold' ? (
+                          Number(r.sale_remaining_amount || 0) > 0 ? (
+                            <div className="space-y-1">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-black text-xs">
+                                متبقي: {Number(r.sale_remaining_amount).toLocaleString()} ج.م
+                              </span>
+                              {Number(r.sale_total_amount || 0) > 0 && (
+                                <div className="text-[10px] text-[#777266] font-bold">
+                                  المدفوع: {Number(r.sale_paid_amount || 0).toLocaleString()} / {Number(r.sale_total_amount).toLocaleString()}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-emerald-700 font-bold text-xs">مسدد بالكامل</span>
+                          )
+                        ) : Number(r.remaining || 0) > 0 ? (
                           <span className="text-rose-600 font-black text-xs">
                             {Number(r.remaining).toLocaleString()} ج.م
                           </span>
@@ -2848,6 +2967,19 @@ export function Rentals() {
                                   onClick={() => openSettlePaymentModal(r)}
                                   className="!bg-amber-500 hover:!bg-amber-600 text-white !px-3 !py-1 !rounded-xl font-bold text-xs"
                                   title="سداد المبلغ المتبقي على العميل"
+                                >
+                                  سداد متبقي
+                                </Button>
+                              )}
+
+                              {/* Pay Remaining for Sold Rental with deferred sale balance */}
+                              {canEditRental && hasSoldRemaining && (
+                                <Button
+                                  variant="warning"
+                                  size="sm"
+                                  onClick={() => openSalePayRemainingModal(r)}
+                                  className="!bg-purple-600 hover:!bg-purple-700 text-white !px-3 !py-1 !rounded-xl font-bold text-xs"
+                                  title="سداد المبلغ المتبقي من فاتورة البيع المحوّلة"
                                 >
                                   سداد متبقي
                                 </Button>
@@ -3052,7 +3184,14 @@ export function Rentals() {
                       }}
                       className="p-3 hover:bg-indigo-50 cursor-pointer transition-colors flex items-center justify-between text-xs"
                     >
-                      <span className="font-bold text-slate-800">{c.name}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-800">{c.name}</span>
+                        {Number(c.wallet_balance || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            محفظة: <MaskedBalance value={Number(c.wallet_balance)} category="customers" suffix="ج.م" showIcon={false} />
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-slate-500">{c.phone}</span>
                     </div>
                   ))}
@@ -3417,7 +3556,7 @@ export function Rentals() {
                     <option value="card">بطاقة (فيزا)</option>
                     <option value="wallet">فودافون كاش</option>
                     {selectedCustomerWallet > 0 && (
-                      <option value="customer_credit">رصيد محفظة العميل ({selectedCustomerWallet.toLocaleString()} ج.م)</option>
+                      <option value="customer_credit">رصيد محفظة العميل ({isCategoryMasked('customers') ? '••••••' : `${selectedCustomerWallet.toLocaleString()} ج.م`})</option>
                     )}
                     <option value="debt">آجل / متبقي</option>
                   </select>
@@ -3449,7 +3588,7 @@ export function Rentals() {
                         { id: 'bank_transfer', label: 'انستاباي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
-                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${selectedCustomerWallet.toLocaleString()})` }] : []),
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${isCategoryMasked('customers') ? '••••••' : selectedCustomerWallet.toLocaleString()})` }] : []),
                       ].map((m) => (
                         <button
                           key={m.id}
@@ -3498,7 +3637,7 @@ export function Rentals() {
                         { id: 'bank_transfer', label: 'انستاباي' },
                         { id: 'card', label: 'فيزا' },
                         { id: 'wallet', label: 'فودافون كاش' },
-                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${selectedCustomerWallet.toLocaleString()})` }] : []),
+                        ...(selectedCustomerWallet > 0 ? [{ id: 'customer_credit', label: `محفظة (${isCategoryMasked('customers') ? '••••••' : selectedCustomerWallet.toLocaleString()})` }] : []),
                       ].map((m) => (
                         <button
                           key={m.id}
@@ -4318,6 +4457,18 @@ export function Rentals() {
           const maxDeduct = Math.min(numericPrice, alreadyPaid);
           const deductedNow = Math.min(maxDeduct, Math.max(0, Number(saleDeductPaid || 0)));
           const netAmountDue = Math.max(0, Number((numericPrice - deductedNow).toFixed(2)));
+          const effectivePaidNow = salePayMode === 'full' && !salePaidNowManual
+            ? netAmountDue
+            : Math.min(netAmountDue, Math.max(0, Number(salePaidNow === '' ? 0 : salePaidNow)));
+          const remainingAfterSale = Math.max(0, Number((netAmountDue - effectivePaidNow).toFixed(2)));
+
+          const rebalanceSplits = (targetAmount) => {
+            const half = Math.round(targetAmount / 2);
+            setSalePaymentSplits((prev) => [
+              { method: prev[0]?.method || 'cash', amount: half > 0 ? String(half) : '' },
+              { method: prev[1]?.method || 'bank_transfer', amount: targetAmount - half > 0 ? String(targetAmount - half) : '' },
+            ]);
+          };
 
           const recalcProportionalRemaining = (nextInvIds, nextCustomIdxs) => {
             const origTotal = Number(selectedRentalForSale?.total_price || 0);
@@ -4326,10 +4477,19 @@ export function Rentals() {
               ? Math.round(origTotal * (remCount / totalSelectableCount))
               : 0;
             setSaleRemainingRentalTotal(String(Math.max(0, nextRemTotal)));
+            let nextDeduct = deductedNow;
             if (!saleDeductManualOverride) {
               const nextIsPartial = remCount > 0;
-              const nextDeduct = nextIsPartial ? 0 : Math.min(numericPrice, alreadyPaid);
+              nextDeduct = nextIsPartial ? 0 : Math.min(numericPrice, alreadyPaid);
               setSaleDeductPaid(String(nextDeduct));
+            }
+            const nextNet = Math.max(0, Number((numericPrice - nextDeduct).toFixed(2)));
+            if (salePayMode === 'full' && !salePaidNowManual) {
+              setSalePaidNow(String(nextNet));
+              if (saleIsSplitPayment) rebalanceSplits(nextNet);
+            } else if (Number(salePaidNow || 0) > nextNet) {
+              setSalePaidNow(String(nextNet));
+              if (saleIsSplitPayment) rebalanceSplits(nextNet);
             }
           };
 
@@ -4466,17 +4626,20 @@ export function Rentals() {
                     const nextVal = e.target.value;
                     setSalePrice(nextVal);
                     const nextPriceNum = Math.max(0, Number(nextVal || 0));
+                    const nextMaxDeduct = Math.min(nextPriceNum, alreadyPaid);
+                    const nextDeduct = !saleDeductManualOverride
+                      ? (isPartialSale ? 0 : nextMaxDeduct)
+                      : Math.min(nextMaxDeduct, Math.max(0, Number(saleDeductPaid || 0)));
                     if (!saleDeductManualOverride) {
-                      const nextDeduct = isPartialSale ? 0 : Math.min(nextPriceNum, alreadyPaid);
                       setSaleDeductPaid(String(nextDeduct));
-                      if (saleIsSplitPayment) {
-                        const nextNet = Math.max(0, nextPriceNum - nextDeduct);
-                        const half = Math.round(nextNet / 2);
-                        setSalePaymentSplits([
-                          { method: salePaymentSplits[0]?.method || 'cash', amount: half > 0 ? String(half) : '' },
-                          { method: salePaymentSplits[1]?.method || 'bank_transfer', amount: nextNet - half > 0 ? String(nextNet - half) : '' },
-                        ]);
-                      }
+                    }
+                    const nextNet = Math.max(0, Number((nextPriceNum - nextDeduct).toFixed(2)));
+                    const nextPaidNow = (salePayMode === 'full' && !salePaidNowManual)
+                      ? nextNet
+                      : Math.min(nextNet, Math.max(0, Number(salePaidNow === '' ? 0 : salePaidNow)));
+                    setSalePaidNow(String(nextPaidNow));
+                    if (saleIsSplitPayment) {
+                      rebalanceSplits(nextPaidNow);
                     }
                   }}
                 />
@@ -4492,14 +4655,14 @@ export function Rentals() {
                     setSaleDeductManualOverride(true);
                     const nextVal = e.target.value;
                     setSaleDeductPaid(nextVal);
+                    const dNum = Math.min(maxDeduct, Math.max(0, Number(nextVal || 0)));
+                    const nextNet = Math.max(0, Number((numericPrice - dNum).toFixed(2)));
+                    const nextPaidNow = (salePayMode === 'full' && !salePaidNowManual)
+                      ? nextNet
+                      : Math.min(nextNet, Math.max(0, Number(salePaidNow === '' ? 0 : salePaidNow)));
+                    setSalePaidNow(String(nextPaidNow));
                     if (saleIsSplitPayment) {
-                      const dNum = Math.min(maxDeduct, Math.max(0, Number(nextVal || 0)));
-                      const nextNet = Math.max(0, numericPrice - dNum);
-                      const half = Math.round(nextNet / 2);
-                      setSalePaymentSplits([
-                        { method: salePaymentSplits[0]?.method || 'cash', amount: half > 0 ? String(half) : '' },
-                        { method: salePaymentSplits[1]?.method || 'bank_transfer', amount: nextNet - half > 0 ? String(nextNet - half) : '' },
-                      ]);
+                      rebalanceSplits(nextPaidNow);
                     }
                   }}
                 />
@@ -4516,6 +4679,74 @@ export function Rentals() {
                 />
               )}
 
+              {/* Payment Timing Toggle & Paid Now Input */}
+              {netAmountDue > 0 && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="grid grid-cols-2 gap-1.5 bg-white p-1 rounded-xl border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSalePayMode('full');
+                        setSalePaidNowManual(false);
+                        setSalePaidNow(String(netAmountDue));
+                        if (saleIsSplitPayment) rebalanceSplits(netAmountDue);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer ${
+                        salePayMode === 'full' && remainingAfterSale <= 0
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      استلام فوري وسداد كامل
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSalePayMode('partial');
+                        setSalePaidNowManual(true);
+                        if (Number(salePaidNow || 0) >= netAmountDue) {
+                          setSalePaidNow('0');
+                          if (saleIsSplitPayment) rebalanceSplits(0);
+                        }
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer ${
+                        salePayMode === 'partial' || remainingAfterSale > 0
+                          ? 'bg-amber-500 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      دفع جزء والباقي عند الاستلام
+                    </button>
+                  </div>
+
+                  <Input
+                    label={`المبلغ المدفوع الآن (ج.م) — من 0 إلى ${netAmountDue.toLocaleString()} ج.م`}
+                    type="number"
+                    min="0"
+                    max={netAmountDue}
+                    step="any"
+                    value={salePayMode === 'full' && !salePaidNowManual ? String(netAmountDue) : salePaidNow}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSalePaidNowManual(true);
+                      setSalePaidNow(val);
+                      const numVal = Math.min(netAmountDue, Math.max(0, Number(val === '' ? 0 : val)));
+                      setSalePayMode(numVal < netAmountDue ? 'partial' : 'full');
+                      if (saleIsSplitPayment) rebalanceSplits(numVal);
+                    }}
+                  />
+                  {remainingAfterSale > 0 && (
+                    <div className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      سيتم تسجيل الفاتورة برقم{' '}
+                      <span className="font-mono font-black" dir="ltr">
+                        RENT#{selectedRentalForSale?.branch_invoice_number || selectedRentalForSale?.id}
+                      </span>{' '}
+                      ويمكن تحصيل المتبقي لاحقاً من جدول الإيجارات أو فواتير الآجل في الكاشير.
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Live Summary Box */}
               <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs space-y-1">
                 <div className="flex items-center justify-between text-slate-600 font-bold">
@@ -4526,28 +4757,32 @@ export function Rentals() {
                   <span>مخصوم من مدفوعات الإيجار السابقة:</span>
                   <span>- {deductedNow.toLocaleString()} ج.م</span>
                 </div>
-                <div className="flex items-center justify-between text-emerald-800 font-black text-sm pt-1 border-t border-emerald-200/80">
-                  <span>الصافي المطلوب تحصيله الآن:</span>
+                <div className="flex items-center justify-between text-slate-800 font-bold pt-1 border-t border-emerald-200/80">
+                  <span>الصافي المطلوب:</span>
                   <span>{netAmountDue.toLocaleString()} ج.م</span>
+                </div>
+                <div className="flex items-center justify-between text-emerald-800 font-black text-sm">
+                  <span>المدفوع الآن (بالخزينة):</span>
+                  <span>{effectivePaidNow.toLocaleString()} ج.م</span>
+                </div>
+                <div className={`flex items-center justify-between font-black text-sm pt-1 border-t border-emerald-200/80 ${remainingAfterSale > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                  <span>المتبقي على العميل:</span>
+                  <span>{remainingAfterSale > 0 ? `${remainingAfterSale.toLocaleString()} ج.م` : '0 ج.م (خالص)'}</span>
                 </div>
               </div>
 
               {/* Payment Method + Split Payment */}
-              {netAmountDue > 0 && (
+              {effectivePaidNow > 0 && (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-slate-700">طريقة الدفع للصافي المطلوب</label>
+                    <label className="text-xs font-bold text-slate-700">طريقة الدفع للمبلغ المدفوع الآن</label>
                     <button
                       type="button"
                       onClick={() => {
                         const next = !saleIsSplitPayment;
                         setSaleIsSplitPayment(next);
                         if (next) {
-                          const half = Math.round(netAmountDue / 2);
-                          setSalePaymentSplits([
-                            { method: 'cash', amount: half > 0 ? String(half) : '' },
-                            { method: 'bank_transfer', amount: netAmountDue - half > 0 ? String(netAmountDue - half) : '' },
-                          ]);
+                          rebalanceSplits(effectivePaidNow);
                         }
                       }}
                       className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all flex items-center gap-1 cursor-pointer ${
@@ -4578,7 +4813,7 @@ export function Rentals() {
                       <div className="flex items-center justify-between text-xs font-black text-purple-950">
                         <span>توزيع الدفع المقسم:</span>
                         <span className="font-mono text-[11px]">
-                          المجموع: {salePaymentSplits.reduce((s, r) => s + (Number(r.amount) || 0), 0).toLocaleString()} / {netAmountDue.toLocaleString()} ج.م
+                          المجموع: {salePaymentSplits.reduce((s, r) => s + (Number(r.amount) || 0), 0).toLocaleString()} / {effectivePaidNow.toLocaleString()} ج.م
                         </span>
                       </div>
                       {salePaymentSplits.map((row, rIdx) => (
@@ -4713,17 +4948,111 @@ export function Rentals() {
             subtotal={Number(saleInvoiceData.sell_price || 0)}
             deposit={Number(saleInvoiceData.deducted_paid_amount || 0)}
             totalAmount={Number(saleInvoiceData.sell_price || 0)}
-            paidAmount={Number(saleInvoiceData.sell_price || 0)}
-            remainingAmount={0}
-            footerMessage={
-              Number(saleInvoiceData.deducted_paid_amount || 0) > 0
-                ? `مخصوم ${Number(saleInvoiceData.deducted_paid_amount).toLocaleString()} ج.م مدفوعة سابقاً بالتأجير • الصافي المحصل ${Number(saleInvoiceData.net_amount_due ?? saleInvoiceData.sell_price ?? 0).toLocaleString()} ج.م`
-                : 'تم تحويل الصنف إلى بيع نهائي ونقله من المخزون • شكراً لتعاملكم معنا'
-            }
-            onPrint={() => printElement('printable-sale-receipt', `فاتورة بيع تأجير #${saleInvoiceData.order_number}`)}
+            paidAmount={Number(
+              saleInvoiceData.paid_amount ??
+                (Number(saleInvoiceData.deducted_paid_amount || 0) +
+                  Number(saleInvoiceData.paid_now ?? saleInvoiceData.net_amount_due ?? 0))
+            )}
+            remainingAmount={Number(
+              saleInvoiceData.remaining_amount ??
+                Math.max(
+                  0,
+                  Number(saleInvoiceData.sell_price || 0) -
+                    Number(
+                      saleInvoiceData.paid_amount ??
+                        (Number(saleInvoiceData.deducted_paid_amount || 0) +
+                          Number(saleInvoiceData.paid_now ?? saleInvoiceData.net_amount_due ?? 0))
+                    )
+                )
+            )}
+            footerMessage={(() => {
+              const deducted = Number(saleInvoiceData.deducted_paid_amount || 0);
+              const paidNow = Number(saleInvoiceData.paid_now ?? saleInvoiceData.net_amount_due ?? 0);
+              const remaining = Number(saleInvoiceData.remaining_amount || 0);
+              const parts = [];
+              if (deducted > 0) parts.push(`مخصوم ${deducted.toLocaleString()} ج.م مدفوعة سابقاً بالتأجير`);
+              parts.push(`المدفوع الآن ${paidNow.toLocaleString()} ج.م`);
+              if (remaining > 0) parts.push(`المتبقي على العميل ${remaining.toLocaleString()} ج.م`);
+              return parts.length > 0
+                ? parts.join(' • ')
+                : 'تم تحويل الصنف إلى بيع نهائي ونقله من المخزون • شكراً لتعاملكم معنا';
+            })()}
+            onPrint={() => printElement('printable-sale-receipt', `فاتورة بيع تأجير ${saleInvoiceData.order_number}`)}
             onClose={() => setShowSaleInvoiceModal(false)}
           />
         )}
+      </Modal>
+
+      {/* SOLD RENTAL PAY REMAINING MODAL */}
+      <Modal
+        isOpen={showSalePayRemainingModal}
+        onClose={() => setShowSalePayRemainingModal(false)}
+        title="سداد المبلغ المتبقي لفاتورة البيع المحوّلة 💵"
+        subtitle={`فاتورة ${selectedSoldRentalForPayment ? `RENT#${selectedSoldRentalForPayment.sale_branch_invoice_number || selectedSoldRentalForPayment.branch_invoice_number || selectedSoldRentalForPayment.id}` : ''} - العميل: ${selectedSoldRentalForPayment?.customer_name || ''}`}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSalePayRemainingSubmit} className="space-y-4">
+          <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-1.5 text-xs font-bold">
+            <div className="flex justify-between text-slate-600">
+              <span>إجمالي فاتورة البيع:</span>
+              <span>{Number(selectedSoldRentalForPayment?.sale_total_amount || 0).toLocaleString()} ج.م</span>
+            </div>
+            <div className="flex justify-between text-slate-600">
+              <span>المدفوع سابقاً:</span>
+              <span>{Number(selectedSoldRentalForPayment?.sale_paid_amount || 0).toLocaleString()} ج.م</span>
+            </div>
+            <div className="flex justify-between text-rose-700 pt-1.5 border-t border-slate-200 text-sm font-black">
+              <span>المتبقي المستحق:</span>
+              <span>{Math.max(0, Number(selectedSoldRentalForPayment?.sale_remaining_amount || 0)).toLocaleString()} ج.م</span>
+            </div>
+          </div>
+
+          <Input
+            label="مبلغ الدفعة الحالية (ج.م) *"
+            type="number"
+            min="0.01"
+            max={Math.max(0.01, Number(selectedSoldRentalForPayment?.sale_remaining_amount || 0))}
+            step="any"
+            required
+            value={salePayRemainingAmount}
+            onChange={(e) => setSalePayRemainingAmount(e.target.value)}
+          />
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold text-slate-700">طريقة الدفع</label>
+            <select
+              value={salePayRemainingMethod}
+              onChange={(e) => setSalePayRemainingMethod(e.target.value)}
+              className="w-full bg-white border-2 border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-purple-600"
+            >
+              <option value="cash">نقدي (كاش بالدرج)</option>
+              <option value="bank_transfer">انستاباي / تحويل بنكي</option>
+              <option value="card">بطاقة (فيزا)</option>
+              <option value="wallet">فودافون كاش</option>
+              <option value="customer_credit">رصيد محفظة العميل</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2 pt-3">
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              isLoading={salePayRemainingSubmitting}
+              className="flex-1 !rounded-2xl !bg-purple-600 hover:!bg-purple-700"
+            >
+              تأكيد السداد
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              onClick={() => setShowSalePayRemainingModal(false)}
+            >
+              إلغاء
+            </Button>
+          </div>
+        </form>
       </Modal>
 
       {/* DIRECT EDIT RENTAL INVOICE MODAL */}

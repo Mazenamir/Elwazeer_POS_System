@@ -9,6 +9,7 @@ import StatCard from '../../components/ui/StatCard';
 import { useAuth } from '../../context/AuthContext';
 import { useBranch } from '../../context/BranchContext';
 import { useToast } from '../../context/ToastContext';
+import MaskedBalance from '../../components/common/MaskedBalance';
 import client from '../../services/api/client';
 import { printElement } from '../../utils/print';
 import { formatTimeAmPm, formatHoursHHMM } from '../../utils/date';
@@ -54,11 +55,15 @@ export function Employees() {
   const canViewEmployees = Boolean(isAdmin || hasPermission('employees.list.view'));
   const canCreateEmployee = Boolean(isAdmin || hasPermission('employees.create'));
   const canEditEmployee = Boolean(isAdmin || hasPermission('employees.edit'));
+  const canTransferEmployee = Boolean(isAdmin || hasPermission('employees.transfer'));
   const canViewAttendance = Boolean(isAdmin || hasPermission('employees.attendance.view') || hasPermission('employees.attendance.edit'));
   const canEditAttendance = Boolean(isAdmin || hasPermission('employees.attendance.edit'));
   const canViewPayroll = Boolean(isAdmin || hasPermission('employees.payroll.view'));
   const canExecutePayroll = Boolean(isAdmin || hasPermission('employees.payroll.execute'));
   const canCreateAdvance = Boolean(isAdmin || hasPermission('employees.advances.create'));
+  const canEditAdvance = Boolean(isAdmin || hasPermission('employees.advances.edit'));
+  const canDeleteAdvance = Boolean(isAdmin || hasPermission('employees.advances.delete'));
+  const canAccessAdvances = Boolean(canCreateAdvance || canEditAdvance || canDeleteAdvance);
 
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -120,6 +125,7 @@ export function Employees() {
     shift_start: '10:00',
     shift_end: '22:00',
     commission_rate: 0,
+    monthly_target: '',
     join_date: new Date().toISOString().split('T')[0],
     end_date: '',
     status: 'active',
@@ -400,6 +406,7 @@ export function Employees() {
       shift_start: '10:00',
       shift_end: '22:00',
       commission_rate: 0,
+      monthly_target: '',
       join_date: new Date().toISOString().split('T')[0],
       end_date: '',
       status: 'active',
@@ -423,6 +430,7 @@ export function Employees() {
       shift_start: emp.shift_start ? emp.shift_start.slice(0, 5) : '10:00',
       shift_end: emp.shift_end ? emp.shift_end.slice(0, 5) : '22:00',
       commission_rate: emp.commission_rate || 0,
+      monthly_target: emp.monthly_target != null && emp.monthly_target !== '' ? String(emp.monthly_target) : '',
       join_date: emp.join_date ? String(emp.join_date).slice(0, 10) : '',
       end_date: emp.end_date ? String(emp.end_date).slice(0, 10) : '',
       status: emp.status || 'active',
@@ -444,6 +452,17 @@ export function Employees() {
       return;
     }
 
+    const rawTarget = empForm.monthly_target;
+    let parsedMonthlyTarget = null;
+    if (rawTarget !== '' && rawTarget !== null && rawTarget !== undefined) {
+      const n = Number(rawTarget);
+      if (!Number.isFinite(n) || n < 0) {
+        toast({ title: 'تنبيه', message: 'قيمة التارجت الشهري غير صالحة (يجب أن تكون رقمًا أكبر من أو يساوي 0)', variant: 'warning' });
+        return;
+      }
+      parsedMonthlyTarget = n;
+    }
+
     try {
       setSubmitting(true);
       const payload = {
@@ -459,6 +478,7 @@ export function Employees() {
         shift_start: empForm.shift_start ? `${empForm.shift_start.slice(0, 5)}:00` : null,
         shift_end: empForm.shift_end ? `${empForm.shift_end.slice(0, 5)}:00` : null,
         commission_rate: Number(empForm.commission_rate || 0),
+        monthly_target: parsedMonthlyTarget,
         join_date: empForm.join_date || null,
         end_date: empForm.status === 'inactive' ? (empForm.end_date || new Date().toISOString().split('T')[0]) : null,
         status: empForm.status || 'active',
@@ -877,7 +897,7 @@ export function Employees() {
   const handleDeleteTransaction = async (tx, source = 'summary') => {
     if (!tx?.id) return;
     const isAdvance = tx.type === 'advance';
-    if (isAdvance && !canCreateAdvance) {
+    if (isAdvance && !canDeleteAdvance) {
       toast({ title: 'غير مصرح', message: 'ليس لديك صلاحية حذف السلف', variant: 'danger' });
       return;
     }
@@ -1629,9 +1649,20 @@ export function Employees() {
                                 </span>
                               )}
                             </div>
-                            {emp.commission_rate > 0 && (
-                              <div className="text-[11px] font-bold text-emerald-700">
-                                عمولة: {emp.commission_rate}%
+                            {(emp.commission_rate > 0 || (emp.monthly_target != null && emp.monthly_target !== '')) && (
+                              <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                                {emp.commission_rate > 0 && (
+                                  <span className="text-[11px] font-bold text-emerald-700">
+                                    عمولة: {emp.commission_rate}%
+                                  </span>
+                                )}
+                                {emp.monthly_target != null && emp.monthly_target !== '' && (
+                                  <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-sky-50 text-sky-700 border border-sky-200 tabular-nums">
+                                    {Number(emp.monthly_target) === 0
+                                      ? 'بدون تارجت'
+                                      : `تارجت: ${Number(emp.monthly_target).toLocaleString('en-US')} ج.م`}
+                                  </span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1717,7 +1748,7 @@ export function Employees() {
                             {emp.current_month_remaining_balance != null &&
                               Number(emp.current_month_salary_payments || 0) > 0 && (
                               <div className="text-[10px] font-bold text-blue-700">
-                                المتبقي: {formatCurrency(emp.current_month_remaining_balance)}
+                                المتبقي: <MaskedBalance value={emp.current_month_remaining_balance} category="payroll" format={formatCurrency} suffix="" />
                               </div>
                             )}
                             {emp.latest_bonus_notes && Number(emp.current_month_bonuses || 0) > 0 && (
@@ -1800,11 +1831,11 @@ export function Employees() {
                             </button>
                           )}
 
-                          {(canViewPayroll || canCreateAdvance) && (
+                          {(canViewPayroll || canAccessAdvances) && (
                             <button
-                              onClick={() => openSummaryModal(emp, canCreateAdvance ? 'advance' : 'deduction')}
+                              onClick={() => openSummaryModal(emp, canAccessAdvances ? 'advance' : 'deduction')}
                               title={
-                                canCreateAdvance && !canViewPayroll
+                                canAccessAdvances && !canViewPayroll
                                   ? 'تسجيل سلفة مالية وسجل الحركات'
                                   : 'تسجيل سلفة / الحركات المالية'
                               }
@@ -1834,7 +1865,7 @@ export function Employees() {
                             </button>
                           )}
 
-                          {(isAdmin || canEditEmployee) && (
+                          {canTransferEmployee && (
                             <button
                               onClick={() => {
                                 setTransferEmp(emp);
@@ -1977,6 +2008,23 @@ export function Employees() {
                 value={empForm.commission_rate}
                 onChange={(e) => setEmpForm({ ...empForm, commission_rate: e.target.value })}
               />
+            </div>
+
+            <div>
+              <label className="block text-xs font-black text-slate-700 mb-1.5">
+                الهدف الشهري (التارجت / KPI)
+              </label>
+              <Input
+                type="number"
+                min="0"
+                step="100"
+                placeholder="افتراضي: 50,000"
+                value={empForm.monthly_target}
+                onChange={(e) => setEmpForm({ ...empForm, monthly_target: e.target.value })}
+              />
+              <p className="text-[11px] font-bold text-slate-400 mt-1">
+                اتركه فارغاً لاستخدام الافتراضي (50,000 ج.م)
+              </p>
             </div>
 
             <div>
@@ -2674,11 +2722,11 @@ export function Employees() {
                         </tr>
                       ) : (
                         displayedTransactions.map((tx) => {
-                          const canDeleteTx = tx.type === 'advance' ? canCreateAdvance : canExecutePayroll;
+                          const canDeleteTx = tx.type === 'advance' ? canDeleteAdvance : canExecutePayroll;
                           const txDateStr = String(tx.transaction_date || tx.date || '').slice(0, 10);
                           const isSameDayAdvance = tx.type === 'advance' && txDateStr === todayCairoDate;
                           const canEditTx = tx.type === 'advance'
-                            ? Boolean(isAdmin || (canCreateAdvance && isSameDayAdvance))
+                            ? Boolean(isAdmin || (canEditAdvance && isSameDayAdvance))
                             : Boolean(isAdmin);
                           const typeBadge =
                             tx.type === 'advance'
@@ -2807,7 +2855,7 @@ export function Employees() {
                           )}
                           {canDisplaySalaryDetails && (
                             <td className="py-2.5 px-3 text-slate-900 font-black">
-                              {row.remaining_salary != null ? formatCurrency(row.remaining_salary) : '••••••'}
+                              {row.remaining_salary != null ? <MaskedBalance value={row.remaining_salary} category="payroll" format={formatCurrency} suffix="" /> : '••••••'}
                             </td>
                           )}
                         </tr>
@@ -3210,7 +3258,7 @@ export function Employees() {
                 <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200 flex justify-between items-center text-xs font-black text-emerald-900">
                   <span>المتبقي المحسوب بعد التعديل:</span>
                   <span className={`text-sm font-black ${livePayslipPreview.remaining_balance < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
-                    {formatCurrency(livePayslipPreview.remaining_balance)}
+                    <MaskedBalance value={livePayslipPreview.remaining_balance} category="payroll" format={formatCurrency} suffix="" />
                   </span>
                 </div>
               </div>
@@ -3305,7 +3353,7 @@ export function Employees() {
                 <div className="flex justify-between pt-3 text-sm font-black text-slate-900 border-t-2 border-slate-900">
                   <span>{livePayslipPreview.remaining_balance < 0 ? 'سوالف متبقية على الموظف:' : 'صافي المستحق للصرف:'}</span>
                   <span className={livePayslipPreview.remaining_balance < 0 ? 'text-rose-700' : 'text-emerald-700'}>
-                    {formatCurrency(livePayslipPreview.remaining_balance)}
+                    <MaskedBalance value={livePayslipPreview.remaining_balance} category="payroll" format={formatCurrency} suffix="" />
                   </span>
                 </div>
               </div>
@@ -3329,10 +3377,10 @@ export function Employees() {
                   </div>
                   <div className="max-h-40 overflow-y-auto divide-y divide-slate-200/70 bg-white rounded-xl border border-slate-200">
                     {items.map((item) => {
-                      const canDel = item.type === 'advance' ? canCreateAdvance : canExecutePayroll;
+                      const canDel = item.type === 'advance' ? canDeleteAdvance : canExecutePayroll;
                       const itemDateStr = String(item.date || item.transaction_date || '').slice(0, 10);
                       const canEditItem = item.type === 'advance'
-                        ? Boolean(isAdmin || (canCreateAdvance && itemDateStr === todayCairoDate))
+                        ? Boolean(isAdmin || (canEditAdvance && itemDateStr === todayCairoDate))
                         : Boolean(isAdmin);
                       return (
                         <div key={`${item.type}_${item.id}`} className="flex items-center justify-between gap-2 px-3 py-2">

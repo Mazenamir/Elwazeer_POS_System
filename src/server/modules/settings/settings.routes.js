@@ -26,8 +26,8 @@ router.post('/reset-branches', requireAdmin, controller.resetBranches);
 
 // Audit & System Error Logs endpoints
 router.get('/audit-logs', requireAdmin, controller.getAuditLogs);
-router.get('/error-logs', requireAdmin, controller.getErrorLogs);
-router.get('/error-logs/download', requireAdmin, controller.downloadErrorLogs);
+router.get('/error-logs', requirePermission('settings.error_logs.view'), controller.getErrorLogs);
+router.get('/error-logs/download', requirePermission('settings.error_logs.view'), controller.downloadErrorLogs);
 router.delete('/error-logs', requireAdmin, controller.clearErrorLogs);
 
 module.exports = router;

@@ -148,6 +148,8 @@ function ensureSqliteCoreColumns(sqlite) {
   ensureSqliteColumn(sqlite, 'stock_transfers', 'created_by_name', 'TEXT');
   ensureSqliteColumn(sqlite, 'stock_transfers', 'notes', 'TEXT');
   ensureSqliteColumn(sqlite, 'stock_transfers', 'priority', "TEXT DEFAULT 'normal'");
+  ensureSqliteColumn(sqlite, 'stock_transfers', 'inventory_type', "TEXT DEFAULT 'sales'");
+  ensureSqliteColumn(sqlite, 'stock_transfers', 'rental_inventory_id', 'INTEGER');
   ensureSqliteColumn(sqlite, 'expenses', 'payment_method', "TEXT DEFAULT 'cash'");
   ensureSqliteColumn(sqlite, 'expenses', 'created_by', 'INTEGER');
   ensureSqliteColumn(sqlite, 'expenses', 'updated_by', 'INTEGER');
@@ -167,6 +169,7 @@ function ensureSqliteCoreColumns(sqlite) {
       CREATE INDEX IF NOT EXISTS idx_inventory_sizes_barcode ON inventory_sizes(barcode);
       CREATE INDEX IF NOT EXISTS idx_inventory_sizes_inv_branch ON inventory_sizes(inventory_id, branch_id);
       CREATE INDEX IF NOT EXISTS idx_inventory_branches_branch_inv ON inventory_branches(branch_id, inventory_id);
+      CREATE INDEX IF NOT EXISTS idx_stock_transfers_rental_inv ON stock_transfers(rental_inventory_id) WHERE rental_inventory_id IS NOT NULL;
     `);
   } catch {}
 }

@@ -120,6 +120,20 @@ function createHttpError(message, statusCode = 400) {
   return err;
 }
 
+function canViewCostPrice(user) {
+  if (!user) return true;
+  if (user.role === 'admin') return true;
+  return hasPermission(user, 'inventory.products.view_cost');
+}
+
+function stripCostPriceFromItem(item) {
+  if (!item || typeof item !== 'object') return item;
+  if (Object.prototype.hasOwnProperty.call(item, 'cost_price')) {
+    return { ...item, cost_price: null };
+  }
+  return item;
+}
+
 async function resolveExistingUserId(tx, candidateUserId) {
   const uid = Number(candidateUserId);
   if (!Number.isInteger(uid) || uid <= 0) return null;
@@ -786,6 +800,7 @@ async function listInventory(req, user) {
   }
   const isInventoryAdmin = hasInventoryAdminAccess(user);
   const canViewAllBranches = hasInventoryAllBranchesAccess(user);
+  const showCostPrice = canViewCostPrice(user);
   const pagination = parsePagination(req, 60, 10000, true);
   const exactBarcodeMode = req.query.exact_barcode === 'true' && Boolean(req.query.barcode);
 
@@ -923,7 +938,8 @@ async function listInventory(req, user) {
         `).all(...fullParams, pagination.limit, pagination.offset);
 
         const rowsWithSizes = hydrateSqliteInventoryRows(db.sqlite, rows, bId);
-        return paginatedPayload(rowsWithSizes, total, pagination);
+        const safeRows = showCostPrice ? rowsWithSizes : rowsWithSizes.map(stripCostPriceFromItem);
+        return paginatedPayload(safeRows, total, pagination);
       }
 
       const rows = db.sqlite.prepare(`
@@ -935,7 +951,8 @@ async function listInventory(req, user) {
       `).all(...fullParams);
 
       const rowsWithSizes = hydrateSqliteInventoryRows(db.sqlite, rows, bId);
-      return paginatedPayload(rowsWithSizes, total, { page: 1, limit: total, total });
+      const safeRows = showCostPrice ? rowsWithSizes : rowsWithSizes.map(stripCostPriceFromItem);
+      return paginatedPayload(safeRows, total, { page: 1, limit: total, total });
     };
 
     if (req.query.barcode) {
@@ -970,7 +987,9 @@ async function listInventory(req, user) {
 
   let columns = 'i.id, i.name, i.category, i.size_cut, i.color, i.barcode, i.min_stock_level, i.price, i.image_url, i.gender';
   if (isInventoryAdmin) {
-    columns += ', i.preferred_supplier_id, i.wholesale_price, i.semi_wholesale_price, i.cost_price, s.name as supplier_name';
+    columns += showCostPrice
+      ? ', i.preferred_supplier_id, i.wholesale_price, i.semi_wholesale_price, i.cost_price, s.name as supplier_name'
+      : ', i.preferred_supplier_id, i.wholesale_price, i.semi_wholesale_price, NULL::numeric as cost_price, s.name as supplier_name';
   }
 
   const reqBranchId = req.query.branch_id && req.query.branch_id !== 'all' ? parseInt(req.query.branch_id, 10) : null;
@@ -2059,7 +2078,8 @@ async function getInventoryById(id, requestedBranchId, user) {
     const branchStockLevel = Number(branchRow?.branch_stock_level || 0);
     const sizesSum = sizes.reduce((sum, sz) => sum + Number(sz.stock_level || 0), 0);
     const effectiveBranchStock = (branchStockLevel === 0 && sizesSum > 0) ? sizesSum : branchStockLevel;
-    return { ...row, branch_stock_level: effectiveBranchStock, sizes };
+    const result = { ...row, branch_stock_level: effectiveBranchStock, sizes };
+    return canViewCostPrice(user) ? result : stripCostPriceFromItem(result);
   }
 
   const { rows } = await db.query(`
@@ -2094,7 +2114,7 @@ async function getInventoryById(id, requestedBranchId, user) {
   if (Number(item.branch_stock_level || 0) === 0 && pgSizesSum > 0) {
     item.branch_stock_level = pgSizesSum;
   }
-  return item;
+  return canViewCostPrice(user) ? item : stripCostPriceFromItem(item);
 }
 
 async function deleteProduct(id, user) {
@@ -2175,25 +2195,97 @@ async function duplicateProduct(id, body = {}, user) {
   return created;
 }
 
+async function adjustRentalInventoryStock(tx, { rentalInventoryId, branchId, quantityDelta }) {
+  const delta = Number(quantityDelta || 0);
+  const rId = Number(rentalInventoryId);
+  const bId = Number(branchId);
+  if (!Number.isInteger(rId) || rId <= 0 || !Number.isInteger(bId) || bId <= 0 || delta === 0) return;
+
+  if (delta < 0) {
+    await tx.query(
+      `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+       VALUES ($1, $2, 0)
+       ON CONFLICT (rental_inventory_id, branch_id)
+       DO UPDATE SET stock_level = GREATEST(0, COALESCE(rental_inventory_branches.stock_level, 0) + $3)`,
+      [rId, bId, delta]
+    );
+  } else {
+    await tx.query(
+      `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (rental_inventory_id, branch_id)
+       DO UPDATE SET stock_level = COALESCE(rental_inventory_branches.stock_level, 0) + $3`,
+      [rId, bId, delta]
+    );
+  }
+
+  if (config.IS_BRANCH_MODE) {
+    try {
+      await tx.query(
+        `UPDATE rental_inventory
+         SET stock_level = COALESCE((SELECT SUM(stock_level) FROM rental_inventory_branches WHERE rental_inventory_id = $1), 0)
+         WHERE id = $1`,
+        [rId]
+      );
+    } catch {}
+  }
+}
+
+async function getRentalInventoryMeta(tx, rentalInventoryId) {
+  const rId = Number(rentalInventoryId);
+  if (!Number.isInteger(rId) || rId <= 0) return null;
+  const res = await tx.query(
+    'SELECT id, name, barcode, size_cut, color, category FROM rental_inventory WHERE id = $1 AND is_deleted = FALSE LIMIT 1',
+    [rId]
+  );
+  return res.rows[0] || null;
+}
+
 async function transferStock(body, user) {
-  let { inventory_id, from_branch_id, to_branch_id, from_branch, to_branch, quantity, is_request, sizes, direct_transfer, notes, priority } = body || {};
+  let {
+    inventory_id,
+    rental_inventory_id,
+    inventory_type,
+    from_branch_id,
+    to_branch_id,
+    from_branch,
+    to_branch,
+    quantity,
+    is_request,
+    sizes,
+    direct_transfer,
+    notes,
+    priority,
+  } = body || {};
   if (!from_branch_id && from_branch) from_branch_id = from_branch;
   if (!to_branch_id && to_branch) to_branch_id = to_branch;
 
-  inventory_id = Number(inventory_id);
+  const isRental = String(inventory_type || '').toLowerCase().trim() === 'rental'
+    || (Boolean(rental_inventory_id) && !inventory_id);
+  const transferInventoryType = isRental ? 'rental' : 'sales';
+  const targetInventoryId = isRental ? null : Number(inventory_id);
+  const targetRentalInventoryId = isRental ? Number(rental_inventory_id || inventory_id) : null;
+  inventory_id = isRental ? targetRentalInventoryId : targetInventoryId;
   from_branch_id = Number(from_branch_id);
   to_branch_id = Number(to_branch_id);
 
   if (user) {
     const hasAdmin = user.role === 'admin' || hasInventoryAdminAccess(user);
     const hasAllBranches = hasAdmin || hasInventoryAllBranchesAccess(user);
+    const hasRentalTransferPerm = hasAdmin || hasPermission(user, 'rental_inventory.items.transfer');
     const hasRequestPerm = hasAdmin || hasPermission(user, 'inventory.transfers.request');
-    const canDirectTransfer = hasAdmin || hasPermission(user, 'inventory.transfers.approve');
+    const hasDirectPerm = hasAdmin
+      || hasPermission(user, 'inventory.transfers.direct')
+      || hasPermission(user, 'inventory.transfers.approve');
 
-    if (!hasRequestPerm && !is_request) {
+    if (isRental && !hasAdmin && !hasRentalTransferPerm && !hasRequestPerm) {
+      throw createHttpError('غير مصرح لك بتحويل مخزون التأجير', 403);
+    }
+
+    if (!is_request && !(isRental && hasRentalTransferPerm) && !hasRequestPerm && !hasDirectPerm) {
       throw createHttpError('غير مصرح لك بتنفيذ تحويل مخزون؛ يمكنك فقط إرسال طلب بضاعة لفرعك', 403);
     }
-    if (!is_request && direct_transfer !== false && !canDirectTransfer) {
+    if (!is_request && direct_transfer !== false && !hasDirectPerm) {
       throw createHttpError('غير مصرح لك بالتحويل المباشر الفوري؛ يمكنك إرسال شحنة بانتظار استلام الفرع', 403);
     }
 
@@ -2215,7 +2307,7 @@ async function transferStock(body, user) {
   }
 
   const transferQty = parsePositiveInt(quantity, 'quantity');
-  const normalizedSizes = Array.isArray(sizes)
+  const normalizedSizes = !isRental && Array.isArray(sizes)
     ? sizes
         .map((s) => ({
           id: s?.id ? Number(s.id) : null,
@@ -2229,22 +2321,49 @@ async function transferStock(body, user) {
     : [];
   const sizesDataJson = normalizedSizes.length > 0 ? JSON.stringify(normalizedSizes) : null;
 
-  if (is_request) {
-    const sourceStock = await db.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2', [inventory_id, from_branch_id]);
-    let available = sourceStock.rows.length ? Number(sourceStock.rows[0].stock_level) : 0;
+  let rentalMeta = null;
+  if (isRental) {
+    rentalMeta = await getRentalInventoryMeta(db, targetRentalInventoryId);
+    if (!rentalMeta) {
+      throw createHttpError('صنف التأجير غير موجود أو تم حذفه', 404);
+    }
+  }
 
-    if (normalizedSizes.length > 0) {
-      let allMatchedSizesTotal = 0;
-      for (const s of normalizedSizes) {
-        const matchedRows = await findSourceSizeRows(db, inventory_id, from_branch_id, s);
-        const availSz = matchedRows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
-        if (s.quantity > availSz) {
-          throw createHttpError(`عفواً، الكمية المطلوبة للمقاس "${s.size_name}" غير متوفرة في الفرع المصدر (المتاح: ${availSz} قطعة)`, 400);
-        }
-        allMatchedSizesTotal += availSz;
+  if (is_request) {
+    let available = 0;
+    let bookedWarning = null;
+    if (isRental) {
+      const sourceStock = await db.query(
+        'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2',
+        [targetRentalInventoryId, from_branch_id]
+      );
+      available = sourceStock.rows.length ? Number(sourceStock.rows[0].stock_level) : 0;
+      const bookedRes = await db.query(
+        `SELECT COUNT(*)::int AS booked_count FROM rentals
+         WHERE rental_inventory_id = $1 AND branch_id = $2 AND status = 'booked'`,
+        [targetRentalInventoryId, from_branch_id]
+      );
+      const bookedCount = Number(bookedRes.rows[0]?.booked_count || 0);
+      if (bookedCount > 0 && (available - transferQty) < bookedCount) {
+        bookedWarning = `تنبيه: يوجد ${bookedCount} حجز قادم لهذا الصنف في الفرع المصدر`;
       }
-      if (available < transferQty && allMatchedSizesTotal >= transferQty) {
-        available = allMatchedSizesTotal;
+    } else {
+      const sourceStock = await db.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2', [targetInventoryId, from_branch_id]);
+      available = sourceStock.rows.length ? Number(sourceStock.rows[0].stock_level) : 0;
+
+      if (normalizedSizes.length > 0) {
+        let allMatchedSizesTotal = 0;
+        for (const s of normalizedSizes) {
+          const matchedRows = await findSourceSizeRows(db, targetInventoryId, from_branch_id, s);
+          const availSz = matchedRows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
+          if (s.quantity > availSz) {
+            throw createHttpError(`عفواً، الكمية المطلوبة للمقاس "${s.size_name}" غير متوفرة في الفرع المصدر (المتاح: ${availSz} قطعة)`, 400);
+          }
+          allMatchedSizesTotal += availSz;
+        }
+        if (available < transferQty && allMatchedSizesTotal >= transferQty) {
+          available = allMatchedSizesTotal;
+        }
       }
     }
 
@@ -2258,8 +2377,10 @@ async function transferStock(body, user) {
     const reqNotes = notes && String(notes).trim() ? String(notes).trim() : null;
     const reqUuid = crypto.randomUUID();
     const reqRes = await db.query(
-      'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP) RETURNING id',
-      [inventory_id, from_branch_id, to_branch_id, transferQty, 'requested', sizesDataJson, creatorId, creatorName, reqNotes, reqPriority, reqUuid]
+      `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
+       RETURNING id`,
+      [targetInventoryId, transferInventoryType, targetRentalInventoryId, from_branch_id, to_branch_id, transferQty, 'requested', sizesDataJson, creatorId, creatorName, reqNotes, reqPriority, reqUuid]
     );
     const reqId = reqRes.rows?.[0]?.id || reqRes.lastInsertRowid || null;
     if (config.IS_BRANCH_MODE) {
@@ -2267,7 +2388,17 @@ async function transferStock(body, user) {
         await queueSyncOperation(db, null, 'stock_transfer', 'request', reqId, to_branch_id, {
           id: reqId,
           offline_uuid: reqUuid,
-          inventory_id,
+          inventory_type: transferInventoryType,
+          inventory_id: targetInventoryId,
+          rental_inventory_id: targetRentalInventoryId,
+          ...(isRental && rentalMeta ? {
+            barcode: rentalMeta.barcode || null,
+            inventory_name: rentalMeta.name || null,
+            rental_inventory_barcode: rentalMeta.barcode || null,
+            rental_inventory_name: rentalMeta.name || null,
+            size_cut: rentalMeta.size_cut || null,
+            color: rentalMeta.color || null,
+          } : {}),
           from_branch_id,
           to_branch_id,
           quantity: transferQty,
@@ -2284,98 +2415,160 @@ async function transferStock(body, user) {
     } else {
       touchSyncActivity();
     }
-    return { success: true, id: reqId, offline_uuid: reqUuid, message: 'تم إرسال طلب بضاعة للفرع الآخر بنجاح' };
+    return {
+      success: true,
+      id: reqId,
+      offline_uuid: reqUuid,
+      inventory_type: transferInventoryType,
+      ...(bookedWarning ? { warning: bookedWarning } : {}),
+      message: 'تم إرسال طلب بضاعة للفرع الآخر بنجاح',
+    };
   }
 
   const isDirect = direct_transfer !== false;
   const transferUuid = crypto.randomUUID();
+  let bookedWarning = null;
 
   await db.transaction(async (tx) => {
-    let matchedSourceSizes = [];
-    if (normalizedSizes.length > 0) {
-      for (const s of normalizedSizes) {
-        const matchedRows = await findSourceSizeRows(tx, inventory_id, from_branch_id, s);
-        const availSize = matchedRows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
-        if (s.quantity > availSize) {
-          throw createHttpError(`عفواً، الكمية المطلوبة للمقاس "${s.size_name}" غير متوفرة في الفرع المصدر (المتاح: ${availSize} قطعة)`, 400);
-        }
-        matchedSourceSizes.push({ spec: s, rows: matchedRows });
-      }
-    }
-
-    const stockCheck = await tx.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE', [inventory_id, from_branch_id]);
-    let sourceBranchStock = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
-
-    if (sourceBranchStock < transferQty && normalizedSizes.length > 0) {
-      const reconciled = await syncBranchStockFromSizesIfPresent(tx, inventory_id, from_branch_id);
-      if (reconciled !== null) {
-        sourceBranchStock = reconciled;
-      }
-    }
-
-    if (sourceBranchStock < transferQty) {
-      throw createHttpError('عفواً، المخزون في الفرع المصدر غير كافٍ لإتمام عملية التحويل', 400);
-    }
-
-    if (normalizedSizes.length > 0) {
-      for (const { spec, rows } of matchedSourceSizes) {
-        let remainingToDeduct = spec.quantity;
-        for (const row of rows) {
-          if (remainingToDeduct <= 0) break;
-          const take = Math.min(Number(row.stock_level || 0), remainingToDeduct);
-          if (take > 0) {
-            await tx.query(
-              'UPDATE inventory_sizes SET stock_level = GREATEST(0, stock_level - $1), updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-              [take, row.id]
-            );
-            remainingToDeduct -= take;
-          }
-        }
-      }
-    }
-    await adjustInventoryStock(tx, {
-      inventoryId: inventory_id,
-      branchId: from_branch_id,
-      quantityDelta: -transferQty,
-      skipSizeUpdate: normalizedSizes.length > 0,
-    });
-
     const senderId = await resolveExistingUserId(tx, user?.id);
     const senderName = user?.full_name || user?.name || user?.username || null;
     let transferRecordId = null;
 
-    if (isDirect) {
+    if (isRental) {
+      const stockCheck = await tx.query(
+        'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2 FOR UPDATE',
+        [targetRentalInventoryId, from_branch_id]
+      );
+      const sourceBranchStock = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
+      if (sourceBranchStock < transferQty) {
+        throw createHttpError(`عفواً، المخزون في الفرع المصدر غير كافٍ لإتمام عملية التحويل. المتاح حالياً: ${sourceBranchStock} قطعة`, 400);
+      }
+
+      const bookedRes = await tx.query(
+        `SELECT COUNT(*)::int AS booked_count FROM rentals
+         WHERE rental_inventory_id = $1 AND branch_id = $2 AND status = 'booked'`,
+        [targetRentalInventoryId, from_branch_id]
+      );
+      const bookedCount = Number(bookedRes.rows[0]?.booked_count || 0);
+      if (bookedCount > 0 && (sourceBranchStock - transferQty) < bookedCount) {
+        bookedWarning = `تنبيه: يوجد ${bookedCount} حجز قادم لهذا الصنف في الفرع المصدر`;
+      }
+
+      await adjustRentalInventoryStock(tx, {
+        rentalInventoryId: targetRentalInventoryId,
+        branchId: from_branch_id,
+        quantityDelta: -transferQty,
+      });
+
+      if (isDirect) {
+        await adjustRentalInventoryStock(tx, {
+          rentalInventoryId: targetRentalInventoryId,
+          branchId: to_branch_id,
+          quantityDelta: transferQty,
+        });
+        const stRes = await tx.query(
+          `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP)
+           RETURNING id`,
+          [null, 'rental', targetRentalInventoryId, from_branch_id, to_branch_id, transferQty, 'completed', null, senderId, senderName, senderId, senderName, senderId, senderName, transferUuid]
+        );
+        transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
+      } else {
+        const stRes = await tx.query(
+          `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, offline_uuid, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
+           RETURNING id`,
+          [null, 'rental', targetRentalInventoryId, from_branch_id, to_branch_id, transferQty, 'pending', null, senderId, senderName, senderId, senderName, transferUuid]
+        );
+        transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
+      }
+    } else {
+      let matchedSourceSizes = [];
       if (normalizedSizes.length > 0) {
         for (const s of normalizedSizes) {
-          await upsertDestinationSizeStock(tx, {
-            inventoryId: inventory_id,
-            branchId: to_branch_id,
-            sizeName: s.size_name,
-            colorName: s.color_name,
-            barcode: s.barcode,
-            sizeId: s.size_id,
-            quantity: s.quantity,
-          });
+          const matchedRows = await findSourceSizeRows(tx, targetInventoryId, from_branch_id, s);
+          const availSize = matchedRows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
+          if (s.quantity > availSize) {
+            throw createHttpError(`عفواً، الكمية المطلوبة للمقاس "${s.size_name}" غير متوفرة في الفرع المصدر (المتاح: ${availSize} قطعة)`, 400);
+          }
+          matchedSourceSizes.push({ spec: s, rows: matchedRows });
+        }
+      }
+
+      const stockCheck = await tx.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE', [targetInventoryId, from_branch_id]);
+      let sourceBranchStock = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
+
+      if (sourceBranchStock < transferQty && normalizedSizes.length > 0) {
+        const reconciled = await syncBranchStockFromSizesIfPresent(tx, targetInventoryId, from_branch_id);
+        if (reconciled !== null) {
+          sourceBranchStock = reconciled;
+        }
+      }
+
+      if (sourceBranchStock < transferQty) {
+        throw createHttpError('عفواً، المخزون في الفرع المصدر غير كافٍ لإتمام عملية التحويل', 400);
+      }
+
+      if (normalizedSizes.length > 0) {
+        for (const { spec, rows } of matchedSourceSizes) {
+          let remainingToDeduct = spec.quantity;
+          for (const row of rows) {
+            if (remainingToDeduct <= 0) break;
+            const take = Math.min(Number(row.stock_level || 0), remainingToDeduct);
+            if (take > 0) {
+              await tx.query(
+                'UPDATE inventory_sizes SET stock_level = GREATEST(0, stock_level - $1), updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+                [take, row.id]
+              );
+              remainingToDeduct -= take;
+            }
+          }
         }
       }
       await adjustInventoryStock(tx, {
-        inventoryId: inventory_id,
-        branchId: to_branch_id,
-        quantityDelta: transferQty,
+        inventoryId: targetInventoryId,
+        branchId: from_branch_id,
+        quantityDelta: -transferQty,
         skipSizeUpdate: normalizedSizes.length > 0,
       });
 
-      const stRes = await tx.query(
-        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP) RETURNING id',
-        [inventory_id, from_branch_id, to_branch_id, transferQty, 'completed', sizesDataJson, senderId, senderName, senderId, senderName, senderId, senderName, transferUuid]
-      );
-      transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
-    } else {
-      const stRes = await tx.query(
-        'INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, offline_uuid, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP) RETURNING id',
-        [inventory_id, from_branch_id, to_branch_id, transferQty, 'pending', sizesDataJson, senderId, senderName, senderId, senderName, transferUuid]
-      );
-      transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
+      if (isDirect) {
+        if (normalizedSizes.length > 0) {
+          for (const s of normalizedSizes) {
+            await upsertDestinationSizeStock(tx, {
+              inventoryId: targetInventoryId,
+              branchId: to_branch_id,
+              sizeName: s.size_name,
+              colorName: s.color_name,
+              barcode: s.barcode,
+              sizeId: s.size_id,
+              quantity: s.quantity,
+            });
+          }
+        }
+        await adjustInventoryStock(tx, {
+          inventoryId: targetInventoryId,
+          branchId: to_branch_id,
+          quantityDelta: transferQty,
+          skipSizeUpdate: normalizedSizes.length > 0,
+        });
+
+        const stRes = await tx.query(
+          `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP)
+           RETURNING id`,
+          [targetInventoryId, 'sales', null, from_branch_id, to_branch_id, transferQty, 'completed', sizesDataJson, senderId, senderName, senderId, senderName, senderId, senderName, transferUuid]
+        );
+        transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
+      } else {
+        const stRes = await tx.query(
+          `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, offline_uuid, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
+           RETURNING id`,
+          [targetInventoryId, 'sales', null, from_branch_id, to_branch_id, transferQty, 'pending', sizesDataJson, senderId, senderName, senderId, senderName, transferUuid]
+        );
+        transferRecordId = stRes.rows?.[0]?.id || stRes.lastInsertRowid || null;
+      }
     }
 
     if (config.IS_BRANCH_MODE) {
@@ -2383,7 +2576,17 @@ async function transferStock(body, user) {
         await queueSyncOperation(tx, null, 'stock_transfer', 'transfer', transferRecordId, from_branch_id, {
           id: transferRecordId,
           offline_uuid: transferUuid,
-          inventory_id,
+          inventory_type: transferInventoryType,
+          inventory_id: targetInventoryId,
+          rental_inventory_id: targetRentalInventoryId,
+          ...(isRental && rentalMeta ? {
+            barcode: rentalMeta.barcode || null,
+            inventory_name: rentalMeta.name || null,
+            rental_inventory_barcode: rentalMeta.barcode || null,
+            rental_inventory_name: rentalMeta.name || null,
+            size_cut: rentalMeta.size_cut || null,
+            color: rentalMeta.color || null,
+          } : {}),
           from_branch_id,
           to_branch_id,
           quantity: transferQty,
@@ -2407,11 +2610,13 @@ async function transferStock(body, user) {
     touchSyncActivity();
   }
   invalidateInventoryMetadata();
-  return { 
-    success: true, 
-    message: isDirect 
-      ? 'تم تحويل كمية المخزون للفرع الآخر بنجاح' 
-      : 'تم إرسال البضاعة وهي الآن في انتظار تأكيد استلام الفرع الوجهة' 
+  return {
+    success: true,
+    inventory_type: transferInventoryType,
+    ...(bookedWarning ? { warning: bookedWarning } : {}),
+    message: isDirect
+      ? 'تم تحويل كمية المخزون للفرع الآخر بنجاح'
+      : 'تم إرسال البضاعة وهي الآن في انتظار تأكيد استلام الفرع الوجهة',
   };
 }
 
@@ -2426,12 +2631,21 @@ async function listTransferRequests(user, branchIdParam) {
   }
 
   let query = `
-    SELECT st.*, i.name as inventory_name, i.barcode as inventory_barcode,
-           i.category, i.color, i.size_cut, i.image_url,
+    SELECT st.*,
+           COALESCE(st.inventory_type, CASE WHEN st.rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) as inventory_type,
+           COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as inventory_name,
+           COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as product_name,
+           COALESCE(ri.barcode, i.barcode) as inventory_barcode,
+           COALESCE(ri.barcode, i.barcode) as barcode,
+           COALESCE(ri.category, i.category) as category,
+           COALESCE(ri.color, i.color) as color,
+           COALESCE(ri.size_cut, i.size_cut) as size_cut,
+           COALESCE(ri.image_url, i.image_url) as image_url,
            b_to.name as to_branch_name, b_from.name as from_branch_name,
            COALESCE(u_creator.full_name, e_creator.name, st.created_by_name, u_creator.username, 'غير محدد') as created_by_name
     FROM stock_transfers st
-    JOIN inventory i ON st.inventory_id = i.id
+    LEFT JOIN inventory i ON st.inventory_id = i.id
+    LEFT JOIN rental_inventory ri ON st.rental_inventory_id = ri.id
     JOIN branches b_to ON st.to_branch_id = b_to.id
     JOIN branches b_from ON st.from_branch_id = b_from.id
     LEFT JOIN users u_creator ON st.created_by = u_creator.id
@@ -2466,64 +2680,85 @@ async function approveTransfer(transferId, user) {
       throw createHttpError('غير مصرح لك بالموافقة على طلب التحويل من هذا الفرع', 403);
     }
     const transferQty = transfer.quantity;
+    const isRental = String(transfer.inventory_type || '').toLowerCase() === 'rental'
+      || (Boolean(transfer.rental_inventory_id) && !transfer.inventory_id);
+    const transferInventoryType = isRental ? 'rental' : 'sales';
+    let rentalMeta = null;
 
-    let parsedSizes = null;
-    if (transfer.sizes_data) {
-      try {
-        parsedSizes = typeof transfer.sizes_data === 'string' ? JSON.parse(transfer.sizes_data) : transfer.sizes_data;
-      } catch (err) {
-        console.warn('Failed to parse sizes_data in approveTransfer:', err.message);
+    if (isRental) {
+      rentalMeta = await getRentalInventoryMeta(tx, transfer.rental_inventory_id);
+      const stockCheck = await tx.query(
+        'SELECT stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1 AND branch_id = $2 FOR UPDATE',
+        [transfer.rental_inventory_id, transfer.from_branch_id]
+      );
+      const availBranch = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
+      if (availBranch < transferQty) {
+        throw createHttpError(`المخزون في فرعك غير كافٍ للموافقة على هذا الطلب (المتاح: ${availBranch} قطعة)`, 400);
       }
-    }
-    const normalizedSizes = Array.isArray(parsedSizes)
-      ? parsedSizes.filter((s) => Number(s?.quantity || 0) > 0 && (s?.size_name || s?.size))
-      : [];
-
-    const matchedSourceSizes = [];
-    if (normalizedSizes.length > 0) {
-      for (const s of normalizedSizes) {
-        const sqty = Number(s.quantity || 0);
-        const rows = await findSourceSizeRows(tx, transfer.inventory_id, transfer.from_branch_id, s);
-        const availSz = rows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
-        if (sqty > availSz) {
-          throw createHttpError(`المخزون غير كافٍ للمقاس "${s.size_name || s.size}" في الفرع المصدر (المتاح: ${availSz} قطعة)`, 400);
+      await adjustRentalInventoryStock(tx, {
+        rentalInventoryId: transfer.rental_inventory_id,
+        branchId: transfer.from_branch_id,
+        quantityDelta: -transferQty,
+      });
+    } else {
+      let parsedSizes = null;
+      if (transfer.sizes_data) {
+        try {
+          parsedSizes = typeof transfer.sizes_data === 'string' ? JSON.parse(transfer.sizes_data) : transfer.sizes_data;
+        } catch (err) {
+          console.warn('Failed to parse sizes_data in approveTransfer:', err.message);
         }
-        matchedSourceSizes.push({ sqty, rows });
       }
-    }
+      const normalizedSizes = Array.isArray(parsedSizes)
+        ? parsedSizes.filter((s) => Number(s?.quantity || 0) > 0 && (s?.size_name || s?.size))
+        : [];
 
-    const stockCheck = await tx.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE', [transfer.inventory_id, transfer.from_branch_id]);
-    let availBranch = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
-    if (availBranch < transferQty && normalizedSizes.length > 0) {
-      const reconciled = await syncBranchStockFromSizesIfPresent(tx, transfer.inventory_id, transfer.from_branch_id);
-      if (reconciled !== null) availBranch = reconciled;
-    }
-    if (availBranch < transferQty) {
-      throw createHttpError('المخزون في فرعك غير كافٍ للموافقة على هذا الطلب', 400);
-    }
+      const matchedSourceSizes = [];
+      if (normalizedSizes.length > 0) {
+        for (const s of normalizedSizes) {
+          const sqty = Number(s.quantity || 0);
+          const rows = await findSourceSizeRows(tx, transfer.inventory_id, transfer.from_branch_id, s);
+          const availSz = rows.reduce((sum, r) => sum + Number(r.stock_level || 0), 0);
+          if (sqty > availSz) {
+            throw createHttpError(`المخزون غير كافٍ للمقاس "${s.size_name || s.size}" في الفرع المصدر (المتاح: ${availSz} قطعة)`, 400);
+          }
+          matchedSourceSizes.push({ sqty, rows });
+        }
+      }
 
-    if (normalizedSizes.length > 0) {
-      for (const { sqty, rows } of matchedSourceSizes) {
-        let remainingToDeduct = sqty;
-        for (const row of rows) {
-          if (remainingToDeduct <= 0) break;
-          const take = Math.min(Number(row.stock_level || 0), remainingToDeduct);
-          if (take > 0) {
-            await tx.query(
-              'UPDATE inventory_sizes SET stock_level = GREATEST(0, stock_level - $1), updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-              [take, row.id]
-            );
-            remainingToDeduct -= take;
+      const stockCheck = await tx.query('SELECT stock_level FROM inventory_branches WHERE inventory_id = $1 AND branch_id = $2 FOR UPDATE', [transfer.inventory_id, transfer.from_branch_id]);
+      let availBranch = stockCheck.rows.length ? Number(stockCheck.rows[0].stock_level) : 0;
+      if (availBranch < transferQty && normalizedSizes.length > 0) {
+        const reconciled = await syncBranchStockFromSizesIfPresent(tx, transfer.inventory_id, transfer.from_branch_id);
+        if (reconciled !== null) availBranch = reconciled;
+      }
+      if (availBranch < transferQty) {
+        throw createHttpError('المخزون في فرعك غير كافٍ للموافقة على هذا الطلب', 400);
+      }
+
+      if (normalizedSizes.length > 0) {
+        for (const { sqty, rows } of matchedSourceSizes) {
+          let remainingToDeduct = sqty;
+          for (const row of rows) {
+            if (remainingToDeduct <= 0) break;
+            const take = Math.min(Number(row.stock_level || 0), remainingToDeduct);
+            if (take > 0) {
+              await tx.query(
+                'UPDATE inventory_sizes SET stock_level = GREATEST(0, stock_level - $1), updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+                [take, row.id]
+              );
+              remainingToDeduct -= take;
+            }
           }
         }
       }
+      await adjustInventoryStock(tx, {
+        inventoryId: transfer.inventory_id,
+        branchId: transfer.from_branch_id,
+        quantityDelta: -transferQty,
+        skipSizeUpdate: normalizedSizes.length > 0,
+      });
     }
-    await adjustInventoryStock(tx, {
-      inventoryId: transfer.inventory_id,
-      branchId: transfer.from_branch_id,
-      quantityDelta: -transferQty,
-      skipSizeUpdate: normalizedSizes.length > 0,
-    });
 
     const senderId = await resolveExistingUserId(tx, user?.id);
     const senderName = user?.full_name || user?.name || user?.username || null;
@@ -2533,7 +2768,17 @@ async function approveTransfer(transferId, user) {
         await queueSyncOperation(tx, null, 'stock_transfer', 'approve', transfer.id, transfer.from_branch_id, {
           id: transfer.id,
           offline_uuid: transfer.offline_uuid || null,
-          inventory_id: transfer.inventory_id,
+          inventory_type: transferInventoryType,
+          inventory_id: isRental ? null : transfer.inventory_id,
+          rental_inventory_id: isRental ? transfer.rental_inventory_id : null,
+          ...(isRental && rentalMeta ? {
+            barcode: rentalMeta.barcode || null,
+            inventory_name: rentalMeta.name || null,
+            rental_inventory_barcode: rentalMeta.barcode || null,
+            rental_inventory_name: rentalMeta.name || null,
+            size_cut: rentalMeta.size_cut || null,
+            color: rentalMeta.color || null,
+          } : {}),
           from_branch_id: transfer.from_branch_id,
           to_branch_id: transfer.to_branch_id,
           quantity: transferQty,
@@ -2573,17 +2818,21 @@ async function rejectTransfer(transferId, user) {
       branchFilter = ' AND from_branch_id = $2';
     }
   }
-  const existingRes = await db.query(`SELECT id, offline_uuid FROM stock_transfers WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
+  const existingRes = await db.query(`SELECT id, offline_uuid, inventory_type, inventory_id, rental_inventory_id FROM stock_transfers WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
   if (existingRes.rows.length === 0) {
     throw createHttpError('الطلب غير موجود', 404);
   }
-  const rejectUuid = existingRes.rows[0]?.offline_uuid || null;
+  const existingRow = existingRes.rows[0];
+  const rejectUuid = existingRow?.offline_uuid || null;
   await db.query(`UPDATE stock_transfers SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'requested'${branchFilter}`, params);
   if (config.IS_BRANCH_MODE) {
     try {
       await queueSyncOperation(db, null, 'stock_transfer', 'reject', Number(transferId), Number(user?.branch_id || config.BRANCH_ID || 1), {
         id: Number(transferId),
         offline_uuid: rejectUuid,
+        inventory_type: existingRow.inventory_type || (existingRow.rental_inventory_id ? 'rental' : 'sales'),
+        inventory_id: existingRow.inventory_id || null,
+        rental_inventory_id: existingRow.rental_inventory_id || null,
         status: 'rejected',
       });
     } catch (e) {
@@ -2606,12 +2855,21 @@ async function listIncomingTransfers(user, branchIdParam) {
   }
 
   let query = `
-    SELECT st.*, i.name as inventory_name, i.barcode as inventory_barcode,
-           i.category, i.color, i.size_cut, i.image_url,
+    SELECT st.*,
+           COALESCE(st.inventory_type, CASE WHEN st.rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) as inventory_type,
+           COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as inventory_name,
+           COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as product_name,
+           COALESCE(ri.barcode, i.barcode) as inventory_barcode,
+           COALESCE(ri.barcode, i.barcode) as barcode,
+           COALESCE(ri.category, i.category) as category,
+           COALESCE(ri.color, i.color) as color,
+           COALESCE(ri.size_cut, i.size_cut) as size_cut,
+           COALESCE(ri.image_url, i.image_url) as image_url,
            b_to.name as to_branch_name, b_from.name as from_branch_name,
            COALESCE(u_sender.full_name, e_sender.name, st.sender_name, u_sender.username, 'غير محدد') as sender_name
     FROM stock_transfers st
-    JOIN inventory i ON st.inventory_id = i.id
+    LEFT JOIN inventory i ON st.inventory_id = i.id
+    LEFT JOIN rental_inventory ri ON st.rental_inventory_id = ri.id
     JOIN branches b_to ON st.to_branch_id = b_to.id
     JOIN branches b_from ON st.from_branch_id = b_from.id
     LEFT JOIN users u_sender ON st.sender_id = u_sender.id
@@ -2648,37 +2906,51 @@ async function receiveTransfer(transferId, user) {
       throw createHttpError('غير مصرح لك باستلام شحنة موجهة لفرع آخر', 403);
     }
 
-    let parsedSizes = null;
-    if (transfer.sizes_data) {
-      try {
-        parsedSizes = typeof transfer.sizes_data === 'string' ? JSON.parse(transfer.sizes_data) : transfer.sizes_data;
-      } catch (err) {
-        console.warn('Failed to parse sizes_data in receiveTransfer:', err.message);
-      }
-    }
-    const normalizedSizes = Array.isArray(parsedSizes)
-      ? parsedSizes.filter((s) => Number(s?.quantity || 0) > 0 && (s?.size_name || s?.size))
-      : [];
+    const isRental = String(transfer.inventory_type || '').toLowerCase() === 'rental'
+      || (Boolean(transfer.rental_inventory_id) && !transfer.inventory_id);
+    const transferInventoryType = isRental ? 'rental' : 'sales';
+    let rentalMeta = null;
 
-    if (normalizedSizes.length > 0) {
-      for (const s of normalizedSizes) {
-        await upsertDestinationSizeStock(tx, {
-          inventoryId: transfer.inventory_id,
-          branchId: transfer.to_branch_id,
-          sizeName: s.size_name || s.size,
-          colorName: s.color_name || s.color || '',
-          barcode: s.barcode || null,
-          sizeId: s.size_id || null,
-          quantity: Number(s.quantity || 0),
-        });
+    if (isRental) {
+      rentalMeta = await getRentalInventoryMeta(tx, transfer.rental_inventory_id);
+      await adjustRentalInventoryStock(tx, {
+        rentalInventoryId: transfer.rental_inventory_id,
+        branchId: transfer.to_branch_id,
+        quantityDelta: transfer.quantity,
+      });
+    } else {
+      let parsedSizes = null;
+      if (transfer.sizes_data) {
+        try {
+          parsedSizes = typeof transfer.sizes_data === 'string' ? JSON.parse(transfer.sizes_data) : transfer.sizes_data;
+        } catch (err) {
+          console.warn('Failed to parse sizes_data in receiveTransfer:', err.message);
+        }
       }
+      const normalizedSizes = Array.isArray(parsedSizes)
+        ? parsedSizes.filter((s) => Number(s?.quantity || 0) > 0 && (s?.size_name || s?.size))
+        : [];
+
+      if (normalizedSizes.length > 0) {
+        for (const s of normalizedSizes) {
+          await upsertDestinationSizeStock(tx, {
+            inventoryId: transfer.inventory_id,
+            branchId: transfer.to_branch_id,
+            sizeName: s.size_name || s.size,
+            colorName: s.color_name || s.color || '',
+            barcode: s.barcode || null,
+            sizeId: s.size_id || null,
+            quantity: Number(s.quantity || 0),
+          });
+        }
+      }
+      await adjustInventoryStock(tx, {
+        inventoryId: transfer.inventory_id,
+        branchId: transfer.to_branch_id,
+        quantityDelta: transfer.quantity,
+        skipSizeUpdate: normalizedSizes.length > 0,
+      });
     }
-    await adjustInventoryStock(tx, {
-      inventoryId: transfer.inventory_id,
-      branchId: transfer.to_branch_id,
-      quantityDelta: transfer.quantity,
-      skipSizeUpdate: normalizedSizes.length > 0,
-    });
 
     const receiverId = await resolveExistingUserId(tx, user?.id);
     const receiverName = user?.full_name || user?.name || user?.username || null;
@@ -2689,7 +2961,17 @@ async function receiveTransfer(transferId, user) {
         await queueSyncOperation(tx, null, 'stock_transfer', 'receive', transfer.id, transfer.to_branch_id, {
           id: transfer.id,
           offline_uuid: transfer.offline_uuid || null,
-          inventory_id: transfer.inventory_id,
+          inventory_type: transferInventoryType,
+          inventory_id: isRental ? null : transfer.inventory_id,
+          rental_inventory_id: isRental ? transfer.rental_inventory_id : null,
+          ...(isRental && rentalMeta ? {
+            barcode: rentalMeta.barcode || null,
+            inventory_name: rentalMeta.name || null,
+            rental_inventory_barcode: rentalMeta.barcode || null,
+            rental_inventory_name: rentalMeta.name || null,
+            size_cut: rentalMeta.size_cut || null,
+            color: rentalMeta.color || null,
+          } : {}),
           from_branch_id: transfer.from_branch_id,
           to_branch_id: transfer.to_branch_id,
           quantity: transfer.quantity,
@@ -2772,6 +3054,13 @@ async function listTransferLogs(query = {}, user = {}) {
     whereConditions.push(`st.status = $${params.length}`);
   }
 
+  // Optional inventory_type filter ('sales' | 'rental')
+  const invTypeFilter = (query.inventory_type || 'all').toLowerCase().trim();
+  if (invTypeFilter === 'rental' || invTypeFilter === 'sales') {
+    params.push(invTypeFilter);
+    whereConditions.push(`COALESCE(st.inventory_type, CASE WHEN st.rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) = $${params.length}`);
+  }
+
   // Search filter (Product name, barcode, branch names, sizes/colors, or ID)
   const search = (query.search || '').trim();
   if (search) {
@@ -2788,6 +3077,8 @@ async function listTransferLogs(query = {}, user = {}) {
         st.id = $${idIdx}
         OR LOWER(COALESCE(i.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(i.barcode, '')) LIKE $${patternIdx}
+        OR LOWER(COALESCE(ri.name, '')) LIKE $${patternIdx}
+        OR LOWER(COALESCE(ri.barcode, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(b_from.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(b_to.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(st.sizes_data, '')) LIKE $${patternIdx}
@@ -2808,6 +3099,8 @@ async function listTransferLogs(query = {}, user = {}) {
       whereConditions.push(`(
         LOWER(COALESCE(i.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(i.barcode, '')) LIKE $${patternIdx}
+        OR LOWER(COALESCE(ri.name, '')) LIKE $${patternIdx}
+        OR LOWER(COALESCE(ri.barcode, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(b_from.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(b_to.name, '')) LIKE $${patternIdx}
         OR LOWER(COALESCE(st.sizes_data, '')) LIKE $${patternIdx}
@@ -2880,6 +3173,7 @@ async function listTransferLogs(query = {}, user = {}) {
       SELECT COUNT(*) as total
       FROM stock_transfers st
       LEFT JOIN inventory i ON st.inventory_id = i.id
+      LEFT JOIN rental_inventory ri ON st.rental_inventory_id = ri.id
       LEFT JOIN branches b_from ON st.from_branch_id = b_from.id
       LEFT JOIN branches b_to ON st.to_branch_id = b_to.id
       LEFT JOIN users u_sender ON st.sender_id = u_sender.id
@@ -2908,6 +3202,8 @@ async function listTransferLogs(query = {}, user = {}) {
     SELECT
       st.id,
       st.inventory_id,
+      st.rental_inventory_id,
+      COALESCE(st.inventory_type, CASE WHEN st.rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) as inventory_type,
       st.from_branch_id,
       st.to_branch_id,
       st.quantity,
@@ -2940,18 +3236,21 @@ async function listTransferLogs(query = {}, user = {}) {
         END
       ) as receiver_name,
       COALESCE(u_creator.full_name, e_creator.name, st.created_by_name, u_creator.username, 'غير محدد') as created_by_name,
-      COALESCE(i.name, 'صنف #' || st.inventory_id) as inventory_name,
-      i.barcode as inventory_barcode,
-      i.category,
-      i.color,
-      i.size_cut,
-      i.image_url,
-      i.price,
+      COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as inventory_name,
+      COALESCE(ri.name, i.name, 'صنف #' || COALESCE(st.rental_inventory_id, st.inventory_id)) as product_name,
+      COALESCE(ri.barcode, i.barcode) as inventory_barcode,
+      COALESCE(ri.barcode, i.barcode) as barcode,
+      COALESCE(ri.category, i.category) as category,
+      COALESCE(ri.color, i.color) as color,
+      COALESCE(ri.size_cut, i.size_cut) as size_cut,
+      COALESCE(ri.image_url, i.image_url) as image_url,
+      COALESCE(ri.price, i.price) as price,
       i.cost_price,
       COALESCE(b_from.name, 'فرع #' || st.from_branch_id) as from_branch_name,
       COALESCE(b_to.name, 'فرع #' || st.to_branch_id) as to_branch_name
     FROM stock_transfers st
     LEFT JOIN inventory i ON st.inventory_id = i.id
+    LEFT JOIN rental_inventory ri ON st.rental_inventory_id = ri.id
     LEFT JOIN branches b_from ON st.from_branch_id = b_from.id
     LEFT JOIN branches b_to ON st.to_branch_id = b_to.id
     LEFT JOIN users u_sender ON st.sender_id = u_sender.id
@@ -3276,7 +3575,7 @@ async function searchInventory(query = {}, user = null) {
         i.name
       LIMIT 20
     `).all(...params);
-    return rows;
+    return canViewCostPrice(user) ? rows : rows.map(stripCostPriceFromItem);
   }
 
   let genderClause = '';
@@ -3324,7 +3623,7 @@ async function searchInventory(query = {}, user = null) {
     LIMIT 20
   `, pgParams);
 
-  return rows;
+  return canViewCostPrice(user) ? rows : rows.map(stripCostPriceFromItem);
 }
 
 async function getBranchMatrix(query = {}, user = null) {

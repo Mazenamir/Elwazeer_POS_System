@@ -222,6 +222,21 @@ async function applyHrOperation(tx, operation, payload) {
     if (operation.entity_type === 'employee') {
       const branchId = payload.branch_id || operation.branch_id || 1;
       const empUuid = payload.offline_uuid || null;
+      const parseSyncMonthlyTarget = (p) => {
+        const hasProp = Object.prototype.hasOwnProperty.call(p, 'monthly_target');
+        if (p.clear_monthly_target === true || (hasProp && (p.monthly_target === null || p.monthly_target === ''))) {
+          return { shouldSet: true, value: null };
+        }
+        if (!hasProp || p.monthly_target === undefined || typeof p.monthly_target === 'boolean' || typeof p.monthly_target === 'object') {
+          return { shouldSet: false, value: null };
+        }
+        const num = Number(p.monthly_target);
+        if (!Number.isFinite(num)) {
+          return { shouldSet: false, value: null };
+        }
+        return { shouldSet: true, value: Math.max(0, Math.round(num * 100) / 100) };
+      };
+      const targetInfo = parseSyncMonthlyTarget(payload);
       if (operation.action === 'create') {
         let existing = null;
         if (empUuid) {
@@ -251,8 +266,9 @@ async function applyHrOperation(tx, operation, payload) {
                  branch_scope = COALESCE($11, branch_scope),
                  branch_ids = COALESCE($12, branch_ids),
                  join_date = COALESCE($13::date, join_date),
-                 end_date = COALESCE($14::date, end_date)
-             WHERE id = $15`,
+                 end_date = COALESCE($14::date, end_date),
+                 monthly_target = CASE WHEN $15::boolean THEN $16::numeric ELSE monthly_target END
+             WHERE id = $17`,
             [
               payload.name || null,
               payload.position || null,
@@ -268,13 +284,15 @@ async function applyHrOperation(tx, operation, payload) {
               empBranchIdsJson,
               payload.join_date || null,
               payload.end_date || null,
+              targetInfo.shouldSet,
+              targetInfo.value,
               existing.id,
             ]
           );
         } else {
           await tx.query(
-            `INSERT INTO employees (name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid)
-             VALUES ($1, $2, $3, COALESCE($4, 'single'), COALESCE($5, '[]'::jsonb), $6, COALESCE($7, 0), $8, COALESCE($9::date, CURRENT_DATE), $10::date, COALESCE($11, 'active'), $12, $13, $14)`,
+            `INSERT INTO employees (name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, monthly_target, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid)
+             VALUES ($1, $2, $3, COALESCE($4, 'single'), COALESCE($5, '[]'::jsonb), $6, COALESCE($7, 0), $8::numeric, $9, COALESCE($10::date, CURRENT_DATE), $11::date, COALESCE($12, 'active'), $13, $14, $15)`,
             [
               payload.name,
               payload.position || null,
@@ -283,6 +301,7 @@ async function applyHrOperation(tx, operation, payload) {
               empBranchIdsJson || '[]',
               payload.basic_salary || 0,
               payload.commission_rate !== undefined ? Number(payload.commission_rate || 0) : 0,
+              targetInfo.shouldSet ? targetInfo.value : null,
               payload.phone || null,
               payload.join_date || null,
               payload.end_date || null,
@@ -326,8 +345,9 @@ async function applyHrOperation(tx, operation, payload) {
                  branch_scope = COALESCE($11, branch_scope),
                  branch_ids = COALESCE($12, branch_ids),
                  join_date = COALESCE($13::date, join_date),
-                 end_date = CASE WHEN $14::boolean THEN $15::date ELSE COALESCE($15::date, end_date) END
-             WHERE id = $16`,
+                 end_date = CASE WHEN $14::boolean THEN $15::date ELSE COALESCE($15::date, end_date) END,
+                 monthly_target = CASE WHEN $16::boolean THEN $17::numeric ELSE monthly_target END
+             WHERE id = $18`,
             [
               payload.name || null,
               payload.position || null,
@@ -344,6 +364,8 @@ async function applyHrOperation(tx, operation, payload) {
               payload.join_date || null,
               payload.clear_end_date === true,
               payload.end_date || null,
+              targetInfo.shouldSet,
+              targetInfo.value,
               empId,
             ]
           );

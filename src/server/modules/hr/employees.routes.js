@@ -41,9 +41,10 @@ router.get(
 router.get('/employees', requirePermission('employees.list.view'), employeesController.listEmployees);
 router.post('/employees', requirePermission('employees.create'), employeesController.createEmployee);
 router.put('/employees/:id', requirePermission('employees.edit'), employeesController.updateEmployee);
-router.post('/employees/:id/transfer', requirePermission('employees.edit'), employeesController.transferEmployee);
-router.post('/employees/:id/deactivate', requirePermission('employees.edit'), employeesController.deactivateEmployee);
-router.delete('/employees/:id', requirePermission('employees.edit'), employeesController.deleteEmployee);
+router.patch('/employees/:id/target', requirePermission('employees.edit'), employeesController.updateEmployeeTarget);
+router.post('/employees/:id/transfer', requirePermission('employees.transfer'), employeesController.transferEmployee);
+router.post('/employees/:id/deactivate', requirePermission('employees.delete', 'employees.edit'), employeesController.deactivateEmployee);
+router.delete('/employees/:id', requirePermission('employees.delete'), employeesController.deleteEmployee);
 
 // Attendance endpoints
 router.post('/attendance', requirePermission('employees.attendance.edit'), employeesController.recordAttendance);
@@ -65,6 +66,10 @@ function requireTransactionPermission(req, res, next) {
     if (hasPermission(req.user, 'employees.advances.create')) {
       return next();
     }
+  } else if (type === 'bonus') {
+    if (hasPermission(req.user, 'employees.bonuses.create') || hasPermission(req.user, 'employees.payroll.execute')) {
+      return next();
+    }
   } else {
     if (hasPermission(req.user, 'employees.payroll.execute')) {
       return next();
@@ -75,12 +80,12 @@ function requireTransactionPermission(req, res, next) {
 router.post('/employee_transactions', requireTransactionPermission, employeesController.createEmployeeTransaction);
 router.put(
   '/employee_transactions/:id',
-  requirePermission('employees.advances.create', 'employees.payroll.execute'),
+  requirePermission('employees.advances.edit', 'employees.bonuses.create', 'employees.payroll.execute'),
   employeesController.updateEmployeeTransaction
 );
 router.delete(
   '/employee_transactions/:id',
-  requirePermission('employees.advances.create', 'employees.payroll.execute'),
+  requirePermission('employees.advances.delete', 'employees.payroll.execute'),
   requireSensitiveOperation('salary', 'advance_delete'),
   employeesController.deleteEmployeeTransaction
 );
@@ -91,7 +96,10 @@ async function requireSalaryAccess(req, res, next) {
   }
   const isPayslip = (req.route?.path && req.route.path.includes('payslip')) || (req.path && req.path.includes('payslip'));
   const hasPayrollView = hasPermission(req.user, 'employees.payroll.view');
-  const hasAdvanceCreate = hasPermission(req.user, 'employees.advances.create');
+  const hasAdvanceAccess =
+    hasPermission(req.user, 'employees.advances.create') ||
+    hasPermission(req.user, 'employees.advances.edit') ||
+    hasPermission(req.user, 'employees.advances.delete');
 
   if (isPayslip) {
     if (req.user.role !== 'admin' && !hasPayrollView) {
@@ -112,7 +120,7 @@ async function requireSalaryAccess(req, res, next) {
   }
 
   // Summary endpoint (/employees/:id/summary)
-  if (req.user.role !== 'admin' && !hasPayrollView && !hasAdvanceCreate) {
+  if (req.user.role !== 'admin' && !hasPayrollView && !hasAdvanceAccess) {
     return res.status(403).json({ error: 'Forbidden' });
   }
 
@@ -127,12 +135,12 @@ async function requireSalaryAccess(req, res, next) {
     const isValid = await authService.verifySalaryPassword(password);
     if (isValid && hasPayrollView) {
       req.salaryAccessVerified = true;
-    } else if (!isValid && hasPayrollView && !hasAdvanceCreate) {
+    } else if (!isValid && hasPayrollView && !hasAdvanceAccess) {
       return res.status(403).json({ error: 'كلمة سر الرواتب غير صحيحة' });
     }
   }
 
-  if (hasAdvanceCreate || req.salaryAccessVerified) {
+  if (hasAdvanceAccess || req.salaryAccessVerified) {
     return next();
   }
 

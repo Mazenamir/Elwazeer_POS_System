@@ -19,9 +19,93 @@ const {
   resolveEmployeeForSync,
 } = require('../sync.utils');
 
+async function resolveRentalInventoryIdForSync(tx, candidateId, barcode, name, sizeCut, color) {
+  const cleanBc = barcode ? String(barcode).trim() : '';
+  const cleanName = name ? String(name).trim() : '';
+  const cleanSize = sizeCut ? String(sizeCut).trim() : '';
+  const cleanColor = color ? String(color).trim() : '';
+
+  if (cleanBc) {
+    const byBarcode = await tx.query(
+      'SELECT id FROM rental_inventory WHERE barcode = $1 ORDER BY is_deleted ASC, id ASC LIMIT 1',
+      [cleanBc]
+    );
+    if (byBarcode.rows.length) return byBarcode.rows[0].id;
+  }
+
+  const numId = Number(candidateId);
+  if (numId && !Number.isNaN(numId) && numId > 0) {
+    const byId = await tx.query('SELECT id, barcode, name FROM rental_inventory WHERE id = $1 LIMIT 1', [numId]);
+    if (byId.rows.length) {
+      const row = byId.rows[0];
+      const rowBc = row.barcode ? String(row.barcode).trim() : '';
+      if ((!cleanBc || !rowBc || rowBc === cleanBc) && (!cleanName || String(row.name || '').trim().toLowerCase() === cleanName.toLowerCase())) {
+        return row.id;
+      }
+    }
+  }
+
+  if (cleanName) {
+    if (cleanSize || cleanColor) {
+      const byExactVariant = await tx.query(
+        `SELECT id FROM rental_inventory
+         WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
+           AND ($2 = '' OR LOWER(TRIM(COALESCE(size_cut, ''))) = LOWER(TRIM($2)))
+           AND ($3 = '' OR LOWER(TRIM(COALESCE(color, ''))) = LOWER(TRIM($3)))
+           AND is_deleted = FALSE
+         ORDER BY id ASC LIMIT 1`,
+        [cleanName, cleanSize, cleanColor]
+      );
+      if (byExactVariant.rows.length) return byExactVariant.rows[0].id;
+    }
+    const byName = await tx.query(
+      'SELECT id FROM rental_inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) AND is_deleted = FALSE ORDER BY id ASC LIMIT 1',
+      [cleanName]
+    );
+    if (byName.rows.length) return byName.rows[0].id;
+  }
+  return null;
+}
+
+async function adjustRentalBranchStock(tx, rentalInvId, branchId, delta) {
+  const rId = Number(rentalInvId);
+  const bId = Number(branchId);
+  const d = Number(delta || 0);
+  if (!Number.isInteger(rId) || rId <= 0 || !Number.isInteger(bId) || bId <= 0 || d === 0) return;
+  if (d < 0) {
+    await tx.query(
+      `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+       VALUES ($1, $2, 0)
+       ON CONFLICT (rental_inventory_id, branch_id)
+       DO UPDATE SET stock_level = GREATEST(0, COALESCE(rental_inventory_branches.stock_level, 0) + $3)`,
+      [rId, bId, d]
+    );
+  } else {
+    await tx.query(
+      `INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (rental_inventory_id, branch_id)
+       DO UPDATE SET stock_level = COALESCE(rental_inventory_branches.stock_level, 0) + $3`,
+      [rId, bId, d]
+    );
+  }
+}
+
 async function applyTransferOperation(tx, operation, payload) {
     if (operation.entity_type === 'stock_transfer') {
-      const invId = payload.inventory_id
+      const isRentalPayload = String(payload.inventory_type || '').toLowerCase() === 'rental'
+        || (Boolean(payload.rental_inventory_id) && !payload.inventory_id);
+      const rentalInvId = (isRentalPayload || payload.rental_inventory_id)
+        ? await resolveRentalInventoryIdForSync(
+            tx,
+            payload.rental_inventory_id || payload.inventory_id,
+            payload.rental_inventory_barcode || payload.barcode || payload.inventory_barcode || null,
+            payload.rental_inventory_name || payload.inventory_name || null,
+            payload.size_cut || null,
+            payload.color || null
+          )
+        : null;
+      const invId = !isRentalPayload && payload.inventory_id
         ? await resolveInventoryIdForSync(tx, payload.inventory_id, payload.barcode || payload.inventory_barcode || null, payload.inventory_name || null)
         : null;
       const fromBranch = payload.from_branch_id;
@@ -60,6 +144,31 @@ async function applyTransferOperation(tx, operation, payload) {
         return { success: true };
       }
 
+      if (isRequest && isRentalPayload) {
+        if (!rentalInvId) {
+          return { success: false, not_found: true, error: 'RENTAL_INVENTORY_NOT_FOUND_ON_CENTRAL' };
+        }
+        if (fromBranch && toBranch && qty > 0) {
+          if (transferUuid) {
+            const existingReq = await tx.query('SELECT id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1', [transferUuid]);
+            if (existingReq.rows.length) {
+              return { success: true, id: existingReq.rows[0].id, deduplicated: true };
+            }
+          }
+          const createdBy = await resolveUserId(tx, payload.created_by);
+          const reqPriority = payload.priority === 'urgent' ? 'urgent' : 'normal';
+          const reqNotes = payload.notes ? String(payload.notes) : null;
+          const insReq = await tx.query(
+            `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at)
+             VALUES (NULL, 'rental', $1, $2, $3, $4, 'requested', NULL, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
+             RETURNING id`,
+            [rentalInvId, fromBranch, toBranch, qty, createdBy, payload.created_by_name || null, reqNotes, reqPriority, transferUuid]
+          );
+          return { success: true, id: insReq.rows[0]?.id };
+        }
+        return { success: true };
+      }
+
       if (isRequest && invId && fromBranch && toBranch && qty > 0) {
         if (transferUuid) {
           const existingReq = await tx.query('SELECT id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1', [transferUuid]);
@@ -72,8 +181,8 @@ async function applyTransferOperation(tx, operation, payload) {
         const reqPriority = payload.priority === 'urgent' ? 'urgent' : 'normal';
         const reqNotes = payload.notes ? String(payload.notes) : null;
         const insReq = await tx.query(
-          `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at)
-           VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
+          `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, notes, priority, offline_uuid, updated_at)
+           VALUES ($1, 'sales', NULL, $2, $3, $4, 'requested', $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
            RETURNING id`,
           [invId, fromBranch, toBranch, qty, sizesJson, createdBy, payload.created_by_name || null, reqNotes, reqPriority, transferUuid]
         );
@@ -91,7 +200,14 @@ async function applyTransferOperation(tx, operation, payload) {
           const byId = await tx.query("SELECT * FROM stock_transfers WHERE id = $1 AND status = 'requested' FOR UPDATE", [transferId]);
           if (byId.rows.length) reqRow = byId.rows[0];
         }
-        if (!reqRow && invId && fromBranch && toBranch) {
+        if (!reqRow && isRentalPayload && rentalInvId && fromBranch && toBranch) {
+          const byTuple = await tx.query(
+            "SELECT * FROM stock_transfers WHERE rental_inventory_id = $1 AND from_branch_id = $2 AND to_branch_id = $3 AND status = 'requested' ORDER BY id DESC LIMIT 1 FOR UPDATE",
+            [rentalInvId, fromBranch, toBranch]
+          );
+          if (byTuple.rows.length) reqRow = byTuple.rows[0];
+        }
+        if (!reqRow && !isRentalPayload && invId && fromBranch && toBranch) {
           const byTuple = await tx.query(
             "SELECT * FROM stock_transfers WHERE inventory_id = $1 AND from_branch_id = $2 AND to_branch_id = $3 AND status = 'requested' ORDER BY id DESC LIMIT 1 FOR UPDATE",
             [invId, fromBranch, toBranch]
@@ -99,9 +215,24 @@ async function applyTransferOperation(tx, operation, payload) {
           if (byTuple.rows.length) reqRow = byTuple.rows[0];
         }
         if (reqRow) {
-          const effInvId = invId || reqRow.inventory_id;
+          const effIsRental = isRentalPayload
+            || String(reqRow.inventory_type || '').toLowerCase() === 'rental'
+            || (Boolean(reqRow.rental_inventory_id) && !reqRow.inventory_id);
           const effFromBranch = fromBranch || reqRow.from_branch_id;
           const effQty = qty > 0 ? qty : Number(reqRow.quantity || 0);
+          if (effIsRental) {
+            const effRentalInvId = rentalInvId || reqRow.rental_inventory_id;
+            if (effRentalInvId && effFromBranch && effQty > 0) {
+              await adjustRentalBranchStock(tx, effRentalInvId, effFromBranch, -effQty);
+              const senderId = await resolveUserId(tx, payload.sender_id);
+              await tx.query(
+                "UPDATE stock_transfers SET status = 'pending', sender_id = $1, sender_name = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3",
+                [senderId, payload.sender_name || null, reqRow.id]
+              );
+            }
+            return { success: true };
+          }
+          const effInvId = invId || reqRow.inventory_id;
           let approveSizes = parsedSizes;
           if (!approveSizes && reqRow.sizes_data) {
             try {
@@ -148,6 +279,98 @@ async function applyTransferOperation(tx, operation, payload) {
           }
         }
         return { success: true };
+      }
+
+      // Handle rental inventory transfer / create / receive
+      if (isRentalPayload && qty > 0) {
+        if (operation.action === 'transfer' || operation.action === 'create') {
+          if (!rentalInvId) {
+            return { success: false, not_found: true, error: 'RENTAL_INVENTORY_NOT_FOUND_ON_CENTRAL' };
+          }
+          if (transferUuid) {
+            const existingTr = await tx.query('SELECT id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1', [transferUuid]);
+            if (existingTr.rows.length) {
+              return { success: true, id: existingTr.rows[0].id, deduplicated: true };
+            }
+          }
+          if (fromBranch) {
+            await adjustRentalBranchStock(tx, rentalInvId, fromBranch, -qty);
+          }
+          if (isDirect && toBranch) {
+            await adjustRentalBranchStock(tx, rentalInvId, toBranch, qty);
+          }
+          try {
+            const createdBy = await resolveUserId(tx, payload.created_by || payload.sender_id);
+            const senderId = await resolveUserId(tx, payload.sender_id);
+            const receivedBy = isDirect ? await resolveUserId(tx, payload.received_by || payload.sender_id) : null;
+            const receivedByName = isDirect ? (payload.received_by_name || payload.sender_name || null) : null;
+            await tx.query(
+              `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
+               VALUES (NULL, 'rental', $1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)`,
+              [rentalInvId, fromBranch, toBranch, qty, isDirect ? 'completed' : 'pending', createdBy, payload.created_by_name || payload.sender_name || null, senderId, payload.sender_name || null, receivedBy, receivedByName, transferUuid]
+            );
+          } catch (err) {
+            console.warn('[Sync] Non-critical warning inserting rental stock_transfers:', err.message);
+          }
+          return { success: true };
+        }
+      }
+
+      if (isReceive && toBranch && qty > 0) {
+        let matchedRow = null;
+        if (transferUuid) {
+          const byUuid = await tx.query("SELECT id, status, inventory_type, inventory_id, rental_inventory_id FROM stock_transfers WHERE offline_uuid = $1 LIMIT 1 FOR UPDATE", [transferUuid]);
+          if (byUuid.rows.length) {
+            if (byUuid.rows[0].status === 'received') {
+              return { success: true, id: byUuid.rows[0].id, deduplicated: true };
+            }
+            matchedRow = byUuid.rows[0];
+          }
+        }
+        if (!matchedRow && (payload.id || operation.entity_id)) {
+          const byId = await tx.query("SELECT id, status, inventory_type, inventory_id, rental_inventory_id FROM stock_transfers WHERE id = $1 LIMIT 1 FOR UPDATE", [payload.id || operation.entity_id]);
+          if (byId.rows.length && byId.rows[0].status === 'pending') {
+            matchedRow = byId.rows[0];
+          }
+        }
+        const effIsRental = isRentalPayload
+          || (matchedRow && (String(matchedRow.inventory_type || '').toLowerCase() === 'rental' || (Boolean(matchedRow.rental_inventory_id) && !matchedRow.inventory_id)));
+
+        if (effIsRental) {
+          const effRentalInvId = rentalInvId || matchedRow?.rental_inventory_id;
+          if (!effRentalInvId) {
+            return { success: false, not_found: true, error: 'RENTAL_INVENTORY_NOT_FOUND_ON_CENTRAL' };
+          }
+          await adjustRentalBranchStock(tx, effRentalInvId, toBranch, qty);
+          try {
+            const receivedBy = await resolveUserId(tx, payload.received_by);
+            const transferId = (matchedRow && matchedRow.status === 'pending' ? matchedRow.id : null) || payload.id || operation.entity_id;
+            let updatedTransfer = { rowCount: 0 };
+            if (transferId) {
+              updatedTransfer = await tx.query(
+                `UPDATE stock_transfers
+                 SET status = 'received', received_by = $1, received_by_name = $2, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $3 AND status = 'pending'`,
+                [receivedBy, payload.received_by_name || null, transferId]
+              );
+            }
+            if (!updatedTransfer.rowCount) {
+              await tx.query(
+                `UPDATE stock_transfers
+                 SET status = 'received', received_by = $1, received_by_name = $2, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = (
+                   SELECT id FROM stock_transfers
+                   WHERE rental_inventory_id = $3 AND from_branch_id = $4 AND to_branch_id = $5 AND status = 'pending'
+                   ORDER BY id ASC LIMIT 1
+                 )`,
+                [receivedBy, payload.received_by_name || null, effRentalInvId, fromBranch, toBranch]
+              );
+            }
+          } catch (err) {
+            console.warn('[Sync] Non-critical warning updating rental stock_transfers:', err.message);
+          }
+          return { success: true };
+        }
       }
 
       if (invId && qty > 0) {
@@ -219,8 +442,8 @@ async function applyTransferOperation(tx, operation, payload) {
             const receivedBy = isDirect ? await resolveUserId(tx, payload.received_by || payload.sender_id) : null;
             const receivedByName = isDirect ? (payload.received_by_name || payload.sender_name || null) : null;
             await tx.query(
-              `INSERT INTO stock_transfers (inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)`,
+              `INSERT INTO stock_transfers (inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, status, sizes_data, created_by, created_by_name, sender_id, sender_name, received_by, received_by_name, offline_uuid, updated_at)
+               VALUES ($1, 'sales', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)`,
               [invId, fromBranch, toBranch, qty, isDirect ? 'completed' : 'pending', sizesJson, createdBy, payload.created_by_name || payload.sender_name || null, senderId, payload.sender_name || null, receivedBy, receivedByName, transferUuid]
             );
           } catch (err) {

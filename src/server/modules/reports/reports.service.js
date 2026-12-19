@@ -536,7 +536,7 @@ async function getProfitReport(query = {}, user = null) {
     db.query(
       `SELECT branch_id,
               COALESCE(SUM(total_return_amount), 0) as total,
-              COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_total
+              COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_total
        FROM returns
        WHERE branch_id = ANY($1::int[]) AND return_date >= $2::date AND return_date < $3::date
        GROUP BY branch_id`,
@@ -1936,7 +1936,7 @@ async function getDailyReport(query = {}, user = null) {
         `SELECT branch_id,
                 COALESCE(SUM(total_return_amount), 0) as total,
                 COUNT(id)::int as count,
-                COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_total
+                COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_total
          FROM returns
          WHERE branch_id = ANY($1::int[]) AND return_date >= $2::date AND return_date < $3::date
          GROUP BY branch_id`,
@@ -2869,10 +2869,10 @@ async function getSalesReport(query = {}, user = null) {
     `, summaryBaseParams),
     db.query(`
       SELECT COALESCE(SUM(total_return_amount), 0) as total_returned,
-             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_refunded,
-             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('card', 'visa') THEN total_return_amount ELSE 0 END), 0) as visa_refunded,
-             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('bank_transfer', 'instapay') THEN total_return_amount ELSE 0 END), 0) as bank_refunded,
-             COALESCE(SUM(CASE WHEN COALESCE(refund_method, 'cash') IN ('wallet', 'vodafone') THEN total_return_amount ELSE 0 END), 0) as wallet_refunded
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} = 'cash' THEN total_return_amount ELSE 0 END), 0) as cash_refunded,
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} IN ('card', 'visa') THEN total_return_amount ELSE 0 END), 0) as visa_refunded,
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} IN ('bank_transfer', 'instapay') THEN total_return_amount ELSE 0 END), 0) as bank_refunded,
+             COALESCE(SUM(CASE WHEN ${normalizedPaymentMethodSql("COALESCE(refund_method, 'cash')")} = 'wallet' THEN total_return_amount ELSE 0 END), 0) as wallet_refunded
       FROM returns
       WHERE return_date >= $1::date AND return_date < $2::date ${returnsBranchFilter}
     `, summaryBaseParams),
@@ -4365,7 +4365,8 @@ async function getExtendedDailyReport(query = {}, user = null) {
 
   const physicalCashInDrawer = Math.round((cashCollected - cashExpenses - totalAdvances - totalSupplierPayments - totalSalaryCashPayments) * 100) / 100;
   const electronicCollectedTotal = Math.round((cardCollected + bankCollected + walletCollected) * 100) / 100;
-  const cashDrawerExcel = Math.round((totalPaid - totalDeductions - electronicCollectedTotal) * 100) / 100;
+  // Matches physical cash exactly so non-cash / store-credit returns never skew the drawer
+  const cashDrawerExcel = physicalCashInDrawer;
 
   const paymentMethods = [
     { method: 'cash', total_amount: cashCollected, total: cashCollected },
@@ -4906,12 +4907,48 @@ async function getMonthlySalarySheet(query = {}, user = null) {
   };
 }
 
+const DEFAULT_KPI_TARGET = 50000;
+let _hasEmployeeMonthlyTargetColCache = null;
+
+async function hasEmployeeMonthlyTargetCol() {
+  const isSqlite = Boolean(db._isBranchMode || db.sqlite);
+  if (!isSqlite && _hasEmployeeMonthlyTargetColCache === true) return true;
+  try {
+    if (isSqlite) {
+      const res = await db.query('PRAGMA table_info(employees)');
+      return (res.rows || []).some((c) => String(c.name || '').toLowerCase() === 'monthly_target');
+    }
+    const res = await db.query(`
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'employees'
+        AND column_name = 'monthly_target'
+      LIMIT 1
+    `);
+    const found = (res.rows || []).length > 0;
+    if (found) _hasEmployeeMonthlyTargetColCache = true;
+    return found;
+  } catch {
+    return false;
+  }
+}
+
 async function getSalesKpiReport(query = {}, user = null) {
   let month = query.month;
   if (!month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
     month = (await getDatabaseCairoNow(db)).month;
   }
   const reportBranchId = getReportBranchId(user, query);
+
+  const parsedDefaultTarget = Number(query.default_target);
+  const defaultTarget = (
+    query.default_target !== undefined
+    && query.default_target !== null
+    && query.default_target !== ''
+    && Number.isFinite(parsedDefaultTarget)
+    && parsedDefaultTarget > 0
+  ) ? parsedDefaultTarget : DEFAULT_KPI_TARGET;
 
   const [yearStr, monthStr] = month.split('-');
   const year = parseInt(yearStr, 10);
@@ -4920,6 +4957,10 @@ async function getSalesKpiReport(query = {}, user = null) {
 
   const monthStart = `${month}-01`;
   const monthEnd = addDays(`${month}-${String(daysInMonth).padStart(2, '0')}`, 1);
+
+  const hasTargetCol = await hasEmployeeMonthlyTargetCol();
+  const targetSelectSql = hasTargetCol ? 'e.monthly_target' : 'NULL AS monthly_target';
+  const targetGroupBySql = hasTargetCol ? ', e.monthly_target' : '';
 
   const empBranchFilter = reportBranchId ? 'AND e.branch_id = $3' : '';
   const orderBranchFilter = reportBranchId ? 'AND o.branch_id = $3' : '';
@@ -4931,36 +4972,78 @@ async function getSalesKpiReport(query = {}, user = null) {
       e.id as seller_id,
       e.name as seller_name,
       COALESCE(b.name, '-') as branch_name,
-      COALESCE(SUM(o.total_amount), 0) as total_sales,
-      COALESCE(SUM(o.paid_amount), 0) as total_paid,
+      ${targetSelectSql},
+      COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN COALESCE(o.total_amount, 0) ELSE 0 END), 0) as gross_sales,
+      COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN COALESCE(ret.returned_amount, 0) ELSE 0 END), 0) as returned_amount,
+      COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN GREATEST(0, COALESCE(o.total_amount, 0) - COALESCE(ret.returned_amount, 0)) ELSE 0 END), 0) as total_sales,
+      COALESCE(SUM(CASE WHEN o.id IS NOT NULL THEN GREATEST(0, COALESCE(o.paid_amount, 0) - COALESCE(ret.returned_amount, 0)) ELSE 0 END), 0) as total_paid,
       COUNT(o.id)::int as orders_count
     FROM employees e
     LEFT JOIN branches b ON e.branch_id = b.id
     LEFT JOIN orders o ON o.seller_id = e.id
-      AND o.status <> 'cancelled'
+      AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')
       AND o.order_date >= $1::date AND o.order_date < $2::date
       ${orderBranchFilter}
+    LEFT JOIN (
+      SELECT order_id, COALESCE(SUM(total_return_amount), 0) AS returned_amount
+      FROM returns
+      GROUP BY order_id
+    ) ret ON ret.order_id = o.id
     WHERE e.status = 'active'
       ${empBranchFilter}
-    GROUP BY e.id, e.name, b.name
+    GROUP BY e.id, e.name, b.name${targetGroupBySql}
     ORDER BY total_sales DESC, e.name ASC
   `, params);
 
-  const target = 50000;
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
   const sellers = res.rows.map(row => {
-    const totalSales = Number(row.total_sales || 0);
-    const achievementPercentage = target > 0 ? Math.round((totalSales / target) * 100 * 10) / 10 : 0;
+    const rawMonthlyTarget = hasTargetCol ? row.monthly_target : null;
+    const hasCustomTarget = (
+      rawMonthlyTarget !== null
+      && rawMonthlyTarget !== undefined
+      && rawMonthlyTarget !== ''
+      && Number.isFinite(Number(rawMonthlyTarget))
+      && Number(rawMonthlyTarget) >= 0
+    );
+    const customTarget = hasCustomTarget ? Number(rawMonthlyTarget) : null;
+    const target = hasCustomTarget ? customTarget : defaultTarget;
+    const grossSales = round2(row.gross_sales);
+    const returnedAmount = round2(row.returned_amount);
+    const totalSales = round2(row.total_sales);
+    const totalPaid = round2(row.total_paid);
+    const ordersCount = Number(row.orders_count || 0);
+    const achievementPercentage = target > 0
+      ? Math.round((totalSales / target) * 100 * 10) / 10
+      : 0;
+
     return {
       seller_id: row.seller_id,
       seller_name: row.seller_name,
       branch_name: row.branch_name,
+      gross_sales: grossSales,
+      returned_amount: returnedAmount,
       total_sales: totalSales,
-      total_paid: Number(row.total_paid || 0),
-      orders_count: row.orders_count,
+      total_paid: totalPaid,
+      orders_count: ordersCount,
+      monthly_target: customTarget,
       target,
+      has_custom_target: hasCustomTarget,
       achievement_percentage: achievementPercentage,
     };
   });
+
+  const totalSales = round2(sellers.reduce((sum, s) => sum + s.total_sales, 0));
+  const grossSales = round2(sellers.reduce((sum, s) => sum + s.gross_sales, 0));
+  const totalReturned = round2(sellers.reduce((sum, s) => sum + s.returned_amount, 0));
+  const totalOrders = sellers.reduce((sum, s) => sum + s.orders_count, 0);
+  const totalTarget = round2(sellers.reduce((sum, s) => sum + s.target, 0));
+  const overallAchievement = totalTarget > 0
+    ? Math.round((totalSales / totalTarget) * 100 * 10) / 10
+    : 0;
+  const sellersWithTarget = sellers.filter(s => s.target > 0);
+  const averageAchievement = sellersWithTarget.length > 0
+    ? Math.round((sellersWithTarget.reduce((sum, s) => sum + s.achievement_percentage, 0) / sellersWithTarget.length) * 10) / 10
+    : 0;
 
   const branding = await getBranchBranding(db, reportBranchId);
 
@@ -4973,11 +5056,14 @@ async function getSalesKpiReport(query = {}, user = null) {
     branding,
     sellers,
     summary: {
-      total_sales: sellers.reduce((sum, s) => sum + s.total_sales, 0),
-      total_orders: sellers.reduce((sum, s) => sum + s.orders_count, 0),
-      average_achievement: sellers.length > 0
-        ? Math.round((sellers.reduce((sum, s) => sum + s.achievement_percentage, 0) / sellers.length) * 10) / 10
-        : 0,
+      total_sales: totalSales,
+      gross_sales: grossSales,
+      total_returned: totalReturned,
+      total_orders: totalOrders,
+      total_target: totalTarget,
+      default_target: defaultTarget,
+      overall_achievement: overallAchievement,
+      average_achievement: averageAchievement,
     }
   };
 }

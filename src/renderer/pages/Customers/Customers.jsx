@@ -36,6 +36,7 @@ import Input from '../../components/ui/Input';
 import Modal from '../../components/ui/Modal';
 import Badge from '../../components/ui/Badge';
 import { Card, CardHeader } from '../../components/ui/Card';
+import MaskedBalance from '../../components/common/MaskedBalance';
 
 export function Customers() {
   const { user, isAdmin, hasPermission } = useAuth();
@@ -447,13 +448,15 @@ export function Customers() {
                       </Badge>
                     </td>
                     <td className="py-3.5 font-black text-[#24221F]">
-                      <div>{Number(c.total_spent || 0).toLocaleString()} ج.م</div>
+                      <div>
+                        <MaskedBalance value={Number(c.total_spent || 0)} category="customers" suffix="ج.م" showIcon={false} />
+                      </div>
                       {Number(c.rentals_count || 0) > 0 && (
                         <div className="text-[10px] font-bold text-indigo-700 mt-0.5">
                           {Number(c.rentals_count)} عقد إيجار
                           {Number(c.rental_remaining || 0) > 0 && (
                             <span className="text-rose-600 mr-1">
-                              (متبقي {Number(c.rental_remaining).toLocaleString()} ج.م)
+                              (متبقي <MaskedBalance value={Number(c.rental_remaining)} category="customers" suffix="ج.م" showIcon={false} />)
                             </span>
                           )}
                         </div>
@@ -462,10 +465,12 @@ export function Customers() {
                     <td className="py-3.5">
                       {Number(c.wallet_balance || 0) > 0 ? (
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          {Number(c.wallet_balance).toLocaleString()} ج.م
+                          <MaskedBalance value={Number(c.wallet_balance)} category="customers" suffix="ج.م" />
                         </span>
                       ) : (
-                        <span className="text-xs text-[#777266] font-mono">0 ج.م</span>
+                        <span className="text-xs text-[#777266] font-mono">
+                          <MaskedBalance value={0} category="customers" suffix="ج.م" showIcon={false} />
+                        </span>
                       )}
                     </td>
                     <td className="py-3.5 text-xs text-[#777266]" dir="ltr">
@@ -700,14 +705,16 @@ export function Customers() {
         isOpen={showWalletModal}
         onClose={() => setShowWalletModal(false)}
         title={`محفظة العميل: ${walletCustomer?.name || ''}`}
-        subtitle={`الهاتف: ${walletCustomer?.phone || '-'} | الرصيد المتاح: ${Number(walletData?.wallet_balance || 0).toLocaleString()} ج.م`}
+        subtitle={`الهاتف: ${walletCustomer?.phone || '-'} | إدارة رصيد المحفظة وسجل الحركات`}
         maxWidth="max-w-3xl"
       >
         <div className="space-y-5">
           <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold text-emerald-700">الرصيد الحالي في المحفظة</p>
-              <p className="text-2xl font-black text-emerald-900 mt-0.5">{Number(walletData?.wallet_balance || 0).toLocaleString()} ج.م</p>
+              <p className="text-2xl font-black text-emerald-900 mt-0.5">
+                <MaskedBalance value={Number(walletData?.wallet_balance || 0)} category="customers" suffix="ج.م" />
+              </p>
             </div>
             <div className="flex items-center gap-2">
               {(isAdmin || hasPermission('customers.wallet.topup') || hasPermission('customers.edit')) && (
@@ -846,7 +853,7 @@ export function Customers() {
                             {isCredit ? '+' : '-'}{Number(tx.amount || 0).toLocaleString()} ج.م
                           </td>
                           <td className="p-2.5 font-bold text-[#24221F] whitespace-nowrap">
-                            {Number(tx.balance_after || 0).toLocaleString()} ج.م
+                            <MaskedBalance value={Number(tx.balance_after || 0)} category="customers" suffix="ج.م" showIcon={false} />
                           </td>
                           <td className="p-2.5 text-[#565147]">{tx.notes || tx.payment_method || '-'}</td>
                         </tr>
@@ -865,7 +872,7 @@ export function Customers() {
         isOpen={showHistoryModal}
         onClose={() => setShowHistoryModal(false)}
         title={`سجل تعاملات: ${selectedCustomer?.name || ''}`}
-        subtitle={`الهاتف: ${selectedCustomer?.phone || ''} | إجمالي المشتريات: ${Number(selectedCustomer?.total_spent || 0).toLocaleString()} ج.م | رصيد المحفظة: ${Number(selectedCustomer?.wallet_balance || 0).toLocaleString()} ج.م`}
+        subtitle={`الهاتف: ${selectedCustomer?.phone || '-'}`}
         maxWidth="max-w-3xl"
       >
         {historyLoading ? (
@@ -874,6 +881,21 @@ export function Customers() {
           </div>
         ) : (
           <div className="space-y-6">
+            {/* Customer Balance Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-3.5 rounded-2xl bg-[#FAF6ED] border border-[#E6DECD]">
+                <p className="text-[11px] font-bold text-[#777266]">إجمالي المشتريات</p>
+                <p className="text-lg font-black text-[#24221F] mt-0.5">
+                  <MaskedBalance value={Number(selectedCustomer?.total_spent || 0)} category="customers" suffix="ج.م" />
+                </p>
+              </div>
+              <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200">
+                <p className="text-[11px] font-bold text-emerald-700">رصيد المحفظة</p>
+                <p className="text-lg font-black text-emerald-900 mt-0.5">
+                  <MaskedBalance value={Number(selectedCustomer?.wallet_balance || 0)} category="customers" suffix="ج.م" />
+                </p>
+              </div>
+            </div>
             {/* Sales Orders */}
             <div>
               <h4 className="text-sm font-black text-[#24221F] mb-3 flex items-center gap-2">

@@ -56,6 +56,7 @@ import { printElement } from '../../utils/print';
 import ProductBarcodePrintModal from '../../components/modals/ProductBarcodePrintModal';
 import MatrixVariantGenerator, { generate12DigitBarcode } from '../../components/forms/MatrixVariantGenerator';
 import BranchStockMatrix from './BranchStockMatrix';
+import MaskedBalance from '../../components/common/MaskedBalance';
 import BranchTransferLogs from './BranchTransferLogs';
 import SmartStockRequestModal from '../../components/inventory/SmartStockRequestModal';
 import ProductVariantsCell from '../../components/inventory/ProductVariantsCell';
@@ -2735,7 +2736,18 @@ total: 0,
                             </div>
                           </td>
                           <td className="p-2.5">
-                            <div className="font-black text-slate-900">{req.product_name || req.inventory_name}</div>
+                            <div className="font-black text-slate-900 flex items-center gap-1.5 flex-wrap">
+                              <span>{req.product_name || req.inventory_name}</span>
+                              {req.inventory_type === 'rental' ? (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
+                                  تأجير
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-sky-50 text-sky-700 border border-sky-200">
+                                  بيع
+                                </span>
+                              )}
+                            </div>
                             {Array.isArray(reqSizes) && reqSizes.length > 0 && (
                               <div className="flex flex-wrap gap-1 mt-1">
                                 {reqSizes.map((sz, i) => (
@@ -2812,7 +2824,18 @@ total: 0,
                         <tr key={shipment.id} className="hover:bg-indigo-100/40 transition-colors">
                           <td className="p-2.5 font-mono">#{shipment.id}</td>
                           <td className="p-2.5 font-black text-indigo-950">
-                            {shipment.inventory_name || shipment.name}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>{shipment.inventory_name || shipment.product_name || shipment.name}</span>
+                              {shipment.inventory_type === 'rental' ? (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
+                                  تأجير
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-sky-50 text-sky-700 border border-sky-200">
+                                  بيع
+                                </span>
+                              )}
+                            </div>
                             {shipment.inventory_barcode && (
                               <span className="text-[10px] text-slate-400 font-mono block">
                                 #{shipment.inventory_barcode}
@@ -3687,7 +3710,7 @@ total: 0,
             <div className="bg-[#FFFDF9] p-3 rounded-2xl border border-[#E6DECD] shadow-2xs">
               <div className="text-[11px] font-bold text-[#777266]">إجمالي الرصيد المستحق للموردين</div>
               <div className="text-base font-black text-rose-600 mt-1 font-mono">
-                {Number(supplierStats.totalBalance || 0).toLocaleString()} ج.م
+                <MaskedBalance value={Number(supplierStats.totalBalance || 0)} category="suppliers" suffix="ج.م" />
               </div>
             </div>
             <div className="bg-blue-50/60 p-3 rounded-2xl border border-blue-200 shadow-2xs">
@@ -3695,7 +3718,7 @@ total: 0,
                 <span>👔 رصيد قسم الرجالي</span>
               </div>
               <div className="text-base font-black text-blue-900 mt-1 font-mono">
-                {Number(supplierStats.menBalance || 0).toLocaleString()} ج.م
+                <MaskedBalance value={Number(supplierStats.menBalance || 0)} category="suppliers" suffix="ج.م" />
               </div>
             </div>
             <div className="bg-rose-50/60 p-3 rounded-2xl border border-rose-200 shadow-2xs">
@@ -3703,7 +3726,7 @@ total: 0,
                 <span>👗 رصيد قسم الحريمي</span>
               </div>
               <div className="text-base font-black text-rose-900 mt-1 font-mono">
-                {Number(supplierStats.womenBalance || 0).toLocaleString()} ج.م
+                <MaskedBalance value={Number(supplierStats.womenBalance || 0)} category="suppliers" suffix="ج.م" />
               </div>
             </div>
             <div className="bg-purple-50/60 p-3 rounded-2xl border border-purple-200 shadow-2xs">
@@ -3711,7 +3734,7 @@ total: 0,
                 <span>🚻 رصيد المشترك (كلاهما)</span>
               </div>
               <div className="text-base font-black text-purple-900 mt-1 font-mono">
-                {Number(supplierStats.bothBalance || 0).toLocaleString()} ج.م
+                <MaskedBalance value={Number(supplierStats.bothBalance || 0)} category="suppliers" suffix="ج.م" />
               </div>
             </div>
           </div>
@@ -3792,7 +3815,7 @@ total: 0,
                             if (netDue > 0) {
                               return (
                                 <span className="inline-flex items-center gap-1 font-mono font-black text-rose-600 bg-rose-50 border border-rose-200 px-2.5 py-0.5 rounded-md text-xs">
-                                  <span>{netDue.toLocaleString()} ج.م</span>
+                                  <MaskedBalance value={netDue} category="suppliers" suffix="ج.م" />
                                   <span className="text-[10px] font-bold text-rose-500">(دائن له)</span>
                                 </span>
                               );
@@ -3800,14 +3823,15 @@ total: 0,
                             if (netDue < 0) {
                               return (
                                 <span className="inline-flex items-center gap-1 font-mono font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-md text-xs">
-                                  <span>{Math.abs(netDue).toLocaleString()} ج.م</span>
+                                  <MaskedBalance value={Math.abs(netDue)} category="suppliers" suffix="ج.م" />
                                   <span className="text-[10px] font-bold text-emerald-600">(مدين عليه)</span>
                                 </span>
                               );
                             }
                             return (
-                              <span className="inline-flex items-center font-mono font-bold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md text-xs">
-                                0 ج.م (خالص)
+                              <span className="inline-flex items-center gap-1 font-mono font-bold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md text-xs">
+                                <MaskedBalance value={0} category="suppliers" suffix="ج.م" showIcon={false} />
+                                <span>(خالص)</span>
                               </span>
                             );
                           })()}
@@ -5646,7 +5670,7 @@ total: 0,
         isOpen={showStatementModal}
         onClose={() => setShowStatementModal(false)}
         title={`كشف حساب تفصيلي: ${selectedSupplier?.name || ''}`}
-        subtitle={`كود المورد: ${selectedSupplier?.code || `#${selectedSupplier?.id || ''}`} | هاتف: ${selectedSupplier?.phone || '-'} | الرصيد المستحق: ${Math.abs(Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? selectedSupplier?.balance ?? 0)).toLocaleString()} ج.م`}
+        subtitle={`كود المورد: ${selectedSupplier?.code || `#${selectedSupplier?.id || ''}`} | هاتف: ${selectedSupplier?.phone || '-'}`}
         maxWidth="max-w-6xl"
       >
         {loadingStatement ? (
@@ -5681,7 +5705,11 @@ total: 0,
                   <span className={`text-lg font-black ${
                     Math.abs(Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? selectedSupplier?.balance ?? 0)) > 0 ? 'text-rose-600' : 'text-slate-900'
                   }`}>
-                    {Math.abs(Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? selectedSupplier?.balance ?? 0)).toLocaleString()} ج.م
+                    <MaskedBalance
+                      value={Math.abs(Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? selectedSupplier?.balance ?? 0))}
+                      category="suppliers"
+                      suffix="ج.م"
+                    />
                   </span>
                 </div>
               </div>
@@ -5789,7 +5817,7 @@ total: 0,
                           {Number(tx.movement || 0).toLocaleString()} ج.م
                         </td>
                         <td className="p-3 font-black text-sm text-indigo-700 bg-indigo-50/40 font-mono">
-                          {Number(tx.cumulative_balance || 0).toLocaleString()} ج.م
+                          <MaskedBalance value={Number(tx.cumulative_balance || 0)} category="suppliers" suffix="ج.م" showIcon={false} />
                         </td>
                       </tr>
                     ))
@@ -5818,7 +5846,7 @@ total: 0,
                         {Number((statementData?.summary?.total_purchases || 0) - (statementData?.summary?.total_returns || 0) - (statementData?.summary?.total_paid ?? statementData?.summary?.total_payments ?? 0)).toLocaleString()} ج.م
                       </td>
                       <td className="p-3 font-mono font-black text-indigo-800 bg-indigo-100/50">
-                        {Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? 0).toLocaleString()} ج.م
+                        <MaskedBalance value={Number(statementData?.summary?.balance ?? statementData?.summary?.current_balance ?? 0)} category="suppliers" suffix="ج.م" />
                       </td>
                     </tr>
                   </tfoot>

@@ -5,6 +5,7 @@
 
 const sensitiveService = require('../modules/auth/sensitivePassword.service');
 const auditService = require('../modules/audit/audit.service');
+const { hasPermission } = require('../../shared/constants/permissions');
 
 function requireSensitiveOperation(passwordType, operationName) {
   return async function sensitiveOperationMiddleware(req, res, next) {
@@ -58,8 +59,12 @@ function requireSensitiveOperation(passwordType, operationName) {
       req.body?.sensitive_password ||
       req.query?.[`${passwordType}_password`];
 
-    // Admin accounts bypass password requirement unless an explicit password was sent
-    if (req.user.role === 'admin' && !password) {
+    // Admin accounts bypass password requirement unless an explicit password was sent;
+    // accounts with balances.bypass_password bypass the 'balances' password requirement.
+    const canBypass =
+      req.user.role === 'admin' ||
+      (passwordType === 'balances' && hasPermission(req.user, 'balances.bypass_password'));
+    if (canBypass && !password) {
       await auditService.log({
         userId: req.user.id,
         username: req.user.username,
@@ -68,7 +73,7 @@ function requireSensitiveOperation(passwordType, operationName) {
         resourceId,
         branchId,
         outcome: 'success',
-        details: { method: 'admin_role' },
+        details: { method: req.user.role === 'admin' ? 'admin_role' : 'bypass_permission' },
         ipAddress: req.ip,
       });
       return next();
@@ -81,6 +86,7 @@ function requireSensitiveOperation(passwordType, operationName) {
         return: 'استرجاع الفاتورة',
         inventory: 'إدارة وتعديل المخزون',
         salary: 'عرض الرواتب',
+        balances: 'عرض الأرصدة المالية وأرصدة الفروع',
       }[passwordType] || 'العمليات الحساسة';
 
       return res.status(403).json({

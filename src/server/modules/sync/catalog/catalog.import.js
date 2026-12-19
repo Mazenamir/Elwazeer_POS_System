@@ -755,13 +755,14 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
       ensureCol('employees', 'offline_uuid', 'TEXT');
       ensureCol('employees', 'end_date', 'TEXT');
       ensureCol('employees', 'commission_rate', 'REAL DEFAULT 0');
+      ensureCol('employees', 'monthly_target', 'REAL DEFAULT NULL');
       try { sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_employees_offline_uuid ON employees (offline_uuid) WHERE offline_uuid IS NOT NULL'); } catch {}
       const pendingEmps = getPendingSyncTracker('employee');
       const findEmpByUuidStmt = sqlite.prepare('SELECT id FROM employees WHERE offline_uuid = ? AND id != ?');
 
       const empStmt = sqlite.prepare(`
-        INSERT INTO employees (id, name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO employees (id, name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, monthly_target, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           position = COALESCE(excluded.position, employees.position),
@@ -770,6 +771,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           branch_ids = COALESCE(excluded.branch_ids, employees.branch_ids),
           basic_salary = excluded.basic_salary,
           commission_rate = excluded.commission_rate,
+          monthly_target = excluded.monthly_target,
           phone = excluded.phone,
           join_date = COALESCE(excluded.join_date, employees.join_date),
           end_date = excluded.end_date,
@@ -801,6 +803,9 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           }
         }
         const empBIds = Array.isArray(emp.branch_ids) ? JSON.stringify(emp.branch_ids) : (typeof emp.branch_ids === 'string' ? emp.branch_ids : '[]');
+        const empMonthlyTarget = (emp.monthly_target !== null && emp.monthly_target !== undefined && emp.monthly_target !== '' && Number.isFinite(Number(emp.monthly_target)))
+          ? Math.max(0, Math.round(Number(emp.monthly_target) * 100) / 100)
+          : null;
         empStmt.run(
           emp.id,
           emp.name,
@@ -810,6 +815,7 @@ async function importCatalogIntoBranch(catalog, targetSqlite = null, options = {
           empBIds,
           Number(emp.basic_salary || 0),
           Number(emp.commission_rate || 0),
+          empMonthlyTarget,
           emp.phone || null,
           toSqliteDate(emp.join_date),
           emp.end_date ? toSqliteDate(emp.end_date) : null,

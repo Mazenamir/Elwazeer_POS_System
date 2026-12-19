@@ -66,6 +66,7 @@ const SENSITIVE_PASSWORD_KEYS = [
   'invoice_edit_password',
   'return_password',
   'inventory_password',
+  'balances_password',
 ];
 
 async function getSettings(user = null) {
@@ -90,6 +91,15 @@ async function getSettings(user = null) {
 
 async function saveSettings(settingsObj, user = null) {
   const entriesToSave = { ...settingsObj };
+
+  // Serialize balances_mask_config if passed as an object (JSON string of booleans, not a password)
+  if (
+    entriesToSave.balances_mask_config !== undefined &&
+    entriesToSave.balances_mask_config !== null &&
+    typeof entriesToSave.balances_mask_config === 'object'
+  ) {
+    entriesToSave.balances_mask_config = JSON.stringify(entriesToSave.balances_mask_config);
+  }
 
   // Disallow raw plaintext password saves or direct hash modification; require using /api/sensitive-passwords
   for (const key of Object.keys(entriesToSave)) {

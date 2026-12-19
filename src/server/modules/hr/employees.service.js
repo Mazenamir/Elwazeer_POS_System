@@ -8,7 +8,7 @@ const { likePattern, newUuid } = require('../../../shared/utils/string');
 const { clampInt } = require('../../../shared/utils/numbers');
 const { sanitizeDate, sanitizeTime } = require('../../../shared/utils/sanitize');
 const { parsePagination, appendPagination, paginatedPayload } = require('../../../shared/utils/pagination');
-const { queueSyncOperation } = require('../../database/sync.helpers');
+const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { hasBranchAccess, getUserAuthorizedBranchIds } = require('../../middleware/branchScope.middleware');
 const {
   getPreviousMonthKey,
@@ -22,6 +22,40 @@ const {
   numOrNull,
   boolOrNull,
 } = require('./payroll.calculator');
+
+function normalizeMonthlyTarget(val) {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  if (typeof val === 'boolean' || typeof val === 'object') {
+    const err = new Error('قيمة التارجت الشهري غير صالحة');
+    err.statusCode = 400;
+    throw err;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num)) {
+    const err = new Error('قيمة التارجت الشهري غير صالحة');
+    err.statusCode = 400;
+    throw err;
+  }
+  return Math.max(0, Math.round(num * 100) / 100);
+}
+
+function formatMonthlyTargetOutput(val) {
+  return val !== null && val !== undefined && val !== '' && Number.isFinite(Number(val))
+    ? Math.max(0, Math.round(Number(val) * 100) / 100)
+    : null;
+}
+
+function touchSyncActivity() {
+  if (config.IS_BRANCH_MODE || db.sqlite) return;
+  try {
+    const { touchServerMutation } = require('../sync/sync.state');
+    if (typeof touchServerMutation === 'function') {
+      touchServerMutation();
+    }
+  } catch {}
+}
 
 function parseBranchIds(raw) {
   if (Array.isArray(raw)) return raw.map(Number).filter((n) => Number.isFinite(n) && n > 0);
@@ -431,6 +465,7 @@ async function listEmployees(query = {}, user = null, req = null) {
     if (!canViewPayroll) {
       return rows.map((r) => ({
         ...r,
+        monthly_target: formatMonthlyTargetOutput(r.monthly_target),
         branch_scope: r.branch_scope || 'single',
         branch_ids: parseBranchIds(r.branch_ids),
         master_basic_salary: canEditEmp ? Number(r.basic_salary || 0) : null,
@@ -475,12 +510,17 @@ async function listEmployees(query = {}, user = null, req = null) {
         [selectedMonth]
       ),
       db.query(
-        `SELECT seller_id AS employee_id, COALESCE(SUM(total_amount), 0) AS total_sales
-         FROM orders
-         WHERE seller_id IN (${idListSql})
-           AND order_date >= $1::date AND order_date < $2::date
-           AND COALESCE(status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')
-         GROUP BY seller_id`,
+        `SELECT o.seller_id AS employee_id,
+                COALESCE(SUM(CASE WHEN (o.total_amount - COALESCE((
+                  SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+                ), 0)) > 0 THEN (o.total_amount - COALESCE((
+                  SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+                ), 0)) ELSE 0 END), 0) AS total_sales
+         FROM orders o
+         WHERE o.seller_id IN (${idListSql})
+           AND o.order_date >= $1::date AND o.order_date < $2::date
+           AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')
+         GROUP BY o.seller_id`,
         [monthRange.start, monthRange.end]
       ),
     ]);
@@ -520,6 +560,7 @@ async function listEmployees(query = {}, user = null, req = null) {
       const totalAdditionsForMonth = Math.round((calc.total_additions || 0) * 100) / 100;
       return {
         ...r,
+        monthly_target: formatMonthlyTargetOutput(r.monthly_target),
         branch_scope: r.branch_scope || 'single',
         branch_ids: parseBranchIds(r.branch_ids),
         master_basic_salary: Number(r.basic_salary || 0),
@@ -570,6 +611,7 @@ async function createEmployee(body, user) {
     branch_ids,
     basic_salary,
     commission_rate,
+    monthly_target,
     phone,
     join_date,
     end_date,
@@ -597,6 +639,8 @@ async function createEmployee(body, user) {
   const cleanCommissionRate = Number.isFinite(Number(commission_rate))
     ? Math.max(0, Math.min(100, Math.round(Number(commission_rate) * 100) / 100))
     : 0;
+  const normalizedMonthlyTarget = normalizeMonthlyTarget(monthly_target);
+  const cleanMonthlyTarget = normalizedMonthlyTarget === undefined ? null : normalizedMonthlyTarget;
 
   const employee = await db.transaction(async (tx) => {
     const cairoNow = await getDatabaseCairoNow(tx);
@@ -609,8 +653,8 @@ async function createEmployee(body, user) {
     const cleanShiftStart = sanitizeTime(shift_start);
     const cleanShiftEnd = sanitizeTime(shift_end);
     const empResult = await tx.query(
-      'INSERT INTO employees (name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *',
-      [name, position, cleanBranchId, scopeInfo.branch_scope, JSON.stringify(scopeInfo.branch_ids), basic_salary || 0, cleanCommissionRate, phone, cleanJoinDate, cleanEndDate, cleanStatus, cleanShiftStart, cleanShiftEnd, empUuid]
+      'INSERT INTO employees (name, position, branch_id, branch_scope, branch_ids, basic_salary, commission_rate, monthly_target, phone, join_date, end_date, status, shift_start, shift_end, offline_uuid) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *',
+      [name, position, cleanBranchId, scopeInfo.branch_scope, JSON.stringify(scopeInfo.branch_ids), basic_salary || 0, cleanCommissionRate, cleanMonthlyTarget, phone, cleanJoinDate, cleanEndDate, cleanStatus, cleanShiftStart, cleanShiftEnd, empUuid]
     );
 
     let createdUser = null;
@@ -632,10 +676,17 @@ async function createEmployee(body, user) {
 
     if (config.IS_BRANCH_MODE) {
       try {
-        await queueSyncOperation(tx, null, 'employee', 'create', empResult.rows[0].id, cleanBranchId || user?.branch_id || 1, {
+        const createSyncPayload = {
           ...empResult.rows[0],
           offline_uuid: empUuid,
-        });
+        };
+        if (normalizedMonthlyTarget !== undefined) {
+          createSyncPayload.monthly_target = cleanMonthlyTarget;
+          createSyncPayload.clear_monthly_target = cleanMonthlyTarget === null;
+        } else {
+          delete createSyncPayload.monthly_target;
+        }
+        await queueSyncOperation(tx, null, 'employee', 'create', empResult.rows[0].id, cleanBranchId || user?.branch_id || 1, createSyncPayload);
         if (createdUser) {
           await queueSyncOperation(tx, null, 'user', 'create', createdUser.id, cleanBranchId || user?.branch_id || 1, {
             id: createdUser.id,
@@ -654,9 +705,13 @@ async function createEmployee(body, user) {
       }
     }
 
-    return empResult.rows[0];
+    return {
+      ...empResult.rows[0],
+      monthly_target: formatMonthlyTargetOutput(empResult.rows[0].monthly_target),
+    };
   });
 
+  touchSyncActivity();
   return employee;
 }
 
@@ -678,6 +733,7 @@ async function updateEmployee(id, body, user) {
     branch_ids,
     basic_salary,
     commission_rate,
+    monthly_target,
     phone,
     join_date,
     end_date,
@@ -691,8 +747,10 @@ async function updateEmployee(id, body, user) {
     shift_end,
   } = body || {};
 
+  const normalizedMonthlyTarget = normalizeMonthlyTarget(monthly_target);
+
   const employee = await db.transaction(async (tx) => {
-    const existingRes = await tx.query('SELECT branch_id, branch_scope, branch_ids, status, end_date, commission_rate FROM employees WHERE id = $1', [id]);
+    const existingRes = await tx.query('SELECT branch_id, branch_scope, branch_ids, status, end_date, commission_rate, monthly_target FROM employees WHERE id = $1', [id]);
     if (existingRes.rows.length === 0) {
       const err = new Error('Employee not found');
       err.statusCode = 404;
@@ -727,10 +785,13 @@ async function updateEmployee(id, body, user) {
     const nextCommissionRate = commission_rate !== undefined && commission_rate !== null && commission_rate !== ''
       ? (Number.isFinite(Number(commission_rate)) ? Math.max(0, Math.min(100, Math.round(Number(commission_rate) * 100) / 100)) : 0)
       : Number(existingRes.rows[0].commission_rate || 0);
+    const nextMonthlyTarget = normalizedMonthlyTarget !== undefined
+      ? normalizedMonthlyTarget
+      : formatMonthlyTargetOutput(existingRes.rows[0].monthly_target);
 
     const result = await tx.query(
-      'UPDATE employees SET name = $1, position = $2, branch_id = $3, branch_scope = $4, branch_ids = $5, basic_salary = $6, commission_rate = $7, phone = $8, join_date = COALESCE($9, join_date), end_date = $10, status = $11, shift_start = $12, shift_end = $13 WHERE id = $14 RETURNING *',
-      [name, position, cleanBranchId, scopeInfo.branch_scope, JSON.stringify(scopeInfo.branch_ids), basic_salary || 0, nextCommissionRate, phone, nextJoinDate, nextEndDate, nextStatus, nextShiftStart, nextShiftEnd, id]
+      'UPDATE employees SET name = $1, position = $2, branch_id = $3, branch_scope = $4, branch_ids = $5, basic_salary = $6, commission_rate = $7, monthly_target = $8, phone = $9, join_date = COALESCE($10, join_date), end_date = $11, status = $12, shift_start = $13, shift_end = $14 WHERE id = $15 RETURNING *',
+      [name, position, cleanBranchId, scopeInfo.branch_scope, JSON.stringify(scopeInfo.branch_ids), basic_salary || 0, nextCommissionRate, nextMonthlyTarget, phone, nextJoinDate, nextEndDate, nextStatus, nextShiftStart, nextShiftEnd, id]
     );
 
     if (result.rows.length === 0) {
@@ -818,28 +879,120 @@ async function updateEmployee(id, body, user) {
 
     if (config.IS_BRANCH_MODE) {
       try {
-        await queueSyncOperation(tx, null, 'employee', 'update', id, branch_id || user?.branch_id || 1, {
+        const updateSyncPayload = {
           id,
           ...body,
           status: result.rows[0].status,
           end_date: nextEndDate,
           clear_end_date: nextEndDate === null,
           offline_uuid: result.rows[0].offline_uuid,
-        });
+        };
+        if (normalizedMonthlyTarget !== undefined) {
+          updateSyncPayload.monthly_target = normalizedMonthlyTarget;
+          updateSyncPayload.clear_monthly_target = normalizedMonthlyTarget === null;
+        }
+        await queueSyncOperation(tx, null, 'employee', 'update', id, branch_id || user?.branch_id || 1, updateSyncPayload);
       } catch (e) {
         console.warn('Failed to queue employee update sync:', e.message);
       }
     }
 
-    return result.rows[0];
+    return {
+      ...result.rows[0],
+      monthly_target: formatMonthlyTargetOutput(result.rows[0].monthly_target),
+    };
   });
 
+  touchSyncActivity();
   return employee;
+}
+
+async function updateEmployeeTarget(id, monthlyTarget, user, req = null) {
+  const isAdmin = user && user.role === 'admin';
+  const isBranchUser = user && user.role !== 'admin';
+
+  if (!isAdmin && !isBranchUser) {
+    const err = new Error('Unauthorized');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const empId = Number(id);
+  if (!Number.isInteger(empId) || empId <= 0) {
+    const err = new Error('معرّف الموظف غير صالح');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (monthlyTarget === undefined) {
+    const err = new Error('قيمة التارجت الشهري غير صالحة');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const nextVal = normalizeMonthlyTarget(monthlyTarget);
+
+  const updated = await db.transaction(async (tx) => {
+    const existingRes = await tx.query(
+      'SELECT id, name, branch_id, branch_scope, branch_ids, offline_uuid, monthly_target FROM employees WHERE id = $1',
+      [empId]
+    );
+    if (existingRes.rows.length === 0) {
+      const err = new Error('Employee not found');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const existing = existingRes.rows[0];
+    if (isBranchUser && !hasEmployeeBranchAccess(user, existing)) {
+      const err = new Error('Unauthorized access to this employee');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const res = await tx.query(
+      'UPDATE employees SET monthly_target = $1 WHERE id = $2 RETURNING id, name, branch_id, offline_uuid, monthly_target',
+      [nextVal, empId]
+    );
+    const row = res.rows[0];
+
+    if (config.IS_BRANCH_MODE) {
+      try {
+        await queueSyncOperation(tx, null, 'employee', 'update', empId, row.branch_id || user?.branch_id || 1, {
+          id: empId,
+          offline_uuid: row.offline_uuid,
+          monthly_target: nextVal,
+          clear_monthly_target: nextVal === null,
+        });
+      } catch (e) {
+        console.warn('Failed to queue employee target update sync:', e.message);
+      }
+    }
+
+    try {
+      await logActivity(
+        user?.id || null,
+        user?.username || null,
+        'تعديل التارجت الشهري لموظف',
+        `تم تعديل التارجت الشهري للموظف "${row.name}" إلى ${nextVal === null ? 'الافتراضي' : nextVal}`,
+        'HR',
+        row.branch_id || user?.branch_id || null
+      );
+    } catch {}
+
+    return {
+      id: Number(row.id),
+      monthly_target: nextVal,
+    };
+  });
+
+  touchSyncActivity();
+  return updated;
 }
 
 async function transferEmployee(id, targetBranchId, user) {
   const isAdmin = user && user.role === 'admin';
-  if (!user || (!isAdmin && !hasPermission(user, 'employees.edit'))) {
+  if (!user || (!isAdmin && !hasPermission(user, 'employees.transfer'))) {
     const err = new Error('ليس لديك صلاحية نقل الموظفين');
     err.statusCode = 403;
     throw err;
@@ -919,6 +1072,7 @@ async function transferEmployee(id, targetBranchId, user) {
     return updated.rows[0];
   });
 
+  touchSyncActivity();
   return { success: true, employee: result };
 }
 
@@ -1600,7 +1754,7 @@ async function updateEmployeeTransaction(txId, body, user) {
       throw err;
     }
     if (row.type === 'advance') {
-      if (!hasPermission(user, 'employees.advances.create')) {
+      if (!hasPermission(user, 'employees.advances.edit')) {
         const err = new Error('ليس لديك صلاحية تعديل السلف');
         err.statusCode = 403;
         throw err;
@@ -1656,6 +1810,7 @@ async function updateEmployeeTransaction(txId, body, user) {
     branch_id: branchId,
   });
 
+  touchSyncActivity();
   return updatedRow;
 }
 
@@ -1690,7 +1845,7 @@ async function deleteEmployeeTransaction(txId, user) {
       throw err;
     }
     if (row.type === 'advance') {
-      if (!hasPermission(user, 'employees.advances.create')) {
+      if (!hasPermission(user, 'employees.advances.delete')) {
         const err = new Error('ليس لديك صلاحية حذف السلف');
         err.statusCode = 403;
         throw err;
@@ -1737,6 +1892,7 @@ async function deleteEmployeeTransaction(txId, user) {
     });
   });
 
+  touchSyncActivity();
   return { success: true, deleted_id: Number(txId), type: row.type };
 }
 
@@ -2036,11 +2192,15 @@ async function getEmployeePayslip(id, monthParam, user) {
       [id, month]
     ),
     db.query(
-      `SELECT COALESCE(SUM(total_amount), 0) AS total_sales
-       FROM orders
-       WHERE seller_id = $1
-         AND order_date >= $2::date AND order_date < $3::date
-         AND COALESCE(status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')`,
+      `SELECT COALESCE(SUM(CASE WHEN (o.total_amount - COALESCE((
+                SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+              ), 0)) > 0 THEN (o.total_amount - COALESCE((
+                SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+              ), 0)) ELSE 0 END), 0) AS total_sales
+       FROM orders o
+       WHERE o.seller_id = $1
+         AND o.order_date >= $2::date AND o.order_date < $3::date
+         AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')`,
       [id, monthRange.start, monthRange.end]
     ),
     prevRange
@@ -2067,11 +2227,15 @@ async function getEmployeePayslip(id, monthParam, user) {
       : Promise.resolve({ rows: [] }),
     prevRange
       ? db.query(
-          `SELECT COALESCE(SUM(total_amount), 0) AS total_sales
-           FROM orders
-           WHERE seller_id = $1
-             AND order_date >= $2::date AND order_date < $3::date
-             AND COALESCE(status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')`,
+          `SELECT COALESCE(SUM(CASE WHEN (o.total_amount - COALESCE((
+                    SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+                  ), 0)) > 0 THEN (o.total_amount - COALESCE((
+                    SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id
+                  ), 0)) ELSE 0 END), 0) AS total_sales
+           FROM orders o
+           WHERE o.seller_id = $1
+             AND o.order_date >= $2::date AND o.order_date < $3::date
+             AND COALESCE(o.status, 'completed') NOT IN ('cancelled', 'canceled', 'returned', 'ملغاة', 'ملغي')`,
           [id, prevRange.start, prevRange.end]
         )
       : Promise.resolve({ rows: [{ total_sales: 0 }] }),
@@ -2587,6 +2751,7 @@ async function getEmployeeSalesReport(id, queryOrUser = {}, maybeUser = null) {
       o.total_amount,
       o.paid_amount,
       o.status,
+      COALESCE((SELECT SUM(ret.total_return_amount) FROM returns ret WHERE ret.order_id = o.id), 0) as returned_amount,
       COALESCE(c.name, 'عميل نقدي') as customer_name
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
@@ -2622,8 +2787,15 @@ async function getEmployeeSalesReport(id, queryOrUser = {}, maybeUser = null) {
   (dailyOrdersRes.rows || []).forEach((order) => {
     const day = toCairoDay(order.order_date);
     const totalAmount = Number(order.total_amount || 0);
-    const isReturned = String(order.status || '').toLowerCase() === 'returned';
-    const effectiveAmount = isReturned ? 0 : totalAmount;
+    const statusLower = String(order.status || '').toLowerCase();
+    const isReturned = statusLower === 'returned';
+    const isPartiallyReturned = statusLower === 'partially_returned';
+    const returnedAmount = Number(order.returned_amount || 0);
+    const effectiveAmount = isReturned
+      ? 0
+      : (isPartiallyReturned
+        ? Math.max(0, Math.round((totalAmount - returnedAmount) * 100) / 100)
+        : totalAmount);
     const commissionAmount = Math.round(((effectiveAmount * commissionRate) / 100) * 100) / 100;
 
     sales.push({
@@ -2634,6 +2806,8 @@ async function getEmployeeSalesReport(id, queryOrUser = {}, maybeUser = null) {
       created_at: order.order_date,
       customer_name: order.customer_name || 'عميل نقدي',
       total_amount: totalAmount,
+      returned_amount: returnedAmount,
+      net_amount: effectiveAmount,
       paid_amount: Number(order.paid_amount ?? totalAmount),
       status: order.status || 'completed',
       commission_amount: commissionAmount,
@@ -2694,6 +2868,7 @@ async function getEmployeeSalesReport(id, queryOrUser = {}, maybeUser = null) {
   return {
     employee_name: empRes.rows[0].name,
     commission_rate: commissionRate,
+    monthly_target: formatMonthlyTargetOutput(empRes.rows[0].monthly_target),
     sales,
     total_sales: Math.round(totalSales * 100) / 100,
     total_commission: Math.round(totalCommission * 100) / 100,
@@ -2709,6 +2884,7 @@ module.exports = {
   listEmployees,
   createEmployee,
   updateEmployee,
+  updateEmployeeTarget,
   transferEmployee,
   deactivateEmployee,
   deleteEmployee,

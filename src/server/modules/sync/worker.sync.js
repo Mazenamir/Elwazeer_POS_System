@@ -206,10 +206,50 @@ async function runSync(requestedLimit = 50) {
           sale: 'orders',
           return: 'returns',
           rental: 'rentals',
+          rental_status: 'rentals',
           worn_product: 'worn_products',
         };
         const targetTbl = pendingTableMap[op.entity_type];
-        if (targetTbl) {
+        if (targetTbl === 'rentals') {
+          try {
+            let groupUuid = opPayload?.rental_group_uuid || opPayload?.sold_group_uuid || null;
+            if (!groupUuid) {
+              const gLookup = await db.query('SELECT rental_group_uuid FROM rentals WHERE id = $1 LIMIT 1', [op.entity_id]);
+              groupUuid = gLookup.rows[0]?.rental_group_uuid || null;
+            }
+            const remainingOpsRes = await db.query(
+              `SELECT id, entity_id, payload FROM sync_queue
+               WHERE id != $1
+                 AND entity_type IN ('rental', 'rental_status')
+                 AND status IN ('pending', 'failed')`,
+              [op.id]
+            );
+            const hasPendingForGroup = (remainingOpsRes.rows || []).some((row) => {
+              if (Number(row.entity_id) === Number(op.entity_id)) return true;
+              if (!groupUuid) return false;
+              let rp = row.payload;
+              if (typeof rp === 'string') {
+                try { rp = JSON.parse(rp); } catch { rp = null; }
+              }
+              return rp && (
+                rp.rental_group_uuid === groupUuid
+                || rp.orig_group_uuid === groupUuid
+                || rp.sold_group_uuid === groupUuid
+                || rp.rental?.rental_group_uuid === groupUuid
+              );
+            });
+            if (!hasPendingForGroup) {
+              if (groupUuid) {
+                await db.query(
+                  'UPDATE rentals SET pending_sync = 0 WHERE id = $1 OR (rental_group_uuid IS NOT NULL AND rental_group_uuid = $2)',
+                  [op.entity_id, groupUuid]
+                );
+              } else {
+                await db.query('UPDATE rentals SET pending_sync = 0 WHERE id = $1', [op.entity_id]);
+              }
+            }
+          } catch {}
+        } else if (targetTbl) {
           try {
             await db.query(`UPDATE ${targetTbl} SET pending_sync = 0 WHERE id = $1`, [op.entity_id]);
           } catch {}

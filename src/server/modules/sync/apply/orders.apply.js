@@ -147,6 +147,9 @@ async function applyOrderOperation(tx, operation, payload) {
             ? (typeof orderData.payment_splits === 'object' ? JSON.stringify(orderData.payment_splits) : orderData.payment_splits)
             : null;
           const normOrderMethod = normalizePaymentMethod(orderData.payment_method || 'cash');
+          const customerCreditParam = orderData.customer_credit_amount !== undefined && orderData.customer_credit_amount !== null
+            ? Number(orderData.customer_credit_amount || 0)
+            : null;
           await tx.query(
             `UPDATE orders 
              SET paid_amount = $1, 
@@ -156,8 +159,9 @@ async function applyOrderOperation(tx, operation, payload) {
                  card_amount = $5, 
                  wallet_amount = $6, 
                  bank_transfer_amount = $7, 
-                 payment_splits = $8
-             WHERE id = $9`,
+                 payment_splits = $8,
+                 customer_credit_amount = COALESCE($9, customer_credit_amount)
+             WHERE id = $10`,
             [
               orderData.paid_amount || 0,
               orderData.change_amount || 0,
@@ -167,15 +171,24 @@ async function applyOrderOperation(tx, operation, payload) {
               Number(orderData.wallet_amount || 0),
               Number(orderData.bank_transfer_amount || 0),
               splitsToSave,
+              customerCreditParam,
               centralOrderId
             ]
           );
           const settledAmt = Number(orderData.settled_payment_amount || 0);
           if (settledAmt > 0) {
             const settledMethod = normalizePaymentMethod(orderData.settled_payment_method || orderData.payment_method || 'cash');
-            const opUuid = orderData.operation_uuid || operation.operation_uuid;
+            const opUuid = orderData.payment_offline_uuid || orderData.operation_uuid || operation.operation_uuid || null;
+            const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            const validPaymentUuid = opUuid && uuidRegex.test(String(opUuid).trim()) ? String(opUuid).trim() : null;
             let alreadyRecorded = false;
-            if (opUuid) {
+            if (validPaymentUuid) {
+              const byUuidOrMarker = await tx.query(
+                'SELECT id FROM order_payments WHERE offline_uuid = $1 OR notes LIKE $2 LIMIT 1',
+                [validPaymentUuid, `%[SYNC-${opUuid}]%`]
+              );
+              if (byUuidOrMarker.rows.length) alreadyRecorded = true;
+            } else if (opUuid) {
               const byMarker = await tx.query(
                 'SELECT id FROM order_payments WHERE notes LIKE $1 LIMIT 1',
                 [`%[SYNC-${opUuid}]%`]
@@ -194,9 +207,9 @@ async function applyOrderOperation(tx, operation, payload) {
               const pmtNotes = `سداد دفعة متبقية للطلب #${centralOrderId}${opUuid ? ` [SYNC-${opUuid}]` : ''}`;
               const pmtSellerId = await resolveEmployeeForSync(tx, orderData.seller_id);
               await tx.query(
-                `INSERT INTO order_payments (order_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-                 VALUES ($1, $2, $3, ${CAIRO_NOW_SQL}, $4, $5, $6)`,
-                [centralOrderId, settledAmt, settledMethod, centralBranchId, pmtSellerId, pmtNotes]
+                `INSERT INTO order_payments (order_id, amount, payment_method, payment_date, branch_id, seller_id, notes, offline_uuid)
+                 VALUES ($1, $2, $3, ${CAIRO_NOW_SQL}, $4, $5, $6, $7)`,
+                [centralOrderId, settledAmt, settledMethod, centralBranchId, pmtSellerId, pmtNotes, validPaymentUuid]
               );
             }
           }

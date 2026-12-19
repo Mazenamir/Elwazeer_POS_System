@@ -19,12 +19,15 @@ import {
   Tag,
   Store,
   Undo2,
+  Lock,
 } from 'lucide-react';
 import api from '../../services/api/client';
 import Button from '../../components/ui/Button';
 import Badge from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
 import { useBranch } from '../../context/BranchContext';
+import { useBalancesLock } from '../../context/BalancesLockContext';
+import MaskedBalance from '../../components/common/MaskedBalance';
 
 const CATEGORY_DISPLAY_MAP = {
   'الكل': 'كل التصنيفات',
@@ -44,6 +47,8 @@ const CATEGORY_DISPLAY_MAP = {
 
 export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = null }) {
   const { activeBranchId, branches: contextBranches } = useBranch();
+  const { isCategoryMasked, openUnlockModal } = useBalancesLock();
+  const isMatrixMasked = isCategoryMasked('branch_matrix');
 
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState({
@@ -204,6 +209,23 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
 
   return (
     <div className="space-y-5" id="branch-matrix-print-area">
+      {/* Password Unlock Banner when branch_matrix is masked */}
+      {isMatrixMasked && (
+        <button
+          type="button"
+          onClick={openUnlockModal}
+          className="w-full p-3 rounded-2xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 flex items-center justify-between gap-3 text-xs font-black transition-colors cursor-pointer no-print"
+        >
+          <span className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>أرصدة وكميات الفروع مخفية بكلمة مرور الأرصدة — اضغط هنا لإدخال كلمة المرور وإظهارها</span>
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-black shrink-0">
+            إظهار الأرصدة 🔓
+          </span>
+        </button>
+      )}
+
       {/* 1. Summary Cards */}
       {isBranchSelected ? (
         // Specific Branch Focused Summary Cards
@@ -215,7 +237,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
               <Store className="w-4 h-4 text-amber-400" />
             </div>
             <div className="text-2xl font-black text-amber-400">
-              {Number(summary.selected_branch_stock || 0).toLocaleString()}
+              <MaskedBalance value={Number(summary.selected_branch_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
               <span className="text-xs font-normal text-indigo-200 mr-1.5">قطعة</span>
             </div>
             <div className="text-[11px] text-indigo-200 mt-1 flex items-center justify-between">
@@ -237,7 +259,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
               <Building2 className="w-4 h-4 text-amber-600" />
             </div>
             <div className="text-2xl font-black text-amber-900">
-              {Number(summary.main_warehouse_stock || 0).toLocaleString()}
+              <MaskedBalance value={Number(summary.main_warehouse_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
               <span className="text-xs font-normal text-amber-700 mr-1.5">قطعة</span>
             </div>
             <div className="text-[11px] text-amber-700 font-bold mt-1">
@@ -252,7 +274,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
               <Warehouse className="w-4 h-4 text-slate-600" />
             </div>
             <div className="text-2xl font-black text-slate-900">
-              {Number(summary.total_company_stock || 0).toLocaleString()}
+              <MaskedBalance value={Number(summary.total_company_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
               <span className="text-xs font-normal text-slate-500 mr-1.5">قطعة</span>
             </div>
             <div className="text-[11px] text-slate-500 font-bold mt-1">
@@ -269,7 +291,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                   <DollarSign className="w-4 h-4 text-emerald-600" />
                 </div>
                 <div className="text-xl font-black text-emerald-800">
-                  {Number(summary.selected_branch_retail_value || 0).toLocaleString()}
+                  <MaskedBalance value={Number(summary.selected_branch_retail_value || 0)} category="branch_financial" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
                   <span className="text-xs font-bold text-emerald-600 mr-1">ج.م</span>
                 </div>
                 <div className="text-[10px] text-emerald-600 font-bold mt-1">
@@ -283,7 +305,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                   <TrendingUp className="w-4 h-4 text-blue-600" />
                 </div>
                 <div className="text-xl font-black text-blue-800">
-                  {Number(summary.selected_branch_cost_value || 0).toLocaleString()}
+                  <MaskedBalance value={Number(summary.selected_branch_cost_value || 0)} category="branch_financial" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
                   <span className="text-xs font-bold text-blue-600 mr-1">ج.م</span>
                 </div>
                 <div className="text-[10px] text-blue-600 font-bold mt-1">
@@ -303,7 +325,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
               <Warehouse className="w-4 h-4 text-amber-400" />
             </div>
             <div className="text-2xl font-black text-amber-400">
-              {Number(summary.total_company_stock || 0).toLocaleString()}
+              <MaskedBalance value={Number(summary.total_company_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
               <span className="text-xs font-normal text-neutral-300 mr-1.5">قطعة</span>
             </div>
             <div className="text-[11px] text-neutral-400 mt-1">
@@ -318,7 +340,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
               <Building2 className="w-4 h-4 text-amber-600" />
             </div>
             <div className="text-2xl font-black text-amber-900">
-              {Number(summary.main_warehouse_stock || 0).toLocaleString()}
+              <MaskedBalance value={Number(summary.main_warehouse_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
               <span className="text-xs font-normal text-amber-700 mr-1.5">قطعة</span>
             </div>
             <div className="text-[11px] text-amber-700 font-bold mt-1">
@@ -335,7 +357,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                   <DollarSign className="w-4 h-4 text-emerald-600" />
                 </div>
                 <div className="text-xl font-black text-emerald-800">
-                  {Number(summary.total_retail_value || 0).toLocaleString()}
+                  <MaskedBalance value={Number(summary.total_retail_value || 0)} category="branch_financial" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
                   <span className="text-xs font-bold text-emerald-600 mr-1">ج.م</span>
                 </div>
                 <div className="text-[10px] text-emerald-600 font-bold mt-1">
@@ -349,7 +371,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                   <TrendingUp className="w-4 h-4 text-blue-600" />
                 </div>
                 <div className="text-xl font-black text-blue-800">
-                  {Number(summary.total_cost_value || 0).toLocaleString()}
+                  <MaskedBalance value={Number(summary.total_cost_value || 0)} category="branch_financial" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
                   <span className="text-xs font-bold text-blue-600 mr-1">ج.م</span>
                 </div>
                 <div className="text-[10px] text-blue-600 font-bold mt-1">
@@ -367,7 +389,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                 <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
               </div>
               <div className="text-xl font-black text-[#24221F]">
-                {Number(b.total_stock || 0).toLocaleString()}
+                <MaskedBalance value={Number(b.total_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} />
                 <span className="text-xs font-normal text-[#777266] mr-1.5">قطعة</span>
               </div>
               <div className="text-[10px] text-[#777266] mt-1">
@@ -389,7 +411,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
             >
               <span className="font-bold text-[#24221F]">{b.branch_name}:</span>
               <span className="font-black text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded-md">
-                {Number(b.total_stock || 0).toLocaleString()} ق
+                <MaskedBalance value={Number(b.total_stock || 0)} category="branch_matrix" suffix="" showIcon={false} format={(v) => Number(v || 0).toLocaleString()} /> ق
               </span>
             </div>
           ))}
@@ -678,7 +700,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                                     : 'text-stone-300'
                                 }`}
                               >
-                                {bStock}
+                                <MaskedBalance value={bStock} category="branch_matrix" suffix="" showIcon={false} format={(v) => String(v ?? 0)} />
                               </span>
                             </td>
                           );
@@ -693,7 +715,7 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                                 : 'bg-rose-100 text-rose-700'
                             }`}
                           >
-                            {totalStock}
+                            <MaskedBalance value={totalStock} category="branch_matrix" suffix="" showIcon={false} format={(v) => String(v ?? 0)} />
                           </span>
                         </td>
 
@@ -804,13 +826,13 @@ export default function BranchStockMatrix({ isAdmin = false, onFiltersChange = n
                                                     : 'text-stone-300'
                                                 }`}
                                               >
-                                                {szQty}
+                                                <MaskedBalance value={szQty} category="branch_matrix" suffix="" showIcon={false} format={(v) => String(v ?? 0)} />
                                               </span>
                                             </td>
                                           );
                                         })}
                                         <td className="py-2 px-3 text-center font-black text-amber-900 bg-amber-50/70 border-r border-[#E6DECD]">
-                                          {szTotal}
+                                          <MaskedBalance value={szTotal} category="branch_matrix" suffix="" showIcon={false} format={(v) => String(v ?? 0)} />
                                         </td>
                                       </tr>
                                     );

@@ -18,7 +18,7 @@ router.get(
 // Expenses CRUD
 router.get('/expenses', requirePermission('expenses.list.view', 'expenses.create'), expensesController.listExpenses);
 router.post('/expenses', requirePermission('expenses.create'), expensesController.createExpense);
-router.put('/expenses/:id', requirePermission('expenses.create'), expensesController.updateExpense);
-router.delete('/expenses/:id', requirePermission('expenses.delete'), expensesController.deleteExpense);
+router.put('/expenses/:id', requirePermission('expenses.edit', 'expenses.edit_any_day', 'expenses.create'), expensesController.updateExpense);
+router.delete('/expenses/:id', requirePermission('expenses.delete', 'expenses.delete_any_day'), expensesController.deleteExpense);
 
 module.exports = router;

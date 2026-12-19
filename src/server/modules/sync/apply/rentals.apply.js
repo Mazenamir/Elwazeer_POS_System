@@ -21,6 +21,21 @@ const {
   resolveBranchIdForSync,
 } = require('../sync.utils');
 
+let _pgHasRemainingAmountCol = null;
+async function hasRentalsRemainingAmountCol(tx) {
+  if (tx?.sqlite) return true;
+  if (_pgHasRemainingAmountCol !== null) return _pgHasRemainingAmountCol;
+  try {
+    const r = await tx.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'rentals' AND column_name = 'remaining_amount' LIMIT 1"
+    );
+    _pgHasRemainingAmountCol = r.rows.length > 0;
+  } catch {
+    _pgHasRemainingAmountCol = false;
+  }
+  return _pgHasRemainingAmountCol;
+}
+
 async function resolveRentalInventoryIdForSync(tx, candidateId, barcode = null, name = null, sizeCut = null, color = null) {
   const cleanBc = barcode ? String(barcode).trim() : '';
   const cleanName = name ? String(name).trim() : '';
@@ -78,7 +93,7 @@ async function applyRentalOperation(tx, operation, payload) {
           : (payload.offline_uuid
               ? await tx.query('SELECT * FROM rentals WHERE offline_uuid = $1 ORDER BY id', [payload.offline_uuid])
               : await tx.query('SELECT * FROM rentals WHERE id = $1 ORDER BY id', [payload.id || operation.entity_id]));
-        if (!existingRes.rows.length) return;
+        if (!existingRes.rows.length) return { success: false, not_found: true, error: 'RENTAL_NOT_FOUND_ON_CENTRAL' };
         const existingRows = existingRes.rows;
         const primary = existingRows[0];
         const branchId = Number(payload.branch_id || primary.branch_id || operation.branch_id || 1);
@@ -138,6 +153,7 @@ async function applyRentalOperation(tx, operation, payload) {
           : null;
         const normMethod = normalizePaymentMethod(payload.payment_method || primary.payment_method || 'cash');
 
+        const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
         await tx.query(
           `UPDATE rentals
            SET rental_inventory_id = $1,
@@ -147,6 +163,7 @@ async function applyRentalOperation(tx, operation, payload) {
                deposit = COALESCE($5, deposit),
                paid_amount = COALESCE($6, paid_amount),
                remaining = COALESCE($7, remaining),
+               ${hasRemAmtCol ? 'remaining_amount = COALESCE($7, remaining_amount),' : ''}
                daily_fine = COALESCE($8, daily_fine),
                seller_id = $9,
                notes = COALESCE($10, notes),
@@ -252,7 +269,7 @@ async function applyRentalOperation(tx, operation, payload) {
             await tx.query(
               `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
                VALUES ($1, $2, $3, 'settlement', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)
-               ON CONFLICT (offline_uuid) DO UPDATE SET
+               ON CONFLICT (offline_uuid) WHERE offline_uuid IS NOT NULL DO UPDATE SET
                  amount = EXCLUDED.amount,
                  payment_method = EXCLUDED.payment_method,
                  notes = EXCLUDED.notes`,
@@ -319,7 +336,7 @@ async function applyRentalOperation(tx, operation, payload) {
             await tx.query(
               `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
                VALUES ($1, $2, $3, 'settlement', ${CAIRO_NOW_SQL}, $4, $5, $6, $7)
-               ON CONFLICT (offline_uuid) DO NOTHING`,
+               ON CONFLICT (offline_uuid) WHERE offline_uuid IS NOT NULL DO NOTHING`,
               [
                 targetRental.id,
                 Number(ep.amount),
@@ -405,11 +422,14 @@ async function applyRentalOperation(tx, operation, payload) {
         if (!exists.rows.length && payload.rental_group_uuid) {
           exists = await tx.query('SELECT * FROM rentals WHERE rental_group_uuid = $1 ORDER BY id ASC', [payload.rental_group_uuid]);
         }
-        if (!exists.rows.length && !payload.offline_uuid && !payload.rental_group_uuid && rentalId) {
-          exists = await tx.query('SELECT * FROM rentals WHERE id = $1', [rentalId]);
+        const opBranchId = toPositiveIntOrNull(payload.branch_id || operation.branch_id);
+        if (!exists.rows.length && rentalId) {
+          exists = opBranchId
+            ? await tx.query('SELECT * FROM rentals WHERE id = $1 AND branch_id = $2', [rentalId, opBranchId])
+            : await tx.query('SELECT * FROM rentals WHERE id = $1', [rentalId]);
         }
         const existingRental = exists.rows[0];
-        if (!existingRental) return { success: false, not_found: true };
+        if (!existingRental) return { success: false, not_found: true, error: 'RENTAL_NOT_FOUND_ON_CENTRAL' };
         const targetId = existingRental.id;
         if (targetId) {
           const groupUuid = payload.rental_group_uuid || existingRental?.rental_group_uuid;
@@ -419,9 +439,14 @@ async function applyRentalOperation(tx, operation, payload) {
             if (gRes.rows.length) groupRows = gRes.rows;
           }
           const wasAlreadyReturned = groupRows.every((r) => r.status === 'returned');
+          const nextRemainingVal = payload.remaining !== undefined
+            ? payload.remaining
+            : (payload.remaining_amount !== undefined ? payload.remaining_amount : null);
+          const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
           await tx.query(
             `UPDATE rentals
              SET remaining = COALESCE($1, remaining),
+                 ${hasRemAmtCol ? 'remaining_amount = COALESCE($1, remaining_amount),' : ''}
                  status = COALESCE($2, status),
                  fine_amount = COALESCE($3, fine_amount),
                  paid_amount = COALESCE($4, paid_amount),
@@ -429,12 +454,14 @@ async function applyRentalOperation(tx, operation, payload) {
                  card_amount = COALESCE($6, card_amount),
                  wallet_amount = COALESCE($7, wallet_amount),
                  bank_transfer_amount = COALESCE($8, bank_transfer_amount),
+                 customer_credit_amount = COALESCE($13, customer_credit_amount),
+                 notes = COALESCE($14, notes),
                  payment_method = COALESCE($9, payment_method),
                  payment_splits = COALESCE($10, payment_splits),
                  actual_return_date = CASE WHEN $2 = 'returned' THEN COALESCE($12::date, ${CAIRO_DATE_SQL}) ELSE actual_return_date END
              WHERE id = $11`,
             [
-              payload.remaining !== undefined ? payload.remaining : null,
+              nextRemainingVal,
               payload.status || null,
               payload.fine_amount !== undefined ? payload.fine_amount : null,
               payload.paid_amount !== undefined ? payload.paid_amount : null,
@@ -446,6 +473,8 @@ async function applyRentalOperation(tx, operation, payload) {
               payload.payment_splits ? (typeof payload.payment_splits === 'object' ? JSON.stringify(payload.payment_splits) : payload.payment_splits) : null,
               targetId,
               payload.actual_return_date || null,
+              payload.customer_credit_amount !== undefined ? payload.customer_credit_amount : null,
+              payload.notes !== undefined ? payload.notes : null,
             ]
           );
 
@@ -454,6 +483,7 @@ async function applyRentalOperation(tx, operation, payload) {
               `UPDATE rentals
                SET status = $1,
                    remaining = CASE WHEN id = $2 THEN remaining ELSE 0 END,
+                   ${hasRemAmtCol ? 'remaining_amount = CASE WHEN id = $2 THEN remaining_amount ELSE 0 END,' : ''}
                    actual_return_date = CASE WHEN $1 = 'returned' THEN COALESCE($3::date, ${CAIRO_DATE_SQL}) ELSE actual_return_date END
                WHERE rental_group_uuid = $4 AND id != $2`,
               [payload.status, targetId, payload.actual_return_date || null, groupUuid]
@@ -523,7 +553,7 @@ async function applyRentalOperation(tx, operation, payload) {
                 await tx.query(
                   `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
                    VALUES ($1, $2, $3, $4, COALESCE($5::timestamp, ${CAIRO_NOW_SQL}), $6, $7, $8, $9)
-                   ON CONFLICT (offline_uuid) DO NOTHING`,
+                   ON CONFLICT (offline_uuid) WHERE offline_uuid IS NOT NULL DO NOTHING`,
                   [targetId, spAmt, spMethod, spType, sp.payment_date || null, branchId, rentalPmtSellerId, pmtNotes, spUuid]
                 );
               }
@@ -560,7 +590,7 @@ async function applyRentalOperation(tx, operation, payload) {
               await tx.query(
                 `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
                  VALUES ($1, $2, $3, $4, COALESCE($5::timestamp, ${CAIRO_NOW_SQL}), $6, $7, $8, $9)
-                 ON CONFLICT (offline_uuid) DO NOTHING`,
+                 ON CONFLICT (offline_uuid) WHERE offline_uuid IS NOT NULL DO NOTHING`,
                 [
                   targetId,
                   settledAmt,
@@ -684,10 +714,13 @@ async function applyRentalOperation(tx, operation, payload) {
       if (!rentalRes.rows.length && lookupGroupUuid) {
         rentalRes = await tx.query('SELECT * FROM rentals WHERE rental_group_uuid = $1 ORDER BY id ASC', [lookupGroupUuid]);
       }
-      if (!rentalRes.rows.length && !lookupUuid && !lookupGroupUuid && lookupId) {
-        rentalRes = await tx.query('SELECT * FROM rentals WHERE id = $1', [lookupId]);
+      const opBranchId = toPositiveIntOrNull(payload.branch_id || operation.branch_id);
+      if (!rentalRes.rows.length && lookupId) {
+        rentalRes = opBranchId
+          ? await tx.query('SELECT * FROM rentals WHERE id = $1 AND branch_id = $2', [lookupId, opBranchId])
+          : await tx.query('SELECT * FROM rentals WHERE id = $1', [lookupId]);
       }
-      if (!rentalRes.rows.length) return { success: false, not_found: true };
+      if (!rentalRes.rows.length) return { success: false, not_found: true, error: 'RENTAL_NOT_FOUND_ON_CENTRAL' };
       const rental = rentalRes.rows[0];
 
       const isPickup = operation.action === 'pickup' || (operation.action === 'update' && payload.status === 'active');
@@ -729,9 +762,21 @@ async function applyRentalOperation(tx, operation, payload) {
         if (groupUuid) {
           const gRes = await tx.query('SELECT * FROM rentals WHERE rental_group_uuid = $1 ORDER BY id ASC', [groupUuid]);
           if (gRes.rows.length) groupRentals = gRes.rows;
-          await tx.query("UPDATE rentals SET status = 'active' WHERE rental_group_uuid = $1", [groupUuid]);
+          await tx.query(
+            `UPDATE rentals
+             SET status = 'active',
+                 actual_pickup_date = COALESCE($2::timestamp, actual_pickup_date, ${CAIRO_NOW_SQL})
+             WHERE rental_group_uuid = $1`,
+            [groupUuid, payload.actual_pickup_date || null]
+          );
         } else {
-          await tx.query("UPDATE rentals SET status = 'active' WHERE id = $1", [rental.id]);
+          await tx.query(
+            `UPDATE rentals
+             SET status = 'active',
+                 actual_pickup_date = COALESCE($2::timestamp, actual_pickup_date, ${CAIRO_NOW_SQL})
+             WHERE id = $1`,
+            [rental.id, payload.actual_pickup_date || null]
+          );
         }
 
         const invIds = groupRentals.map((r) => r.rental_inventory_id).filter(Boolean);
@@ -805,7 +850,7 @@ async function applyRentalOperation(tx, operation, payload) {
             await tx.query(
               `INSERT INTO rental_payments (rental_id, amount, payment_method, payment_type, payment_date, branch_id, seller_id, notes, offline_uuid)
                VALUES ($1, $2, $3, 'cancellation_refund', COALESCE($4::timestamp, ${CAIRO_NOW_SQL}), $5, $6, $7, $8)
-               ON CONFLICT (offline_uuid) DO NOTHING`,
+               ON CONFLICT (offline_uuid) WHERE offline_uuid IS NOT NULL DO NOTHING`,
               [rental.id, -refundAmt, refundMethod, payload.refund_date || null, rental.branch_id || operation.branch_id || 1, refundSellerId, finalNotes, refundUuid]
             );
           }
@@ -909,12 +954,20 @@ async function applyRentalOperation(tx, operation, payload) {
         }
 
         const alreadyPaid = Number(primary.paid_amount ?? primary.deposit ?? 0);
-        const deductedPaid = payload.deducted_paid_amount !== undefined && payload.deducted_paid_amount !== null
-          ? Math.min(sellPrice, alreadyPaid, Math.max(0, Number(payload.deducted_paid_amount)))
+        const rawDeducted = payload.deducted_paid ?? payload.deducted_paid_amount;
+        const deductedPaid = rawDeducted !== undefined && rawDeducted !== null
+          ? Math.min(sellPrice, alreadyPaid, Math.max(0, Number(rawDeducted)))
           : (isPartial ? 0 : Math.min(sellPrice, alreadyPaid));
         const netAmountDue = payload.net_amount_due !== undefined && payload.net_amount_due !== null
           ? Math.max(0, Number(payload.net_amount_due))
           : Math.max(0, Number((sellPrice - deductedPaid).toFixed(2)));
+        const paidNow = payload.paid_now !== undefined && payload.paid_now !== null
+          ? Math.max(0, Math.min(netAmountDue, Number(payload.paid_now)))
+          : netAmountDue;
+        const totalOrderPaid = Math.min(sellPrice, Number((deductedPaid + paidNow).toFixed(2)));
+        const soldBranchInvoiceNumber = payload.branch_invoice_number !== undefined && payload.branch_invoice_number !== null && String(payload.branch_invoice_number).trim() !== ''
+          ? String(payload.branch_invoice_number).trim()
+          : (primary.branch_invoice_number != null ? String(primary.branch_invoice_number) : String(primary.id));
 
         const orderOfflineUuid = payload.order_offline_uuid || payload.operation_uuid || newUuid();
         const existingOrder = await tx.query('SELECT id FROM orders WHERE offline_uuid = $1', [orderOfflineUuid]);
@@ -922,7 +975,10 @@ async function applyRentalOperation(tx, operation, payload) {
 
         if (existingOrder.rows.length) {
           saleOrderId = existingOrder.rows[0].id;
-          await tx.query("UPDATE orders SET order_source = 'rental_sale', branch_invoice_number = NULL WHERE id = $1", [saleOrderId]);
+          await tx.query(
+            "UPDATE orders SET order_source = 'rental_sale', branch_invoice_number = COALESCE(branch_invoice_number, $2) WHERE id = $1",
+            [saleOrderId, soldBranchInvoiceNumber]
+          );
         } else {
           const pMethod = normalizePaymentMethod(payload.payment_method || primary.payment_method || 'cash');
           let r_cash = 0;
@@ -932,7 +988,7 @@ async function applyRentalOperation(tx, operation, payload) {
           let r_customer_credit = 0;
           let splitsJson = null;
 
-          if (netAmountDue > 0) {
+          if (paidNow > 0) {
             if (pMethod === 'split' && Array.isArray(payload.payment_splits) && payload.payment_splits.length > 0) {
               const cleanSplits = payload.payment_splits
                 .map((s) => ({ method: normalizePaymentMethod(s.method || 'cash'), amount: Number(s.amount || 0) }))
@@ -952,11 +1008,11 @@ async function applyRentalOperation(tx, operation, payload) {
               r_bank = Number(payload.bank_transfer_amount || 0);
               r_customer_credit = Number(payload.customer_credit_amount || 0);
             } else {
-              if (pMethod === 'card') r_card = netAmountDue;
-              else if (pMethod === 'wallet') r_wallet = netAmountDue;
-              else if (pMethod === 'bank_transfer') r_bank = netAmountDue;
-              else if (pMethod === 'customer_credit') r_customer_credit = netAmountDue;
-              else r_cash = netAmountDue;
+              if (pMethod === 'card') r_card = paidNow;
+              else if (pMethod === 'wallet') r_wallet = paidNow;
+              else if (pMethod === 'bank_transfer') r_bank = paidNow;
+              else if (pMethod === 'customer_credit') r_customer_credit = paidNow;
+              else r_cash = paidNow;
             }
           }
 
@@ -966,7 +1022,7 @@ async function applyRentalOperation(tx, operation, payload) {
               paid_amount, change_amount, order_source, branch_invoice_number, offline_uuid,
               cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, payment_splits
             )
-             VALUES ($1, $2, COALESCE($7::timestamp, ${CAIRO_NOW_SQL}), $3, $4, $5, $8, 0, 'rental_sale', NULL, $6, $9, $10, $11, $12, $13, $14)
+             VALUES ($1, $2, COALESCE($7::timestamp, ${CAIRO_NOW_SQL}), $3, $4, $5, $8, 0, 'rental_sale', $15, $6, $9, $10, $11, $12, $13, $14)
              RETURNING id`,
             [
               primary.customer_id,
@@ -976,13 +1032,14 @@ async function applyRentalOperation(tx, operation, payload) {
               primary.seller_id || null,
               orderOfflineUuid,
               payload.order_date || null,
-              netAmountDue,
+              totalOrderPaid,
               r_cash,
               r_card,
               r_wallet,
               r_bank,
               r_customer_credit,
               splitsJson,
+              soldBranchInvoiceNumber,
             ]
           );
           saleOrderId = orderRes.rows[0].id;
@@ -1027,6 +1084,7 @@ async function applyRentalOperation(tx, operation, payload) {
           }
         }
 
+        const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
         if (!isPartial) {
           const allGroupIds = groupRentals.map((r) => r.id);
           await tx.query(
@@ -1035,6 +1093,7 @@ async function applyRentalOperation(tx, operation, payload) {
                  actual_return_date = CURRENT_DATE,
                  total_price = CASE WHEN id = $2 THEN $1 ELSE 0 END,
                  remaining = 0,
+                 ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
                  sale_order_id = $3
              WHERE id = ANY($4::int[])`,
             [sellPrice, primary.id, saleOrderId, allGroupIds]
@@ -1054,6 +1113,40 @@ async function applyRentalOperation(tx, operation, payload) {
           const remCustomArr = Array.isArray(payload.remaining_custom_items) ? payload.remaining_custom_items : [];
           const soldCustomArr = Array.isArray(payload.selected_custom_items) ? payload.selected_custom_items : [];
 
+          // Match branch proportional split-row buckets (or use explicit payload buckets if sent)
+          const deductRatio = alreadyPaid > 0 ? Math.min(1, Math.max(0, deductedPaid / alreadyPaid)) : 0;
+          let origCash = Number(primary.cash_amount || 0);
+          let origCard = Number(primary.card_amount || 0);
+          let origWallet = Number(primary.wallet_amount || 0);
+          let origBank = Number(primary.bank_transfer_amount || 0);
+          let origCustCredit = Number(primary.customer_credit_amount || 0);
+          if (origCash === 0 && origCard === 0 && origWallet === 0 && origBank === 0 && origCustCredit === 0 && alreadyPaid > 0) {
+            const om = normalizePaymentMethod(primary.payment_method || 'cash');
+            if (om === 'card') origCard = alreadyPaid;
+            else if (om === 'wallet') origWallet = alreadyPaid;
+            else if (om === 'bank_transfer') origBank = alreadyPaid;
+            else if (om === 'customer_credit') origCustCredit = alreadyPaid;
+            else origCash = alreadyPaid;
+          }
+          const origDeposit = Number(primary.deposit || 0);
+          const splitShare = (num) => (deductRatio <= 0 ? 0 : (deductRatio >= 1 ? num : Math.min(num, Number((num * deductRatio).toFixed(2)))));
+          const payloadSoldBuckets = payload.sold_rental_buckets && typeof payload.sold_rental_buckets === 'object' ? payload.sold_rental_buckets : null;
+          const payloadRemBuckets = payload.remaining_rental_buckets && typeof payload.remaining_rental_buckets === 'object' ? payload.remaining_rental_buckets : null;
+
+          const soldDeposit = payloadSoldBuckets?.deposit !== undefined ? Number(payloadSoldBuckets.deposit) : splitShare(origDeposit);
+          const soldCash = payloadSoldBuckets?.cash_amount !== undefined ? Number(payloadSoldBuckets.cash_amount) : splitShare(origCash);
+          const soldCard = payloadSoldBuckets?.card_amount !== undefined ? Number(payloadSoldBuckets.card_amount) : splitShare(origCard);
+          const soldWallet = payloadSoldBuckets?.wallet_amount !== undefined ? Number(payloadSoldBuckets.wallet_amount) : splitShare(origWallet);
+          const soldBank = payloadSoldBuckets?.bank_transfer_amount !== undefined ? Number(payloadSoldBuckets.bank_transfer_amount) : splitShare(origBank);
+          const soldCustCredit = payloadSoldBuckets?.customer_credit_amount !== undefined ? Number(payloadSoldBuckets.customer_credit_amount) : splitShare(origCustCredit);
+
+          const remDeposit = payloadRemBuckets?.deposit !== undefined ? Number(payloadRemBuckets.deposit) : Math.max(0, Number((origDeposit - soldDeposit).toFixed(2)));
+          const remCash = payloadRemBuckets?.cash_amount !== undefined ? Number(payloadRemBuckets.cash_amount) : Math.max(0, Number((origCash - soldCash).toFixed(2)));
+          const remCard = payloadRemBuckets?.card_amount !== undefined ? Number(payloadRemBuckets.card_amount) : Math.max(0, Number((origCard - soldCard).toFixed(2)));
+          const remWallet = payloadRemBuckets?.wallet_amount !== undefined ? Number(payloadRemBuckets.wallet_amount) : Math.max(0, Number((origWallet - soldWallet).toFixed(2)));
+          const remBank = payloadRemBuckets?.bank_transfer_amount !== undefined ? Number(payloadRemBuckets.bank_transfer_amount) : Math.max(0, Number((origBank - soldBank).toFixed(2)));
+          const remCustCredit = payloadRemBuckets?.customer_credit_amount !== undefined ? Number(payloadRemBuckets.customer_credit_amount) : Math.max(0, Number((origCustCredit - soldCustCredit).toFixed(2)));
+
           if (unselectedRows.length > 0) {
             const remainingPrimary = unselectedRows[0];
             await tx.query(
@@ -1061,14 +1154,27 @@ async function applyRentalOperation(tx, operation, payload) {
                SET rental_group_uuid = $1,
                    total_price = $2,
                    paid_amount = $3,
-                   remaining = $4,
-                   custom_items = $5
-               WHERE id = $6`,
+                   deposit = $4,
+                   remaining = $5,
+                   ${hasRemAmtCol ? 'remaining_amount = $5,' : ''}
+                   cash_amount = $6,
+                   card_amount = $7,
+                   wallet_amount = $8,
+                   bank_transfer_amount = $9,
+                   customer_credit_amount = $10,
+                   custom_items = $11
+               WHERE id = $12`,
               [
                 origGroupUuid,
                 remTotal,
                 remPaid,
+                remDeposit,
                 remBalance,
+                remCash,
+                remCard,
+                remWallet,
+                remBank,
+                remCustCredit,
                 remCustomArr.length > 0 ? JSON.stringify(remCustomArr) : null,
                 remainingPrimary.id,
               ]
@@ -1080,7 +1186,14 @@ async function applyRentalOperation(tx, operation, payload) {
                  SET rental_group_uuid = $1,
                      total_price = 0,
                      paid_amount = 0,
+                     deposit = 0,
                      remaining = 0,
+                     ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
+                     cash_amount = 0,
+                     card_amount = 0,
+                     wallet_amount = 0,
+                     bank_transfer_amount = 0,
+                     customer_credit_amount = 0,
                      custom_items = NULL
                  WHERE id = ANY($2::int[])`,
                 [origGroupUuid, remSecIds]
@@ -1100,14 +1213,27 @@ async function applyRentalOperation(tx, operation, payload) {
                    rental_group_uuid = $1,
                    total_price = $2,
                    paid_amount = $3,
+                   deposit = $4,
                    remaining = 0,
-                   custom_items = $4,
-                   sale_order_id = $5
-               WHERE id = $6`,
+                   ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
+                   cash_amount = $5,
+                   card_amount = $6,
+                   wallet_amount = $7,
+                   bank_transfer_amount = $8,
+                   customer_credit_amount = $9,
+                   custom_items = $10,
+                   sale_order_id = $11
+               WHERE id = $12`,
               [
                 soldGroupUuid,
                 sellPrice,
                 deductedPaid,
+                soldDeposit,
+                soldCash,
+                soldCard,
+                soldWallet,
+                soldBank,
+                soldCustCredit,
                 soldCustomArr.length > 0 ? JSON.stringify(soldCustomArr) : null,
                 saleOrderId,
                 soldPrimary.id,
@@ -1122,7 +1248,14 @@ async function applyRentalOperation(tx, operation, payload) {
                      rental_group_uuid = $1,
                      total_price = 0,
                      paid_amount = 0,
+                     deposit = 0,
                      remaining = 0,
+                     ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
+                     cash_amount = 0,
+                     card_amount = 0,
+                     wallet_amount = 0,
+                     bank_transfer_amount = 0,
+                     customer_credit_amount = 0,
                      custom_items = NULL,
                      sale_order_id = $2
                  WHERE id = ANY($3::int[])`,

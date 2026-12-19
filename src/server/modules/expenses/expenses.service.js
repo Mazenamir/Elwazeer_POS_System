@@ -1,13 +1,28 @@
 const db = require('../../database/connection');
 const config = require('../../config/env');
 const { CAIRO_DATE_SQL } = require('../../../shared/constants/system');
-const { isBranchScopedUser, hasInventoryAdminAccess } = require('../../../shared/constants/permissions');
+const { isBranchScopedUser, hasInventoryAdminAccess, hasPermission } = require('../../../shared/constants/permissions');
 const { getCairoDateTimeParts, getDatabaseCairoNow } = require('../../../shared/utils/date');
 const { likePattern, newUuid } = require('../../../shared/utils/string');
 const { parsePositiveInt } = require('../../../shared/utils/numbers');
 const { parsePagination, appendPagination, paginatedPayload } = require('../../../shared/utils/pagination');
 const { queueSyncOperation, logActivity } = require('../../database/sync.helpers');
 const { getUserAuthorizedBranchIds, hasBranchAccess, validateBranchAccess, resolveEffectiveBranchId } = require('../../middleware/branchScope.middleware');
+
+function isAdminUser(user) {
+  return Boolean(user && user.role === 'admin');
+}
+
+function canViewAllExpenseBranches(user) {
+  return Boolean(
+    user && (
+      isAdminUser(user) ||
+      user.branch_scope === 'all' ||
+      user.role === 'accountant' ||
+      hasPermission(user, 'expenses.view_all_branches')
+    )
+  );
+}
 
 function toPositiveBranchInt(val) {
   const n = Number(val);
@@ -46,8 +61,8 @@ async function getExpensesSummary(query = {}, user = null) {
   let branchClause = '';
   const requestedBranchInt = (query.branch_id && query.branch_id !== 'all') ? toPositiveBranchInt(query.branch_id) : null;
 
-  if (user && user.role !== 'admin') {
-    if (user.branch_scope === 'all' || user.role === 'accountant') {
+  if (user && !isAdminUser(user)) {
+    if (canViewAllExpenseBranches(user)) {
       if (requestedBranchInt) {
         branchParams.push(requestedBranchInt);
         branchClause = `AND branch_id = $${branchParams.length}`;
@@ -99,8 +114,8 @@ async function getExpensesSummary(query = {}, user = null) {
   const filterParams = [];
   const filterWhere = ['is_deleted IS NOT TRUE'];
 
-  if (user && user.role !== 'admin') {
-    if (user.branch_scope === 'all' || user.role === 'accountant') {
+  if (user && !isAdminUser(user)) {
+    if (canViewAllExpenseBranches(user)) {
       if (requestedBranchInt) {
         filterParams.push(requestedBranchInt);
         filterWhere.push(`branch_id = $${filterParams.length}`);
@@ -209,8 +224,8 @@ async function listExpenses(query = {}, user = null) {
   const where = ['e.is_deleted IS NOT TRUE'];
   const requestedBranchInt = (query.branch_id && query.branch_id !== 'all') ? toPositiveBranchInt(query.branch_id) : null;
 
-  if (user && user.role !== 'admin') {
-    if (user.branch_scope === 'all' || user.role === 'accountant') {
+  if (user && !isAdminUser(user)) {
+    if (canViewAllExpenseBranches(user)) {
       if (requestedBranchInt) {
         params.push(requestedBranchInt);
         where.push(`e.branch_id = $${params.length}`);
@@ -347,8 +362,8 @@ async function listExpenses(query = {}, user = null) {
 async function listExpenseCashiers(user = null) {
   const params = [];
   let branchFilter = '';
-  if (user && user.role !== 'admin') {
-    if (user.branch_scope === 'all' || user.role === 'accountant') {
+  if (user && !isAdminUser(user)) {
+    if (canViewAllExpenseBranches(user)) {
       // no branch filter
     } else if (user.branch_scope === 'selected') {
       const authIds = getUserAuthorizedBranchIds(user);
@@ -424,6 +439,18 @@ async function createExpense(body, user, req) {
     throw err;
   }
 
+  const requestedDate = expense_date !== undefined && expense_date !== null && String(expense_date).trim() !== ''
+    ? formatExpenseDateOnly(expense_date)
+    : null;
+  if (requestedDate && user && !isAdminUser(user) && !hasPermission(user, 'expenses.edit_any_day')) {
+    const todayCairo = (await getDatabaseCairoNow(db)).date;
+    if (requestedDate !== todayCairo) {
+      const err = new Error('لا يمكنك تسجيل مصروف بتاريخ يوم آخر؛ يتطلب صلاحية تعديل المصروفات في أي يوم');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
   // Prevent duplicate submissions within 3 seconds (match exact notes too, and use unixepoch on SQLite so 'T' vs ' ' never false-positives)
   if (user?.id) {
     const cleanCheckNotes = (notes || '').trim() || null;
@@ -490,7 +517,7 @@ async function createExpense(body, user, req) {
         final_branch_id,
         category,
         final_amount,
-        expense_date || cairoDate,
+        requestedDate || cairoDate,
         finalNotes,
         offlineUuid,
         final_payment_method,
@@ -506,14 +533,14 @@ async function createExpense(body, user, req) {
       if (!existingBonus.rows.length) {
         await tx.query(
           'INSERT INTO employee_transactions (employee_id, type, amount, transaction_date, notes, branch_id, offline_uuid) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-          [bonusEmployeeId, 'bonus', final_amount, expense_date || cairoDate, finalNotes, final_branch_id, offlineUuid]
+          [bonusEmployeeId, 'bonus', final_amount, requestedDate || cairoDate, finalNotes, final_branch_id, offlineUuid]
         );
       }
     }
 
     await queueSyncOperation(tx, req, 'expense', 'upsert', result.rows[0].id, final_branch_id, {
       ...result.rows[0],
-      expense_date: formatExpenseDateOnly(result.rows[0].expense_date) || expense_date || cairoDate,
+      expense_date: formatExpenseDateOnly(result.rows[0].expense_date) || requestedDate || cairoDate,
       is_deleted: false,
       employee_id: bonusEmployeeId,
     });
@@ -545,23 +572,42 @@ async function updateExpense(id, body, user, req) {
   }
   const existing = existingRes.rows[0];
 
-  // Role and ownership permissions
-  const isPrivilegedAccountant = Boolean(
-    user && (
-      user.role === 'admin' ||
-      user.role === 'accountant' ||
-      user.branch_scope === 'all' ||
-      /^(acct|hesabat|accountant|حسابات)/i.test(user.username || '')
-    )
-  );
-  if (user && !isPrivilegedAccountant) {
-    if (!hasBranchAccess(user, existing.branch_id)) {
-      const err = new Error('غير مصرح لك بتعديل مصروف في فرع آخر');
+  // Role, branch, ownership, and next-day lock permissions
+  const isAdmin = isAdminUser(user);
+  const canEditAnyDay = isAdmin || hasPermission(user, 'expenses.edit_any_day');
+  const canEditOthers = isAdmin || hasPermission(user, 'expenses.edit_others');
+  const canEditOwn = isAdmin || hasPermission(user, 'expenses.edit') || canEditAnyDay || hasPermission(user, 'expenses.create');
+
+  if (user && !canEditOwn) {
+    const err = new Error('غير مصرح لك بتعديل المصروفات');
+    err.statusCode = 403;
+    throw err;
+  }
+  if (user && !canViewAllExpenseBranches(user) && !hasBranchAccess(user, existing.branch_id)) {
+    const err = new Error('غير مصرح لك بتعديل مصروف في فرع آخر');
+    err.statusCode = 403;
+    throw err;
+  }
+  if (user && !canEditOthers && existing.created_by && Number(existing.created_by) !== Number(user.id)) {
+    const err = new Error('غير مصرح لك بتعديل مصروف مسجل بواسطة مستخدم آخر');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const existingDate = formatExpenseDateOnly(existing.expense_date);
+  const requestedDate = expense_date !== undefined && expense_date !== null && String(expense_date).trim() !== ''
+    ? formatExpenseDateOnly(expense_date)
+    : null;
+
+  if (user && !canEditAnyDay) {
+    const todayCairo = (await getDatabaseCairoNow(db)).date;
+    if (existingDate !== todayCairo) {
+      const err = new Error('لا يمكن تعديل مصروف من يوم سابق؛ يتطلب صلاحية التعديل في أي يوم');
       err.statusCode = 403;
       throw err;
     }
-    if (existing.created_by && Number(existing.created_by) !== Number(user.id)) {
-      const err = new Error('غير مصرح لك بتعديل مصروف مسجل بواسطة مستخدم آخر');
+    if (requestedDate && requestedDate !== existingDate) {
+      const err = new Error('لا يمكن تغيير تاريخ المصروف ليوم آخر؛ يتطلب صلاحية التعديل في أي يوم');
       err.statusCode = 403;
       throw err;
     }
@@ -581,7 +627,7 @@ async function updateExpense(id, body, user, req) {
   const finalPaymentMethod = payment_method && ['cash', 'card', 'bank_transfer', 'wallet'].includes(payment_method)
     ? payment_method
     : existing.payment_method || 'cash';
-  const finalExpenseDate = formatExpenseDateOnly(expense_date) || formatExpenseDateOnly(existing.expense_date);
+  const finalExpenseDate = requestedDate || existingDate;
   const finalNotes = notes !== undefined ? (notes || null) : existing.notes;
 
   const updated = await db.transaction(async (tx) => {
@@ -649,23 +695,33 @@ async function deleteExpense(id, user, req) {
   }
   const existing = existingRes.rows[0];
 
-  // Role and ownership permissions
-  const isPrivilegedAccountant = Boolean(
-    user && (
-      user.role === 'admin' ||
-      user.role === 'accountant' ||
-      user.branch_scope === 'all' ||
-      /^(acct|hesabat|accountant|حسابات)/i.test(user.username || '')
-    )
-  );
-  if (user && !isPrivilegedAccountant) {
-    if (!hasBranchAccess(user, existing.branch_id)) {
-      const err = new Error('غير مصرح لك بحذف مصروف في فرع آخر');
-      err.statusCode = 403;
-      throw err;
-    }
-    if (existing.created_by && Number(existing.created_by) !== Number(user.id)) {
-      const err = new Error('غير مصرح لك بحذف مصروف مسجل بواسطة مستخدم آخر');
+  // Role, branch, ownership, and next-day lock permissions
+  const isAdmin = isAdminUser(user);
+  const canDeleteAnyDay = isAdmin || hasPermission(user, 'expenses.delete_any_day');
+  const canDelete = isAdmin || hasPermission(user, 'expenses.delete') || canDeleteAnyDay;
+  const canEditOthers = isAdmin || hasPermission(user, 'expenses.edit_others');
+
+  if (user && !canDelete) {
+    const err = new Error('غير مصرح لك بحذف المصروفات');
+    err.statusCode = 403;
+    throw err;
+  }
+  if (user && !canViewAllExpenseBranches(user) && !hasBranchAccess(user, existing.branch_id)) {
+    const err = new Error('غير مصرح لك بحذف مصروف في فرع آخر');
+    err.statusCode = 403;
+    throw err;
+  }
+  if (user && !canEditOthers && existing.created_by && Number(existing.created_by) !== Number(user.id)) {
+    const err = new Error('غير مصرح لك بحذف مصروف مسجل بواسطة مستخدم آخر');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  if (user && !canDeleteAnyDay) {
+    const existingDate = formatExpenseDateOnly(existing.expense_date);
+    const todayCairo = (await getDatabaseCairoNow(db)).date;
+    if (existingDate !== todayCairo) {
+      const err = new Error('لا يمكن حذف مصروف من يوم سابق؛ يتطلب صلاحية الحذف في أي يوم');
       err.statusCode = 403;
       throw err;
     }

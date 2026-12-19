@@ -12,6 +12,7 @@ import client from '../../services/api/client';
 import expensesService from '../../services/api/expenses.service';
 import reportsService from '../../services/api/reports.service';
 import { getTodayDateString, toLocalDateInput } from '../../utils/date';
+import MaskedBalance from '../common/MaskedBalance';
 import {
   Receipt,
   Plus,
@@ -93,7 +94,16 @@ export function ExpensesManager({ isCashierTab = false }) {
   // Granular Permissions Gating
   const canAccessExpensesList = Boolean(isAdmin || hasPermission('expenses.list.view') || hasPermission('expenses.create'));
   const canCreateExpense = Boolean(isAdmin || hasPermission('expenses.create'));
-  const canDeleteExpense = Boolean(isAdmin || hasPermission('expenses.delete'));
+  const canEditExpense = Boolean(
+    isAdmin ||
+    hasPermission('expenses.edit') ||
+    hasPermission('expenses.edit_any_day') ||
+    hasPermission('expenses.create')
+  );
+  const canEditAnyDay = Boolean(isAdmin || hasPermission('expenses.edit_any_day'));
+  const canDeleteAnyDay = Boolean(isAdmin || hasPermission('expenses.delete_any_day'));
+  const canEditOthers = Boolean(isAdmin || hasPermission('expenses.edit_others'));
+  const canDeleteExpense = Boolean(isAdmin || hasPermission('expenses.delete') || hasPermission('expenses.delete_any_day'));
   const canAccessDrawer = Boolean(isAdmin || hasPermission('cash_drawer.settlement.view') || hasPermission('cash_drawer.settlement.close'));
   const canCloseDrawer = Boolean(isAdmin || hasPermission('cash_drawer.settlement.close'));
 
@@ -506,8 +516,9 @@ export function ExpensesManager({ isCashierTab = false }) {
 
   // Open Edit Modal
   const handleOpenEdit = (exp) => {
-    if (!canCreateExpense) {
-      toast.error('غير مصرح لك بتعديل المصروفات');
+    const blockReason = getEditBlockReason(exp);
+    if (blockReason) {
+      toast.error(blockReason);
       return;
     }
     setEditForm({
@@ -525,7 +536,7 @@ export function ExpensesManager({ isCashierTab = false }) {
   // Submit Edit Expense
   const handleUpdateExpense = async (e) => {
     e.preventDefault();
-    if (!canCreateExpense) {
+    if (!canEditExpense) {
       toast.error('غير مصرح لك بتعديل المصروفات');
       return;
     }
@@ -558,8 +569,9 @@ export function ExpensesManager({ isCashierTab = false }) {
   // Confirm Delete
   const handleDeleteExpense = async () => {
     if (!expenseToDelete) return;
-    if (!canDeleteExpense) {
-      toast.error('غير مصرح لك بحذف المصروفات');
+    const blockReason = getDeleteBlockReason(expenseToDelete);
+    if (blockReason) {
+      toast.error(blockReason);
       return;
     }
     try {
@@ -633,12 +645,31 @@ export function ExpensesManager({ isCashierTab = false }) {
     );
   };
 
-  // Check if current user can edit or delete this expense
-  const canModify = (exp) => {
+  // Next-day Cairo lock & ownership checks
+  const isExpenseToday = (exp) => String(exp?.expense_date || '').slice(0, 10) === getTodayDateString();
+
+  const isOwnExpense = (exp) => {
     if (isAdmin) return true;
-    if (!exp.created_by) return true;
+    if (!exp?.created_by) return true;
     return Number(exp.created_by) === Number(user?.id);
   };
+
+  const getEditBlockReason = (exp) => {
+    if (!canEditExpense) return 'غير مصرح لك بتعديل المصروفات';
+    if (!isOwnExpense(exp) && !canEditOthers) return 'غير مصرح بتعديل مصروفات الآخرين';
+    if (!isExpenseToday(exp) && !canEditAnyDay) return 'مقفل بعد انتهاء اليوم — يتطلب صلاحية التعديل في أي يوم';
+    return '';
+  };
+
+  const getDeleteBlockReason = (exp) => {
+    if (!canDeleteExpense) return 'غير مصرح لك بحذف المصروفات';
+    if (!isOwnExpense(exp) && !canEditOthers) return 'غير مصرح بحذف مصروفات الآخرين';
+    if (!isExpenseToday(exp) && !canDeleteAnyDay) return 'مقفل بعد انتهاء اليوم — يتطلب صلاحية الحذف في أي يوم';
+    return '';
+  };
+
+  const canEditRow = (exp) => !getEditBlockReason(exp);
+  const canDeleteRow = (exp) => !getDeleteBlockReason(exp);
 
   if (!isCashierTab && accessibleTabs.length === 0) {
     return (
@@ -769,32 +800,38 @@ export function ExpensesManager({ isCashierTab = false }) {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <StatCard
               title="إجمالي الكاش المحصل (+)"
-              value={formatCurrency(drawerSummary.cashCollected)}
+              value={<MaskedBalance value={drawerSummary.cashCollected} category="drawer" format={formatCurrency} suffix="" />}
               icon={DollarSign}
               variant="success"
               subtitle="مبيعات وعقود نقدية بالدرج"
             />
             <StatCard
               title="المصروفات النقدية (-)"
-              value={formatCurrency(drawerSummary.cashExpenses)}
+              value={<MaskedBalance value={drawerSummary.cashExpenses} category="drawer" format={formatCurrency} suffix="" />}
               icon={TrendingDown}
               variant="danger"
               subtitle="مصروفات مدفوعة نقداً من الدرج"
             />
             <StatCard
               title="سلف الموظفين النقدية (-)"
-              value={formatCurrency(drawerSummary.totalAdvances)}
+              value={<MaskedBalance value={drawerSummary.totalAdvances} category="drawer" format={formatCurrency} suffix="" />}
               icon={User}
               variant="warning"
               subtitle={
                 (drawerSummary.supplierPayments > 0 || drawerSummary.salaryCashPayments > 0)
-                  ? `موردين: ${formatCurrency(drawerSummary.supplierPayments)} | رواتب درج: ${formatCurrency(drawerSummary.salaryCashPayments)}`
+                  ? (
+                    <>
+                      موردين: <MaskedBalance value={drawerSummary.supplierPayments} category="drawer" format={formatCurrency} suffix="" showIcon={false} />
+                      {' | '}
+                      رواتب درج: <MaskedBalance value={drawerSummary.salaryCashPayments} category="drawer" format={formatCurrency} suffix="" showIcon={false} />
+                    </>
+                  )
                   : "سلف نقدية منصرفة من الدرج"
               }
             />
             <StatCard
               title={drawerSummary.physicalCash < 0 ? "عجز نقدي بالدرج (مسلب) ⚠️" : "صافي الكاش للتوريد بالدرج"}
-              value={formatCurrency(drawerSummary.physicalCash)}
+              value={<MaskedBalance value={drawerSummary.physicalCash} category="drawer" format={formatCurrency} suffix="" />}
               icon={drawerSummary.physicalCash < 0 ? AlertCircle : Wallet}
               variant={drawerSummary.physicalCash < 0 ? "danger" : "primary"}
               className={drawerSummary.physicalCash < 0 ? "!border-rose-400 !bg-rose-50/70" : ""}
@@ -818,28 +855,36 @@ export function ExpensesManager({ isCashierTab = false }) {
                   <span className="text-xs font-bold text-slate-500">مدفوعات الفيزا / بطاقة بنكية</span>
                   <CreditCard className="w-4 h-4 text-blue-600" />
                 </div>
-                <p className="text-xl font-black text-blue-700 mt-1">{formatCurrency(drawerSummary.visaCollected)}</p>
+                <p className="text-xl font-black text-blue-700 mt-1">
+                  <MaskedBalance value={drawerSummary.visaCollected} category="drawer" format={formatCurrency} suffix="" />
+                </p>
               </div>
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-xs font-bold text-slate-500">تحويلات InstaPay</span>
                   <Landmark className="w-4 h-4 text-indigo-600" />
                 </div>
-                <p className="text-xl font-black text-indigo-700 mt-1">{formatCurrency(drawerSummary.instapayCollected)}</p>
+                <p className="text-xl font-black text-indigo-700 mt-1">
+                  <MaskedBalance value={drawerSummary.instapayCollected} category="drawer" format={formatCurrency} suffix="" />
+                </p>
               </div>
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-xs font-bold text-slate-500">مدفوعات المحفظة الإلكترونية</span>
                   <Smartphone className="w-4 h-4 text-purple-600" />
                 </div>
-                <p className="text-xl font-black text-purple-700 mt-1">{formatCurrency(drawerSummary.walletCollected)}</p>
+                <p className="text-xl font-black text-purple-700 mt-1">
+                  <MaskedBalance value={drawerSummary.walletCollected} category="drawer" format={formatCurrency} suffix="" />
+                </p>
               </div>
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-xs font-bold text-slate-500">إجمالي الإيرادات غير النقدية</span>
                   <Wallet className="w-4 h-4 text-slate-700" />
                 </div>
-                <p className="text-xl font-black text-slate-900 mt-1">{formatCurrency(drawerSummary.totalNonCash)}</p>
+                <p className="text-xl font-black text-slate-900 mt-1">
+                  <MaskedBalance value={drawerSummary.totalNonCash} category="drawer" format={formatCurrency} suffix="" />
+                </p>
               </div>
             </div>
           </Card>
@@ -883,28 +928,28 @@ export function ExpensesManager({ isCashierTab = false }) {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <StatCard
           title="مصروفات اليوم"
-          value={formatCurrency(summary.today)}
+          value={<MaskedBalance value={summary.today} category="drawer" format={formatCurrency} suffix="" />}
           icon={Calendar}
           variant="danger"
           subtitle="إجمالي ما تم صرفه اليوم بالفرع"
         />
         <StatCard
           title="المسحوب نقداً (من الدرج)"
-          value={formatCurrency(summary.cash_total)}
+          value={<MaskedBalance value={summary.cash_total} category="drawer" format={formatCurrency} suffix="" />}
           icon={Wallet}
           variant="warning"
           subtitle="يقلل النقدية المتوقعة بالخزينة"
         />
         <StatCard
           title="مصروفات غير نقدية (فيزا/تحويل)"
-          value={formatCurrency(summary.non_cash_total)}
+          value={<MaskedBalance value={summary.non_cash_total} category="drawer" format={formatCurrency} suffix="" />}
           icon={CreditCard}
           variant="info"
           subtitle="لا تؤثر على رصيد الكاش بالدرج"
         />
         <StatCard
           title="إجمالي فترة البحث"
-          value={formatCurrency(summary.period_total)}
+          value={<MaskedBalance value={summary.period_total} category="drawer" format={formatCurrency} suffix="" />}
           icon={Receipt}
           variant="primary"
           subtitle={`${summary.count || expenses.length} حركة صرف مسجلة`}
@@ -1105,7 +1150,10 @@ export function ExpensesManager({ isCashierTab = false }) {
                   const pay = getPaymentMethodObj(exp.payment_method);
                   const CatIcon = cat.icon || MoreHorizontal;
                   const PayIcon = pay.icon || Wallet;
-                  const canAct = canModify(exp);
+                  const editBlockReason = getEditBlockReason(exp);
+                  const deleteBlockReason = getDeleteBlockReason(exp);
+                  const allowEdit = !editBlockReason;
+                  const allowDelete = !deleteBlockReason;
 
                   return (
                     <tr key={exp.id} className="hover:bg-[#FAF6ED]/70 transition-colors">
@@ -1168,12 +1216,12 @@ export function ExpensesManager({ isCashierTab = false }) {
                       {/* Actions */}
                       <td className="py-3.5 px-4 whitespace-nowrap text-center">
                         <div className="flex items-center justify-center gap-1">
-                          {canCreateExpense && (
+                          {canEditExpense && (
                             <button
                               onClick={() => handleOpenEdit(exp)}
-                              disabled={!canAct}
-                              title={canAct ? 'تعديل المصروف' : 'غير مصرح بتعديل مصروفات الآخرين'}
-                              className="p-1.5 rounded-lg text-[#777266] hover:text-[#151515] hover:bg-[#FAF6ED] transition-colors disabled:opacity-30 disabled:pointer-events-none"
+                              disabled={!allowEdit}
+                              title={allowEdit ? 'تعديل المصروف' : editBlockReason}
+                              className="p-1.5 rounded-lg text-[#777266] hover:text-[#151515] hover:bg-[#FAF6ED] transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[#777266]"
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
@@ -1181,9 +1229,9 @@ export function ExpensesManager({ isCashierTab = false }) {
                           {canDeleteExpense && (
                             <button
                               onClick={() => setExpenseToDelete(exp)}
-                              disabled={!canAct}
-                              title={canAct ? 'حذف المصروف' : 'غير مصرح بحذف مصروفات الآخرين'}
-                              className="p-1.5 rounded-lg text-[#777266] hover:text-rose-600 hover:bg-rose-50 transition-colors disabled:opacity-30 disabled:pointer-events-none"
+                              disabled={!allowDelete}
+                              title={allowDelete ? 'حذف المصروف' : deleteBlockReason}
+                              className="p-1.5 rounded-lg text-[#777266] hover:text-rose-600 hover:bg-rose-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[#777266]"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1348,9 +1396,17 @@ export function ExpensesManager({ isCashierTab = false }) {
               <Input
                 type="date"
                 required
+                disabled={!canEditAnyDay}
                 value={form.expense_date}
                 onChange={(e) => setForm({ ...form, expense_date: e.target.value })}
+                className={!canEditAnyDay ? 'opacity-70 cursor-not-allowed bg-slate-100' : ''}
               />
+              {!canEditAnyDay && (
+                <p className="text-[10px] font-bold text-amber-700 mt-1 flex items-center gap-1">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>تاريخ اليوم فقط — يتطلب تغيير التاريخ صلاحية التعديل في أي يوم</span>
+                </p>
+              )}
             </div>
 
             {/* Notes / Reason */}
@@ -1437,9 +1493,17 @@ export function ExpensesManager({ isCashierTab = false }) {
               <Input
                 type="date"
                 required
+                disabled={!canEditAnyDay}
                 value={editForm.expense_date}
                 onChange={(e) => setEditForm({ ...editForm, expense_date: e.target.value })}
+                className={!canEditAnyDay ? 'opacity-70 cursor-not-allowed bg-slate-100' : ''}
               />
+              {!canEditAnyDay && (
+                <p className="text-[10px] font-bold text-amber-700 mt-1 flex items-center gap-1">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>تغيير تاريخ المصروف يتطلب صلاحية التعديل في أي يوم</span>
+                </p>
+              )}
             </div>
 
             <div>

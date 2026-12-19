@@ -406,7 +406,7 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
         </div>
 
         <div style="margin-bottom: 14px;">
-          <div style="font-size: 12px; color: #666;">الصنف:</div>
+          <div style="font-size: 12px; color: #666;">الصنف (${transfer.inventory_type === 'rental' ? 'تأجير' : 'بيع'}):</div>
           <div style="font-size: 16px; font-weight: bold; color: #111;">${transfer.inventory_name || transfer.product_name}</div>
           ${transfer.inventory_barcode ? `<div style="font-size: 12px; color: #555; font-family: monospace;">الباركود: ${transfer.inventory_barcode}</div>` : ''}
           <div style="font-size: 13px; margin-top: 4px;"><strong>إجمالي الكمية:</strong> ${transfer.quantity} قطعة</div>
@@ -891,8 +891,17 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
                             </div>
                           )}
                           <div>
-                            <div className="font-black text-[#24221F] text-xs">
-                              {tr.inventory_name}
+                            <div className="font-black text-[#24221F] text-xs flex items-center gap-1.5 flex-wrap">
+                              <span>{tr.inventory_name || tr.product_name}</span>
+                              {tr.inventory_type === 'rental' ? (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
+                                  تأجير
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-sky-50 text-sky-700 border border-sky-200">
+                                  بيع
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-2 text-[10px] text-[#777266] font-mono mt-0.5">
                               {tr.inventory_barcode && <span>#{tr.inventory_barcode}</span>}
@@ -1192,7 +1201,18 @@ export default function BranchTransferLogs({ isAdmin = false, onRefreshBanners }
                 </div>
               )}
               <div className="flex-1">
-                <h4 className="text-sm font-black text-[#24221F]">{selectedTransferForModal.inventory_name}</h4>
+                <h4 className="text-sm font-black text-[#24221F] flex items-center gap-2 flex-wrap">
+                  <span>{selectedTransferForModal.inventory_name || selectedTransferForModal.product_name}</span>
+                  {selectedTransferForModal.inventory_type === 'rental' ? (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
+                      تأجير
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-sky-50 text-sky-700 border border-sky-200">
+                      بيع
+                    </span>
+                  )}
+                </h4>
                 <div className="flex flex-wrap items-center gap-3 text-xs text-[#777266] mt-1 font-mono">
                   {selectedTransferForModal.inventory_barcode && <span>الباركود: #{selectedTransferForModal.inventory_barcode}</span>}
                   {selectedTransferForModal.category && <span>التصنيف: {selectedTransferForModal.category}</span>}

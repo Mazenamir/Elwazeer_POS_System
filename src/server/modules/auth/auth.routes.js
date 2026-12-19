@@ -29,6 +29,7 @@ router.post('/verify-invoice-edit-password', controller.verifyInvoiceEditPasswor
 router.post('/verify-profit-password', controller.verifyProfitPassword);
 router.post('/verify-return-password', controller.verifyReturnPassword);
 router.post('/verify-inventory-password', controller.verifyInventoryPassword);
+router.post('/verify-balances-password', controller.verifyBalancesPassword);
 router.put('/users/me', controller.updateOwnAccount);
 
 // Protected operation passwords (status readable by authenticated users to know if prompt is required)

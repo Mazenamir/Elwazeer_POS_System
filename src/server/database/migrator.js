@@ -312,6 +312,7 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
       shift_start TEXT,
       shift_end TEXT,
       commission_rate REAL DEFAULT 0,
+      monthly_target REAL DEFAULT NULL,
       status TEXT DEFAULT 'active',
       offline_uuid TEXT UNIQUE
     );
@@ -465,6 +466,8 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
     CREATE TABLE IF NOT EXISTS stock_transfers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       inventory_id INTEGER,
+      inventory_type TEXT DEFAULT 'sales',
+      rental_inventory_id INTEGER,
       from_branch_id INTEGER,
       to_branch_id INTEGER,
       quantity INTEGER NOT NULL,
@@ -721,8 +724,8 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
 
   try {
     sqlite.exec(`
-      UPDATE rentals SET deposit = deposit_amount WHERE (deposit IS NULL OR deposit = 0) AND deposit_amount > 0;
-      UPDATE rentals SET remaining = remaining_amount WHERE (remaining IS NULL OR remaining = 0) AND remaining_amount > 0;
+      UPDATE rentals SET deposit = deposit_amount WHERE deposit IS NULL AND deposit_amount > 0;
+      UPDATE rentals SET remaining = remaining_amount WHERE remaining IS NULL AND remaining_amount > 0;
     `);
   } catch {}
 
@@ -1227,7 +1230,10 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN notes TEXT'); } catch {}
   try { sqlite.exec("ALTER TABLE stock_transfers ADD COLUMN priority TEXT DEFAULT 'normal'"); } catch {}
   try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN offline_uuid TEXT'); } catch {}
+  try { sqlite.exec("ALTER TABLE stock_transfers ADD COLUMN inventory_type TEXT DEFAULT 'sales'"); } catch {}
+  try { sqlite.exec('ALTER TABLE stock_transfers ADD COLUMN rental_inventory_id INTEGER'); } catch {}
   try { sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_transfers_offline_uuid ON stock_transfers(offline_uuid) WHERE offline_uuid IS NOT NULL'); } catch {}
+  try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_rental_inv ON stock_transfers(rental_inventory_id) WHERE rental_inventory_id IS NOT NULL'); } catch {}
   try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_status_from_date ON stock_transfers(status, from_branch_id, transfer_date DESC)'); } catch {}
   try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_status_to_date ON stock_transfers(status, to_branch_id, transfer_date DESC)'); } catch {}
   try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_stock_transfers_date_id ON stock_transfers(transfer_date DESC, id DESC)'); } catch {}
@@ -1276,6 +1282,7 @@ async function runBranchSqliteMigrations(targetSqlite = null) {
   }
   try { sqlite.exec('ALTER TABLE employees ADD COLUMN end_date TEXT'); } catch {}
   try { sqlite.exec('ALTER TABLE employees ADD COLUMN commission_rate REAL DEFAULT 0'); } catch {}
+  try { sqlite.exec('ALTER TABLE employees ADD COLUMN monthly_target REAL DEFAULT NULL'); } catch {}
   try { sqlite.exec("ALTER TABLE employee_transactions ADD COLUMN payment_method TEXT DEFAULT 'cash'"); } catch {}
   try { sqlite.exec('ALTER TABLE employee_transactions ADD COLUMN paid_from_drawer INTEGER DEFAULT 0'); } catch {}
   try { sqlite.exec('ALTER TABLE employee_transactions ADD COLUMN branch_id INTEGER'); } catch {}

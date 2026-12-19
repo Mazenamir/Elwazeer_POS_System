@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, useLocation } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
+import { BalancesLockProvider } from './context/BalancesLockContext';
 import { BranchProvider } from './context/BranchContext';
 import { ToastProvider } from './context/ToastContext';
 import AppRoutes from './routes/AppRoutes';
@@ -17,12 +18,14 @@ export function App() {
     <BrowserRouter>
       <ToastProvider>
         <AuthProvider>
-          <BranchProvider>
-            <RouteAwareErrorBoundary>
-              <AppRoutes />
-            </RouteAwareErrorBoundary>
-            <UpdateStatusBanner />
-          </BranchProvider>
+          <BalancesLockProvider>
+            <BranchProvider>
+              <RouteAwareErrorBoundary>
+                <AppRoutes />
+              </RouteAwareErrorBoundary>
+              <UpdateStatusBanner />
+            </BranchProvider>
+          </BalancesLockProvider>
         </AuthProvider>
       </ToastProvider>
     </BrowserRouter>

@@ -61,6 +61,7 @@ const HIERARCHICAL_CATALOG = [
         actions: [
           { id: 'pos.sales.view', label: 'فتح شاشة الكاشير' },
           { id: 'pos.sales.create', label: 'إنشاء فواتير مبيعات' },
+          { id: 'pos.sales.discount', label: 'تطبيق خصم على فواتير البيع' },
         ],
       },
       {
@@ -70,6 +71,8 @@ const HIERARCHICAL_CATALOG = [
           { id: 'pos.invoices.view', label: 'استعراض قائمة الفواتير' },
           { id: 'pos.invoices.search', label: 'البحث المتقدم في الفواتير' },
           { id: 'pos.invoices.print', label: 'طباعة الفواتير والإيصالات' },
+          { id: 'pos.invoices.pay_remaining', label: 'سداد المبلغ المتبقي للفاتورة' },
+          { id: 'pos.invoices.view_all_branches', label: 'عرض فواتير جميع الفروع', sensitive: true },
           { id: 'pos.invoices.edit', label: 'تعديل الفواتير (محمي بكلمة سر)', sensitive: true, passwordType: 'invoice_edit' },
         ],
       },
@@ -99,6 +102,11 @@ const HIERARCHICAL_CATALOG = [
           { id: 'rentals.contracts.view', label: 'عرض عقود وحجوزات التأجير' },
           { id: 'rentals.contracts.create', label: 'إنشاء وحجز عقود جديدة' },
           { id: 'rentals.contracts.edit', label: 'تعديل بيانات العقد والحجز' },
+          { id: 'rentals.contracts.pickup', label: 'تسليم قطع التأجير للعميل' },
+          { id: 'rentals.contracts.settle_payment', label: 'سداد وتصفية حساب عقد التأجير' },
+          { id: 'rentals.contracts.prepare', label: 'تجهيز قطع التأجير وتحديث حالة التحضير' },
+          { id: 'rentals.contracts.discount', label: 'تطبيق خصم على عقود التأجير' },
+          { id: 'rentals.contracts.convert_to_sale', label: 'تحويل عقد التأجير إلى فاتورة بيع', sensitive: true },
           { id: 'rentals.contracts.return', label: 'استلام قطع التأجير وتصفية التأمين' },
           { id: 'rentals.contracts.cancel', label: 'إلغاء الحجز' },
         ],
@@ -122,6 +130,8 @@ const HIERARCHICAL_CATALOG = [
           { id: 'rental_inventory.items.create', label: 'إضافة قطعة تأجير جديدة' },
           { id: 'rental_inventory.items.edit', label: 'تعديل مواصفات وأسعار قطعة التأجير' },
           { id: 'rental_inventory.items.delete', label: 'حذف أو تعطيل قطعة تأجير' },
+          { id: 'rental_inventory.items.transfer', label: 'تحويل قطع التأجير بين الفروع' },
+          { id: 'rental_inventory.items.from_sales', label: 'تحويل أصناف من المبيعات إلى مخزون التأجير', sensitive: true },
         ],
       },
     ],
@@ -139,6 +149,7 @@ const HIERARCHICAL_CATALOG = [
         label: 'دليل المنتجات والأصناف',
         actions: [
           { id: 'inventory.products.view', label: 'عرض قائمة المنتجات والأرصدة' },
+          { id: 'inventory.products.view_cost', label: 'عرض أسعار التكلفة والشراء (محمي بكلمة سر)', sensitive: true, passwordType: 'profit' },
           { id: 'inventory.products.create', label: 'إضافة منتجات وأصناف جديدة' },
           { id: 'inventory.products.edit', label: 'تعديل المنتجات والأسعار (محمي بكلمة سر)', sensitive: true, passwordType: 'inventory' },
           { id: 'inventory.products.delete', label: 'حذف منتجات من النظام (محمي بكلمة سر)', sensitive: true, passwordType: 'inventory' },
@@ -161,6 +172,7 @@ const HIERARCHICAL_CATALOG = [
           { id: 'inventory.transfers.request', label: 'طلب تحويل بضاعة بين الفروع' },
           { id: 'inventory.transfers.approve', label: 'الموافقة على تحويلات المخزون' },
           { id: 'inventory.transfers.receive', label: 'تأكيد استلام شحنة المخزون' },
+          { id: 'inventory.transfers.direct', label: 'تحويل مخزون مباشر وفوري بين الفروع', sensitive: true },
         ],
       },
       {
@@ -185,10 +197,13 @@ const HIERARCHICAL_CATALOG = [
         label: 'دليل الموردين والتوريدات',
         actions: [
           { id: 'suppliers.list.view', label: 'عرض قائمة الموردين وأرصدتهم' },
+          { id: 'suppliers.statement.view', label: 'عرض كشف حساب المورد' },
           { id: 'suppliers.create', label: 'إضافة مورد جديد' },
           { id: 'suppliers.edit', label: 'تعديل بيانات مورد' },
           { id: 'suppliers.delete', label: 'أرشفة / تعطيل مورد' },
           { id: 'suppliers.purchases.create', label: 'تسجيل فاتورة توريد / شراء' },
+          { id: 'suppliers.payments.create', label: 'تسجيل دفعات وسداد للموردين', sensitive: true },
+          { id: 'suppliers.returns.create', label: 'تسجيل مرتجعات للموردين', sensitive: true },
         ],
       },
     ],
@@ -228,6 +243,7 @@ const HIERARCHICAL_CATALOG = [
           { id: 'tailoring.view', label: 'عرض طلبات ومقاسات التفصيل' },
           { id: 'tailoring.create', label: 'إدخال طلب تفصيل ومقاسات جديد' },
           { id: 'tailoring.edit', label: 'تعديل الطلب والدفعات ومراحل التنفيذ' },
+          { id: 'tailoring.pay_remaining', label: 'سداد المبلغ المتبقي لطلبات التفصيل' },
           { id: 'tailoring.delete', label: 'إلغاء وحذف طلب تفصيل' },
         ],
       },
@@ -271,6 +287,8 @@ const HIERARCHICAL_CATALOG = [
           { id: 'employees.list.view', label: 'عرض قائمة الموظفين' },
           { id: 'employees.create', label: 'إضافة موظف جديد' },
           { id: 'employees.edit', label: 'تعديل بيانات وراتب الموظف' },
+          { id: 'employees.delete', label: 'حذف / تعطيل ملف موظف', sensitive: true },
+          { id: 'employees.transfer', label: 'نقل موظف بين الفروع', sensitive: true },
         ],
       },
       {
@@ -288,6 +306,9 @@ const HIERARCHICAL_CATALOG = [
           { id: 'employees.payroll.view', label: 'عرض مسير الرواتب والبدلات (محمي بكلمة سر)', sensitive: true, passwordType: 'salary' },
           { id: 'employees.payroll.execute', label: 'صرف الرواتب الشهرية' },
           { id: 'employees.advances.create', label: 'تسجيل سلفة موظف' },
+          { id: 'employees.advances.edit', label: 'تعديل سلفة موظف' },
+          { id: 'employees.advances.delete', label: 'حذف سلفة موظف', sensitive: true },
+          { id: 'employees.bonuses.create', label: 'إضافة مكافآت أو جزاءات للموظفين', sensitive: true },
         ],
       },
     ],
@@ -306,7 +327,12 @@ const HIERARCHICAL_CATALOG = [
         actions: [
           { id: 'expenses.list.view', label: 'عرض سجل المصروفات' },
           { id: 'expenses.create', label: 'تسجيل مصروف نقدي' },
+          { id: 'expenses.edit', label: 'تعديل مصروف اليوم' },
+          { id: 'expenses.edit_any_day', label: 'تعديل المصروفات في أي يوم (أيام سابقة أو تغيير التاريخ)', sensitive: true },
           { id: 'expenses.delete', label: 'حذف مصروف' },
+          { id: 'expenses.delete_any_day', label: 'حذف المصروفات في أي يوم', sensitive: true },
+          { id: 'expenses.edit_others', label: 'تعديل أو حذف مصروفات المستخدمين الآخرين', sensitive: true },
+          { id: 'expenses.view_all_branches', label: 'عرض مصروفات جميع الفروع', sensitive: true },
         ],
       },
       {
@@ -335,6 +361,9 @@ const HIERARCHICAL_CATALOG = [
           { id: 'reports.daily.view', label: 'عرض التقرير اليومي المفصل' },
           { id: 'reports.monthly.view', label: 'عرض التقارير الشهرية' },
           { id: 'reports.master_sheet.view', label: 'عرض شيت الإكسيل المجمع (Master Sheet)' },
+          { id: 'reports.ohda.view', label: 'عرض تقرير العهدة (Ohda)' },
+          { id: 'reports.kpi.view', label: 'عرض مؤشرات الأداء (KPI)' },
+          { id: 'reports.suppliers_ledger.view', label: 'عرض كشف حساب وأرصدة الموردين في التقارير' },
         ],
       },
       {
@@ -342,6 +371,7 @@ const HIERARCHICAL_CATALOG = [
         label: 'تحليلات الأرباح والمصاريف',
         actions: [
           { id: 'reports.profits.view', label: 'عرض صافي الأرباح والتكاليف (محمي بكلمة سر)', sensitive: true, passwordType: 'profit' },
+          { id: 'reports.balances.view', label: 'عرض الأرصدة المالية وأرصدة الفروع (محمي بكلمة سر)', sensitive: true, passwordType: 'balances' },
         ],
       },
       {
@@ -430,6 +460,7 @@ const HIERARCHICAL_CATALOG = [
         actions: [
           { id: 'settings.users.manage', label: 'إدارة حسابات المستخدمين والصلاحيات' },
           { id: 'settings.passwords.manage', label: 'إدارة كلمات سر العمليات الحساسة' },
+          { id: 'balances.bypass_password', label: 'إلغاء طلب كلمة مرور الأرصدة لهذا الحساب', sensitive: true },
         ],
       },
       {
@@ -438,11 +469,19 @@ const HIERARCHICAL_CATALOG = [
         actions: [
           { id: 'settings.backup.export', label: 'تصدير نسخة احتياطية من قاعدة البيانات' },
           { id: 'settings.backup.restore', label: 'استعادة نسخة احتياطية' },
+          { id: 'settings.error_logs.view', label: 'عرض وتحميل سجل أخطاء النظام', sensitive: true },
+          { id: 'settings.sync.manage', label: 'إدارة ومراقبة مزامنة الفروع', sensitive: true },
         ],
       },
     ],
   },
 ];
+
+// Permissions that belong to a catalog tab for UI grouping, but must NEVER grant
+// legacy parent module access (e.g. assigning balances.bypass_password must not grant Settings.html).
+const NON_MODULE_GRANTING_PERMISSIONS = new Set([
+  'balances.bypass_password',
+]);
 
 // Mapping from Legacy page identifier to all granular permissions in that module
 const LEGACY_TO_GRANULAR_MAP = {};
@@ -455,9 +494,11 @@ HIERARCHICAL_CATALOG.forEach((mod) => {
     mod.tabs.forEach((tab) => {
       if (Array.isArray(tab.actions)) {
         tab.actions.forEach((act) => {
-          modPerms.push(act.id);
-          GRANULAR_TO_LEGACY_MAP[act.id] = mod.legacyPerm;
           ALL_GRANULAR_PERMISSIONS.push(act.id);
+          if (!NON_MODULE_GRANTING_PERMISSIONS.has(act.id)) {
+            modPerms.push(act.id);
+            GRANULAR_TO_LEGACY_MAP[act.id] = mod.legacyPerm;
+          }
         });
       }
     });
@@ -558,8 +599,10 @@ const PERMISSION_PRESETS = [
       'pos.access',
       'pos.sales.view',
       'pos.sales.create',
+      'pos.sales.discount',
       'pos.invoices.view',
       'pos.invoices.print',
+      'pos.invoices.pay_remaining',
       'Customers.html',
       'customers.access',
       'customers.list.view',
@@ -570,6 +613,7 @@ const PERMISSION_PRESETS = [
       'expenses.access',
       'expenses.list.view',
       'expenses.create',
+      'expenses.edit',
     ],
   },
   {
@@ -581,10 +625,15 @@ const PERMISSION_PRESETS = [
       'rentals.contracts.view',
       'rentals.contracts.create',
       'rentals.contracts.edit',
+      'rentals.contracts.pickup',
+      'rentals.contracts.settle_payment',
+      'rentals.contracts.prepare',
+      'rentals.contracts.discount',
       'rentals.contracts.return',
       'RentalInventory.html',
       'rental_inventory.access',
       'rental_inventory.items.view',
+      'rental_inventory.items.transfer',
       'Alterations.html',
       'alterations.access',
       'alterations.view',
@@ -602,6 +651,7 @@ const PERMISSION_PRESETS = [
       'tailoring.view',
       'tailoring.create',
       'tailoring.edit',
+      'tailoring.pay_remaining',
       'tailoring.delete',
       'Alterations.html',
       'alterations.access',
@@ -627,6 +677,7 @@ const PERMISSION_PRESETS = [
       'inventory.transfers.receive',
       'rental_inventory.access',
       'rental_inventory.items.view',
+      'rental_inventory.items.transfer',
       'barcodes.access',
       'barcodes.generate',
       'barcodes.print',
@@ -645,13 +696,19 @@ const PERMISSION_PRESETS = [
       'reports.daily.view',
       'reports.monthly.view',
       'reports.master_sheet.view',
+      'reports.ohda.view',
+      'reports.kpi.view',
+      'reports.suppliers_ledger.view',
       'reports.export.excel',
       'reports.export.pdf',
       'Expenses.html',
       'expenses.access',
       'expenses.list.view',
       'expenses.create',
+      'expenses.edit',
       'expenses.delete',
+      'expenses.edit_others',
+      'expenses.view_all_branches',
       'cash_drawer.settlement.view',
       'cash_drawer.settlement.close',
       'Employees.html',
@@ -664,11 +721,14 @@ const PERMISSION_PRESETS = [
       'employees.attendance.view',
       'employees.attendance.edit',
       'employees.advances.create',
+      'employees.advances.edit',
+      'employees.advances.delete',
       'Tailoring.html',
       'tailoring.access',
       'tailoring.view',
       'tailoring.create',
       'tailoring.edit',
+      'tailoring.pay_remaining',
       'tailoring.delete',
       'Alterations.html',
       'alterations.access',
@@ -681,6 +741,9 @@ const PERMISSION_PRESETS = [
       'rentals.contracts.view',
       'rentals.contracts.create',
       'rentals.contracts.edit',
+      'rentals.contracts.pickup',
+      'rentals.contracts.settle_payment',
+      'rentals.contracts.prepare',
       'rentals.contracts.return',
       'rentals.contracts.cancel',
       'Customers.html',
@@ -694,9 +757,11 @@ const PERMISSION_PRESETS = [
       'pos.invoices.view',
       'pos.invoices.search',
       'pos.invoices.print',
+      'pos.invoices.pay_remaining',
       'pos.returns.view',
       'suppliers.access',
       'suppliers.list.view',
+      'suppliers.statement.view',
       'suppliers.create',
       'suppliers.edit',
       'suppliers.delete',
@@ -744,15 +809,26 @@ function getUserPermissions(user) {
 const SENSITIVE_OR_PRIVILEGED_PERMISSIONS = new Set([
   'pos.invoices.edit',
   'pos.invoices.refund',
+  'pos.invoices.view_all_branches',
+  'rentals.contracts.convert_to_sale',
+  'rental_inventory.items.edit',
+  'rental_inventory.items.delete',
+  'rental_inventory.items.from_sales',
+  'inventory.products.view_cost',
   'inventory.products.edit',
   'inventory.products.delete',
   'inventory.products.duplicate',
+  'inventory.transfers.direct',
   'inventory_admin',
   'reports.profits.view',
+  'reports.balances.view',
+  'balances.bypass_password',
+  'employees.delete',
+  'employees.transfer',
+  'employees.advances.delete',
+  'employees.bonuses.create',
   'employees.payroll.view',
   'employees.payroll.execute',
-  'rental_inventory.items.delete',
-  'rental_inventory.items.edit',
   'alterations.delete',
   'suppliers.access',
   'suppliers.list.view',
@@ -760,9 +836,17 @@ const SENSITIVE_OR_PRIVILEGED_PERMISSIONS = new Set([
   'suppliers.edit',
   'suppliers.delete',
   'suppliers.purchases.create',
+  'suppliers.payments.create',
+  'suppliers.returns.create',
   'customers.delete',
   'expenses.delete',
+  'expenses.edit_any_day',
+  'expenses.delete_any_day',
+  'expenses.edit_others',
+  'expenses.view_all_branches',
   'worn_products.delete',
+  'settings.error_logs.view',
+  'settings.sync.manage',
 ]);
 
 /**
@@ -842,6 +926,7 @@ function expandPermissionsWithLegacy(permissions) {
   }
 
   for (const perm of Array.from(expanded)) {
+    if (NON_MODULE_GRANTING_PERMISSIONS.has(perm)) continue;
     const dotIdx = perm.indexOf('.');
     if (dotIdx > 0 && !perm.endsWith('.html')) {
       const modulePrefix = perm.slice(0, dotIdx);

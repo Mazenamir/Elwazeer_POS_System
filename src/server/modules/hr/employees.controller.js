@@ -54,6 +54,20 @@ async function updateEmployee(req, res, next) {
   }
 }
 
+async function updateEmployeeTarget(req, res, next) {
+  try {
+    const result = await employeesService.updateEmployeeTarget(
+      req.params.id,
+      req.body?.monthly_target,
+      req.user,
+      req
+    );
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function transferEmployee(req, res, next) {
   try {
     const targetBranchId = req.body?.branch_id ?? req.body?.target_branch_id;
@@ -217,6 +231,7 @@ module.exports = {
   listEmployees,
   createEmployee,
   updateEmployee,
+  updateEmployeeTarget,
   transferEmployee,
   deactivateEmployee,
   deleteEmployee,

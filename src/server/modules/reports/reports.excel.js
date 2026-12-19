@@ -8,6 +8,7 @@ const {
   getBranchCleanName,
   getReportBranchTitle,
   getReportBranchId,
+  isReturnOrRefundInvoice,
   extractDailyTrackItems,
 } = require('./reports.helpers');
 
@@ -834,10 +835,11 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
         ? `${inv.description} (${invMethod})`
         : inv.description;
       r.getCell(3).value = desc;
-      r.getCell(4).value = Number(inv.total_amount || 0);
-      r.getCell(5).value = Number(inv.paid_amount || 0);
+      const isRetRow = isReturnOrRefundInvoice(inv);
+      r.getCell(4).value = isRetRow ? Math.abs(Number(inv.total_amount || 0)) : Number(inv.total_amount || 0);
+      r.getCell(5).value = isRetRow ? Math.abs(Number(inv.paid_amount || 0)) : Number(inv.paid_amount || 0);
       const isSettlementPayment = inv.transaction_type === 'order_payment' || inv.transaction_type === 'rental_payment';
-      r.getCell(6).value = isSettlementPayment
+      r.getCell(6).value = (isSettlementPayment || isRetRow)
         ? 0
         : { formula: `D${rowIdx}-E${rowIdx}`, result: Number(inv.remaining_amount || 0) };
       r.getCell(7).value = inv.seller_name || '';
@@ -898,18 +900,25 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
   labelCell.alignment = { horizontal: 'center', vertical: 'middle' };
   labelCell.border = thinBorder;
 
-  r76.getCell(4).value = { formula: 'SUM(D3:D75)', result: d?.summary?.total_sales || 0 };
-  r76.getCell(5).value = { formula: 'SUM(E3:E75)', result: d?.summary?.total_paid || 0 };
-  r76.getCell(10).value = { formula: 'SUM(J3:J75)', result: d?.summary?.total_advances || 0 };
-  const cashExpL76 = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
-    ? Number(d.summary.cash_expenses || 0)
-    : (d?.expenses
-      ? (d.expenses || []).reduce((s, exp) => (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(String(exp.payment_method || 'cash').toLowerCase().trim()) ? s + Number(exp.amount || 0) : s), 0)
-      : Number(d?.summary?.total_expenses || 0));
-  const totalL76 = cashExpL76 + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
-  r76.getCell(12).value = { formula: 'SUM(L3:L75)', result: totalL76 };
-  const totalElectronic = Number(d?.summary?.electronic_collections || 0);
-  r76.getCell(15).value = { formula: 'SUM(O3:O75)', result: totalElectronic };
+  const round2Daily = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const nonRetDailyInvoices = (d?.sales_invoices || []).filter((inv) => !isReturnOrRefundInvoice(inv));
+  const totalD76Daily = Array.isArray(d?.sales_invoices)
+    ? round2Daily(nonRetDailyInvoices.reduce((s, inv) => s + Number(inv.total_amount || 0), 0))
+    : Number(d?.summary?.total_sales || 0);
+  const totalE76Daily = Array.isArray(d?.sales_invoices)
+    ? round2Daily(nonRetDailyInvoices.reduce((s, inv) => s + Number(inv.paid_amount || 0), 0))
+    : Number(d?.summary?.total_paid || 0);
+  const totalJ76Daily = Number(d?.summary?.total_advances || 0);
+  const totalL76Daily = round2Daily(deductionItems.reduce((s, item) => s + Number(item.amount || 0), 0));
+  const totalO76Daily = round2Daily(electronicPayments.reduce((s, item) => s + Number(item.amount || 0), 0));
+  const totalK77Daily = round2Daily(totalJ76Daily + totalL76Daily + totalO76Daily);
+  const totalD77Daily = round2Daily(totalE76Daily - totalK77Daily);
+
+  r76.getCell(4).value = { formula: 'SUMIF(B3:B75,"<>*مرتجع*",D3:D75)', result: totalD76Daily };
+  r76.getCell(5).value = { formula: 'SUMIF(B3:B75,"<>*مرتجع*",E3:E75)', result: totalE76Daily };
+  r76.getCell(10).value = { formula: 'SUM(J3:J75)', result: totalJ76Daily };
+  r76.getCell(12).value = { formula: 'SUM(L3:L75)', result: totalL76Daily };
+  r76.getCell(15).value = { formula: 'SUM(O3:O75)', result: totalO76Daily };
 
   [4, 5, 10, 12, 15].forEach(c => {
     const cell = r76.getCell(c);
@@ -924,9 +933,8 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
   ws.mergeCells('D77:F77');
   const r77 = ws.getRow(77);
   r77.height = 28;
-  const netCash = d?.summary?.cash_in_drawer ?? (d?.summary?.total_paid - d?.summary?.total_deductions);
   const closingCell = r77.getCell(4);
-  closingCell.value = { formula: 'E76-K77', result: netCash };
+  closingCell.value = { formula: 'E76-K77', result: totalD77Daily };
   closingCell.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF1E293B' } };
   closingCell.fill = lightPurpleBg;
   closingCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -934,7 +942,7 @@ function buildDailyOperationsSheet(ws, d, titleOrOptions, maybeOptions = {}) {
   closingCell.numFmt = '#,##0.00';
 
   const sumDeductionsCell = r77.getCell(11);
-  sumDeductionsCell.value = { formula: 'J76+L76+O76', result: (d?.summary?.total_deductions || 0) + totalElectronic };
+  sumDeductionsCell.value = { formula: 'J76+L76+O76', result: totalK77Daily };
   sumDeductionsCell.font = { name: 'Calibri', size: 11, bold: true };
   sumDeductionsCell.fill = lightPurpleBg;
   sumDeductionsCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -2834,16 +2842,22 @@ function buildKpiWorksheet(kpiWs, kpiData, branding = {}, dailySheetNames = []) 
     const r = kpiWs.getRow(rIdx);
     r.height = 26;
 
-    const sumifFormula = dailySheetNames.length > 0
-      ? `SUM(${dailySheetNames.map(s => `SUMIF('${s}'!G:G, D${rIdx}, '${s}'!D:D)`).join(',')})`
-      : '0';
+    const sellerSales = Number(seller.total_sales || 0);
+    const sellerTarget = Number(seller.target || 0);
+    const sellerAchPct = Number(seller.achievement_percentage || 0);
+    const safeAchRatio = sellerTarget > 0 && Number.isFinite(sellerAchPct) ? sellerAchPct / 100 : 0;
 
     r.getCell(4).value = seller.seller_name;
-    r.getCell(5).value = { formula: sumifFormula, result: Number(seller.total_sales || 0) };
+    if (dailySheetNames.length > 0) {
+      const sumifFormula = `SUM(${dailySheetNames.map(s => `SUMIF('${s}'!G:G, D${rIdx}, '${s}'!D:D)`).join(',')})`;
+      r.getCell(5).value = { formula: sumifFormula, result: sellerSales };
+    } else {
+      r.getCell(5).value = sellerSales;
+    }
     r.getCell(5).numFmt = '#,##0.00';
-    r.getCell(6).value = Number(seller.target || 0);
+    r.getCell(6).value = sellerTarget;
     r.getCell(6).numFmt = '#,##0.00';
-    r.getCell(7).value = { formula: `IF(F${rIdx}>0, E${rIdx}/F${rIdx}, 0)`, result: (Number(seller.achievement_percentage || 0) / 100) };
+    r.getCell(7).value = { formula: `IF(F${rIdx}>0, E${rIdx}/F${rIdx}, 0)`, result: safeAchRatio };
     r.getCell(7).numFmt = '0.0%';
 
     [4, 5, 6, 7].forEach(c => {
@@ -2858,12 +2872,25 @@ function buildKpiWorksheet(kpiWs, kpiData, branding = {}, dailySheetNames = []) 
     const totalRowIdx = 4 + sellers.length;
     const totRow = kpiWs.getRow(totalRowIdx);
     totRow.height = 28;
+    const totalSalesCached = kpiData.summary?.total_sales != null
+      ? Number(kpiData.summary.total_sales)
+      : sellers.reduce((sum, s) => sum + Number(s.total_sales || 0), 0);
+    const totalTargetCached = kpiData.summary?.total_target != null
+      ? Number(kpiData.summary.total_target)
+      : sellers.reduce((sum, s) => sum + Number(s.target || 0), 0);
+    const overallAchPct = Number(
+      kpiData.summary?.overall_achievement ?? kpiData.summary?.average_achievement ?? 0
+    );
+    const safeOverallRatio = totalTargetCached > 0 && Number.isFinite(overallAchPct)
+      ? overallAchPct / 100
+      : 0;
+
     totRow.getCell(4).value = 'الإجمالي';
-    totRow.getCell(5).value = { formula: `SUM(E4:E${totalRowIdx - 1})`, result: Number(kpiData.summary?.total_sales || 0) };
+    totRow.getCell(5).value = { formula: `SUM(E4:E${totalRowIdx - 1})`, result: Number.isFinite(totalSalesCached) ? totalSalesCached : 0 };
     totRow.getCell(5).numFmt = '#,##0.00';
-    totRow.getCell(6).value = { formula: `SUM(F4:F${totalRowIdx - 1})`, result: sellers.reduce((sum, s) => sum + Number(s.target || 0), 0) };
+    totRow.getCell(6).value = { formula: `SUM(F4:F${totalRowIdx - 1})`, result: Number.isFinite(totalTargetCached) ? totalTargetCached : 0 };
     totRow.getCell(6).numFmt = '#,##0.00';
-    totRow.getCell(7).value = { formula: `IF(F${totalRowIdx}>0, E${totalRowIdx}/F${totalRowIdx}, 0)`, result: (Number(kpiData.summary?.average_achievement || 0) / 100) };
+    totRow.getCell(7).value = { formula: `IF(F${totalRowIdx}>0, E${totalRowIdx}/F${totalRowIdx}, 0)`, result: safeOverallRatio };
     totRow.getCell(7).numFmt = '0.0%';
 
     [4, 5, 6, 7].forEach(c => {
@@ -3063,12 +3090,13 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
           ? `${inv.description} (${invMethod})`
           : inv.description;
         r.getCell(3).value = desc;
-        r.getCell(4).value = Number(inv.total_amount || 0);
-        r.getCell(5).value = Number(inv.paid_amount || 0);
+        const isRetRow = isReturnOrRefundInvoice(inv);
+        r.getCell(4).value = isRetRow ? Math.abs(Number(inv.total_amount || 0)) : Number(inv.total_amount || 0);
+        r.getCell(5).value = isRetRow ? Math.abs(Number(inv.paid_amount || 0)) : Number(inv.paid_amount || 0);
         const isSettlementPayment = inv.transaction_type === 'order_payment' || inv.transaction_type === 'rental_payment';
-      r.getCell(6).value = isSettlementPayment
-        ? 0
-        : { formula: `D${rowIdx}-E${rowIdx}`, result: Number(inv.remaining_amount || 0) };
+        r.getCell(6).value = (isSettlementPayment || isRetRow)
+          ? 0
+          : { formula: `D${rowIdx}-E${rowIdx}`, result: Number(inv.remaining_amount || 0) };
         r.getCell(7).value = inv.seller_name || '';
         r.getCell(8).value = inv.delivery_date || inv.invoice_date || '';
       } else if (i < maxRows) {
@@ -3124,21 +3152,26 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
     labelCell.alignment = { horizontal: 'center', vertical: 'middle' };
     labelCell.border = thinBorder;
 
+    const round2Master = (n) => Math.round(Number(n || 0) * 100) / 100;
+    const nonRetMasterInvoices = (d?.sales_invoices || []).filter((inv) => !isReturnOrRefundInvoice(inv));
+    const totalDMaster = Array.isArray(d?.sales_invoices)
+      ? round2Master(nonRetMasterInvoices.reduce((s, inv) => s + Number(inv.total_amount || 0), 0))
+      : Number(d?.summary?.total_sales || 0);
+    const totalEMaster = Array.isArray(d?.sales_invoices)
+      ? round2Master(nonRetMasterInvoices.reduce((s, inv) => s + Number(inv.paid_amount || 0), 0))
+      : Number(d?.summary?.total_paid || 0);
+    const totalJMaster = Number(d?.summary?.total_advances || 0);
+    const totalLMaster = round2Master(deductionItems.reduce((s, item) => s + Number(item.amount || 0), 0));
+    const totalOMaster = round2Master(electronicPayments.reduce((s, item) => s + Number(item.amount || 0), 0));
+    const totalKMaster = round2Master(totalJMaster + totalLMaster + totalOMaster);
+    const totalD77Master = round2Master(totalEMaster - totalKMaster);
+
     rTot.getCell(1).value = dayItem.date;
-    rTot.getCell(4).value = { formula: `SUM(D${blockStart}:D${blockEnd})`, result: d?.summary?.total_sales || 0 };
-    rTot.getCell(5).value = { formula: `SUM(E${blockStart}:E${blockEnd})`, result: d?.summary?.total_paid || 0 };
-    rTot.getCell(10).value = { formula: `SUM(J${blockStart}:J${blockEnd})`, result: d?.summary?.total_advances || 0 };
-    const cashExpMaster = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
-      ? Number(d.summary.cash_expenses || 0)
-      : (d?.expenses
-        ? (d.expenses || []).reduce((s, exp) => (['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(String(exp.payment_method || 'cash').toLowerCase().trim()) ? s + Number(exp.amount || 0) : s), 0)
-        : Number(d?.summary?.total_expenses || 0));
-    const totalL = cashExpMaster
-      + (d?.summary?.total_supplier_cash_payments || 0)
-      + (d?.summary?.total_salary_cash_payments || 0);
-    rTot.getCell(12).value = { formula: `SUM(L${blockStart}:L${blockEnd})`, result: totalL };
-    const totalElectronic = Number(d?.summary?.electronic_collections || 0);
-    rTot.getCell(15).value = { formula: `SUM(O${blockStart}:O${blockEnd})`, result: totalElectronic };
+    rTot.getCell(4).value = { formula: `SUMIF(B${blockStart}:B${blockEnd},"<>*مرتجع*",D${blockStart}:D${blockEnd})`, result: totalDMaster };
+    rTot.getCell(5).value = { formula: `SUMIF(B${blockStart}:B${blockEnd},"<>*مرتجع*",E${blockStart}:E${blockEnd})`, result: totalEMaster };
+    rTot.getCell(10).value = { formula: `SUM(J${blockStart}:J${blockEnd})`, result: totalJMaster };
+    rTot.getCell(12).value = { formula: `SUM(L${blockStart}:L${blockEnd})`, result: totalLMaster };
+    rTot.getCell(15).value = { formula: `SUM(O${blockStart}:O${blockEnd})`, result: totalOMaster };
 
     [4, 5, 10, 12, 15].forEach(c => {
       const cell = rTot.getCell(c);
@@ -3153,9 +3186,8 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
     masterWs.mergeCells(`D${settleRowIdx}:F${settleRowIdx}`);
     const rSettle = masterWs.getRow(settleRowIdx);
     rSettle.height = 28;
-    const netCash = d?.summary?.cash_in_drawer ?? (d?.summary?.total_paid - d?.summary?.total_deductions);
     const closingCell = rSettle.getCell(4);
-    closingCell.value = { formula: `E${totRowIdx}-K${settleRowIdx}`, result: netCash };
+    closingCell.value = { formula: `E${totRowIdx}-K${settleRowIdx}`, result: totalD77Master };
     closingCell.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF1E293B' } };
     closingCell.fill = lightPurpleBg;
     closingCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -3163,7 +3195,7 @@ function buildMasterSheetWorksheet(masterWs, daysData, branding = {}) {
     closingCell.numFmt = '#,##0.00';
 
     const sumDeductionsCell = rSettle.getCell(11);
-    sumDeductionsCell.value = { formula: `J${totRowIdx}+L${totRowIdx}+O${totRowIdx}`, result: (d?.summary?.total_deductions || 0) + totalElectronic };
+    sumDeductionsCell.value = { formula: `J${totRowIdx}+L${totRowIdx}+O${totRowIdx}`, result: totalKMaster };
     sumDeductionsCell.font = { name: 'Calibri', size: 11, bold: true };
     sumDeductionsCell.fill = lightPurpleBg;
     sumDeductionsCell.alignment = { horizontal: 'center', vertical: 'middle' };

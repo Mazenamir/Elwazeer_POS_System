@@ -42,6 +42,15 @@ async function checkAvailability(req, res, next) {
   }
 }
 
+async function getRentalBranchAvailability(req, res, next) {
+  try {
+    const result = await service.getRentalBranchAvailability(req.params.id);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function updateRentalInventory(req, res, next) {
   try {
     if (req.file) {
@@ -261,6 +270,7 @@ module.exports = {
   listRentalInventory,
   createRentalInventory,
   checkAvailability,
+  getRentalBranchAvailability,
   updateRentalInventory,
   deleteRentalInventory,
   transferFromSales,

@@ -2243,23 +2243,54 @@ function generateKpiPdfHtml(kpiData, options = {}) {
   const summary = kpiData.summary || {};
   const sellers = kpiData.sellers || [];
 
-  const tableRows = sellers.map((s, idx) => `
+  const totalSales = Number(summary.total_sales || 0);
+  const totalTarget = summary.total_target != null
+    ? Number(summary.total_target)
+    : sellers.reduce((sum, s) => sum + Number(s.target || 0), 0);
+  const totalReturned = summary.total_returned != null
+    ? Number(summary.total_returned)
+    : sellers.reduce((sum, s) => sum + Number(s.returned_amount || 0), 0);
+  const rawOverall = summary.overall_achievement != null
+    ? Number(summary.overall_achievement)
+    : (totalTarget > 0 ? Math.round((totalSales / totalTarget) * 100 * 10) / 10 : 0);
+  const overallAch = Number.isFinite(rawOverall) ? rawOverall : 0;
+  const rawAvg = Number(summary.average_achievement || 0);
+  const avgAch = Number.isFinite(rawAvg) ? rawAvg : 0;
+  const topSellerName = summary.top_seller?.name
+    || (sellers.reduce((best, cur) => (Number(cur.total_sales || 0) > Number(best?.total_sales || 0) ? cur : best), null)?.seller_name)
+    || '-';
+
+  const tableRows = sellers.map((s, idx) => {
+    const sellerTarget = Number(s.target || 0);
+    const sellerSales = Number(s.total_sales || 0);
+    const sellerReturned = Number(s.returned_amount || 0);
+    const rawAch = Number(s.achievement_percentage || 0);
+    const ach = sellerTarget > 0 && Number.isFinite(rawAch) ? rawAch : 0;
+    const returnedNote = sellerReturned > 0
+      ? `<div style="font-size: 7pt; color: #be123c; font-weight: normal; margin-top: 2px;">مرتجعات مخصومة: ${formatMoney(sellerReturned)}</div>`
+      : '';
+    const targetBadge = s.has_custom_target
+      ? '<div style="font-size: 6.5pt; color: #4f46e5; font-weight: normal; margin-top: 1px;">مخصص</div>'
+      : '';
+
+    return `
     <tr>
       <td class="center font-bold">${idx + 1}</td>
       <td class="font-bold">${s.seller_name || '-'}</td>
-      <td class="num font-black text-emerald-700">${formatMoney(s.total_sales || 0)}</td>
-      <td class="num font-bold">${formatMoney(s.target || 0)}</td>
-      <td class="center font-black" style="color: ${Number(s.achievement_percentage || 0) >= 100 ? '#15803d' : '#4f46e5'};">
-        ${Number(s.achievement_percentage || 0).toFixed(1)}%
+      <td class="num font-black text-emerald-700">${formatMoney(sellerSales)}${returnedNote}</td>
+      <td class="num font-bold">${sellerTarget > 0 ? formatMoney(sellerTarget) : 'بدون تارجت'}${targetBadge}</td>
+      <td class="center font-black" style="color: ${sellerTarget > 0 ? (ach >= 100 ? '#15803d' : '#4f46e5') : '#64748b'};">
+        ${sellerTarget > 0 ? `${ach.toFixed(1)}%` : '-'}
       </td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const bodyContent = `
     <div class="header">
       <div class="title-area">
         <h1>تقرير أداء وتقييم البائعين (KPI)</h1>
-        <div class="subtitle">متابعة مبيعات البائعين ونسب تحقيق المستهدفات الشهرية</div>
+        <div class="subtitle">متابعة صافي مبيعات البائعين (بعد خصم المرتجعات) ونسب تحقيق المستهدفات الشهرية</div>
       </div>
       <div class="meta-badge">
         <div>الفرع: <strong>${branchName}</strong></div>
@@ -2270,20 +2301,22 @@ function generateKpiPdfHtml(kpiData, options = {}) {
 
     <div class="kpi-grid">
       <div class="kpi-card highlight">
-        <div class="kpi-title">إجمالي المبيعات المحققة</div>
-        <div class="kpi-value">${formatMoney(summary.total_sales || 0)}</div>
+        <div class="kpi-title">إجمالي صافي المبيعات</div>
+        <div class="kpi-value">${formatMoney(totalSales)}</div>
+        ${totalReturned > 0 ? `<div style="font-size: 7.5pt; color: #be123c; margin-top: 2px;">مرتجعات مخصومة: ${formatMoney(totalReturned)}</div>` : ''}
       </div>
       <div class="kpi-card">
-        <div class="kpi-title">عدد البائعين</div>
-        <div class="kpi-value">${summary.active_sellers || sellers.length}</div>
+        <div class="kpi-title">إجمالي المستهدف (التارجت)</div>
+        <div class="kpi-value">${formatMoney(totalTarget)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-title">متوسط تحقيق المستهدف</div>
-        <div class="kpi-value">${Number(summary.average_achievement || 0).toFixed(1)}%</div>
+        <div class="kpi-title">نسبة التحقيق الإجمالية</div>
+        <div class="kpi-value">${overallAch.toFixed(1)}%</div>
+        <div style="font-size: 7.5pt; color: #475569; margin-top: 2px;">متوسط البائعين: ${avgAch.toFixed(1)}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-title">أعلى بائع مبيعاً</div>
-        <div class="kpi-value" style="font-size: 11pt;">${summary.top_seller?.name || '-'}</div>
+        <div class="kpi-title">أعلى بائع مبيعاً (${summary.active_sellers || sellers.length} بائع)</div>
+        <div class="kpi-value" style="font-size: 11pt;">${topSellerName}</div>
       </div>
     </div>
 
@@ -2292,7 +2325,7 @@ function generateKpiPdfHtml(kpiData, options = {}) {
         <tr>
           <th style="width: 50px;">#</th>
           <th>اسم البائع</th>
-          <th>المبيعات المحققة</th>
+          <th>صافي المبيعات المحققة</th>
           <th>المستهدف (التارجت)</th>
           <th>نسبة الإنجاز</th>
         </tr>
@@ -2303,9 +2336,12 @@ function generateKpiPdfHtml(kpiData, options = {}) {
       <tfoot>
         <tr class="font-black bg-slate-100">
           <td colspan="2" class="center">الإجمالي</td>
-          <td class="num font-black text-emerald-800">${formatMoney(summary.total_sales || 0)}</td>
-          <td class="num">${formatMoney(sellers.reduce((sum, s) => sum + Number(s.target || 0), 0))}</td>
-          <td class="center">${Number(summary.average_achievement || 0).toFixed(1)}%</td>
+          <td class="num font-black text-emerald-800">
+            ${formatMoney(totalSales)}
+            ${totalReturned > 0 ? `<div style="font-size: 7pt; color: #be123c; font-weight: normal; margin-top: 2px;">مرتجعات مخصومة: ${formatMoney(totalReturned)}</div>` : ''}
+          </td>
+          <td class="num">${formatMoney(totalTarget)}</td>
+          <td class="center">${overallAch.toFixed(1)}%</td>
         </tr>
       </tfoot>
     </table>
@@ -2495,6 +2531,22 @@ function generateConsolidatedPdfHtml(data, options = {}) {
     </table>
 
     <!-- Section 3: Seller KPI Summary (KPI) -->
+    ${(() => {
+      const kpiSellers = kpi?.sellers || [];
+      const kpiTotalSales = Number(kpi?.summary?.total_sales || 0);
+      const kpiTotalTarget = kpi?.summary?.total_target != null
+        ? Number(kpi.summary.total_target)
+        : kpiSellers.reduce((sum, s) => sum + Number(s.target || 0), 0);
+      const kpiTotalReturned = kpi?.summary?.total_returned != null
+        ? Number(kpi.summary.total_returned)
+        : kpiSellers.reduce((sum, s) => sum + Number(s.returned_amount || 0), 0);
+      const rawKpiOverall = kpi?.summary?.overall_achievement != null
+        ? Number(kpi.summary.overall_achievement)
+        : (kpiTotalTarget > 0 ? Math.round((kpiTotalSales / kpiTotalTarget) * 100 * 10) / 10 : 0);
+      const kpiOverallAch = Number.isFinite(rawKpiOverall) ? rawKpiOverall : 0;
+      const rawKpiAvg = Number(kpi?.summary?.average_achievement || 0);
+      const kpiAvgAch = Number.isFinite(rawKpiAvg) ? rawKpiAvg : 0;
+      return `
     <h3 style="margin-top: 16px; margin-bottom: 8px; font-size: 11pt; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 4px;">
       3. تقييم وأداء البائعين (KPI Sheet):
     </h3>
@@ -2502,30 +2554,37 @@ function generateConsolidatedPdfHtml(data, options = {}) {
       <thead>
         <tr style="background: #1e293b; color: #fff;">
           <th style="padding: 6px 4px; text-align: center;">اسم البائع</th>
-          <th style="padding: 6px 4px; text-align: center;">المبيعات المحققة</th>
+          <th style="padding: 6px 4px; text-align: center;">صافي المبيعات المحققة</th>
           <th style="padding: 6px 4px; text-align: center;">التارجت</th>
           <th style="padding: 6px 4px; text-align: center;">نسبة الإنجاز</th>
         </tr>
       </thead>
       <tbody>
-        ${(kpi?.sellers || []).map(s => `
+        ${kpiSellers.map(s => {
+          const sTarget = Number(s.target || 0);
+          const sReturned = Number(s.returned_amount || 0);
+          const rawAch = Number(s.achievement_percentage || 0);
+          const sAch = sTarget > 0 && Number.isFinite(rawAch) ? rawAch : 0;
+          return `
           <tr style="border-bottom: 1px solid #e2e8f0;">
             <td style="padding: 4px 6px; font-weight: bold;">${s.seller_name || '-'}</td>
-            <td class="num font-bold text-emerald-700">${formatMoney(s.total_sales || 0)}</td>
-            <td class="num">${formatMoney(s.target || 0)}</td>
-            <td class="center font-black">${Number(s.achievement_percentage || 0).toFixed(1)}%</td>
+            <td class="num font-bold text-emerald-700">${formatMoney(s.total_sales || 0)}${sReturned > 0 ? `<div style="font-size: 6.5pt; color: #be123c; font-weight: normal;">مرتجعات مخصومة: ${formatMoney(sReturned)}</div>` : ''}</td>
+            <td class="num">${sTarget > 0 ? formatMoney(sTarget) : 'بدون تارجت'}${s.has_custom_target ? ' <span style="font-size: 6.5pt; color: #4f46e5;">(مخصص)</span>' : ''}</td>
+            <td class="center font-black">${sTarget > 0 ? `${sAch.toFixed(1)}%` : '-'}</td>
           </tr>
-        `).join('')}
+        `;
+        }).join('')}
       </tbody>
       <tfoot>
         <tr style="background: #f1f5f9; font-weight: 900; border-top: 2px solid #94a3b8;">
           <td style="padding: 6px 6px; text-align: center;">الإجمالي</td>
-          <td class="num text-emerald-800">${formatMoney(kpi?.summary?.total_sales || 0)}</td>
-          <td class="num">${formatMoney((kpi?.sellers || []).reduce((sum, s) => sum + Number(s.target || 0), 0))}</td>
-          <td class="center font-black">${Number(kpi?.summary?.average_achievement || 0).toFixed(1)}%</td>
+          <td class="num text-emerald-800">${formatMoney(kpiTotalSales)}${kpiTotalReturned > 0 ? `<div style="font-size: 6.5pt; color: #be123c; font-weight: normal;">مرتجعات مخصومة: ${formatMoney(kpiTotalReturned)}</div>` : ''}</td>
+          <td class="num">${formatMoney(kpiTotalTarget)}</td>
+          <td class="center font-black">${kpiOverallAch.toFixed(1)}%<div style="font-size: 6.5pt; color: #475569; font-weight: normal;">متوسط: ${kpiAvgAch.toFixed(1)}%</div></td>
         </tr>
       </tfoot>
-    </table>
+    </table>`;
+    })()}
 
     <div class="footer" style="margin-top: 30px; display: flex; justify-content: space-between; font-size: 8pt; color: #64748b; border-top: 1px solid #cbd5e1; padding-top: 8px;">
       <div>الملف المجمع للفرع (MASTER SHEET) - نظام الوزير لإدارة الفروع ونقاط البيع</div>

@@ -56,8 +56,11 @@ import {
   FileCheck,
   Check,
   Search,
+  Pencil,
+  X,
 } from 'lucide-react';
 import { getPaymentMethodArabic } from '../../utils/receiptHelpers';
+import MaskedBalance from '../../components/common/MaskedBalance';
 
 const BRANCH_NAME_ARABIC = {
   'elraml': 'الرمل',
@@ -135,6 +138,7 @@ export function Reports() {
     hasPermission('expenses.list.view')
   );
   const canAccessKpi = Boolean(isAdmin || hasPermission('reports.sales.view') || hasPermission('reports.monthly.view'));
+  const canEditEmployeeTarget = Boolean(isAdmin || hasPermission('employees.edit'));
   const canAccessSuppliersLedger = Boolean(isAdmin || hasPermission('suppliers.list.view') || hasPermission('reports.sales.view'));
   const canAccessRentals = Boolean(isAdmin || hasPermission('rentals.contracts.view') || hasPermission('reports.sales.view'));
   const canAccessExpenses = Boolean(isAdmin || hasPermission('expenses.list.view') || hasPermission('reports.sales.view'));
@@ -332,6 +336,9 @@ export function Reports() {
   const [loadingSalary, setLoadingSalary] = useState(false);
   const [kpiReport, setKpiReport] = useState(null);
   const [loadingKpi, setLoadingKpi] = useState(false);
+  const [editingTargetSellerId, setEditingTargetSellerId] = useState(null);
+  const [editingTargetValue, setEditingTargetValue] = useState('');
+  const [savingTargetSellerId, setSavingTargetSellerId] = useState(null);
 
   const currentBranchLabel = useMemo(() => {
     if (selectedBranch === 'all' || !selectedBranch) return 'كل الفروع';
@@ -841,6 +848,69 @@ export function Reports() {
       if (!silent) setLoadingKpi(false);
     }
   }, [selectedMonth, selectedBranch, toast]);
+
+  const handleStartEditTarget = useCallback((seller) => {
+    if (!seller?.seller_id) return;
+    setEditingTargetSellerId(seller.seller_id);
+    setEditingTargetValue(
+      seller.has_custom_target && seller.monthly_target != null && seller.monthly_target !== ''
+        ? String(seller.monthly_target)
+        : ''
+    );
+  }, []);
+
+  const handleCancelEditTarget = useCallback(() => {
+    setEditingTargetSellerId(null);
+    setEditingTargetValue('');
+  }, []);
+
+  const handleSaveEditTarget = useCallback(async (seller) => {
+    if (!seller?.seller_id) return;
+    const trimmed = String(editingTargetValue ?? '').trim();
+    let payloadValue = null;
+    if (trimmed !== '') {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num < 0) {
+        toast({
+          title: 'قيمة غير صالحة',
+          message: 'يرجى إدخال رقم صحيح أكبر من أو يساوي 0، أو ترك الحقل فارغاً لاستخدام التارجت الافتراضي',
+          variant: 'warning',
+        });
+        return;
+      }
+      payloadValue = Math.round(num * 100) / 100;
+    }
+
+    try {
+      setSavingTargetSellerId(seller.seller_id);
+      await client.patch(`/employees/${seller.seller_id}/target`, { monthly_target: payloadValue });
+      toast({
+        title: 'تم تحديث التارجت',
+        message:
+          payloadValue === null
+            ? `تمت إعادة تارجت ${seller.seller_name} إلى الافتراضي`
+            : payloadValue === 0
+            ? `تم ضبط ${seller.seller_name} بدون تارجت`
+            : `تم تحديث تارجت ${seller.seller_name} إلى ${Number(payloadValue).toLocaleString('en-US')} ج.م`,
+        variant: 'success',
+      });
+      setEditingTargetSellerId(null);
+      setEditingTargetValue('');
+      await loadKpiReport(true);
+    } catch (err) {
+      const message =
+        err?.status === 403
+          ? 'ليس لديك صلاحية تعديل تارجت الموظف (يتطلب صلاحية تعديل الموظفين)'
+          : err?.message || 'تعذر تحديث التارجت الشهري';
+      toast({
+        title: 'تعذر التحديث',
+        message,
+        variant: 'danger',
+      });
+    } finally {
+      setSavingTargetSellerId(null);
+    }
+  }, [editingTargetValue, loadKpiReport, toast]);
 
   // Load Suppliers Ledger (File 1)
   const loadSuppliersLedger = useCallback(async (silent = false) => {
@@ -1528,7 +1598,7 @@ export function Reports() {
         {/* Card 1: Physical Cash in Drawer */}
         <StatCard
           title="الكاش الفعلي بالدرج 💵"
-          value={formatCurrency(profitSummary.physical_cash_in_drawer ?? profitSummary.cash_drawer ?? 0)}
+          value={<MaskedBalance value={profitSummary.physical_cash_in_drawer ?? profitSummary.cash_drawer ?? 0} category="drawer" format={formatCurrency} suffix="" />}
           icon={Wallet}
           variant="success"
           subtitle="المتحصل الفعلي بعد خصم السلف والمصاريف"
@@ -1537,7 +1607,7 @@ export function Reports() {
         {/* Card 2: Visa, InstaPay & Bank Transfers */}
         <StatCard
           title="فيزا وانستاباي وتحويلات 💳"
-          value={formatCurrency(profitSummary.electronic_collections || 0)}
+          value={<MaskedBalance value={profitSummary.electronic_collections || 0} category="branch_financial" format={formatCurrency} suffix="" />}
           icon={CreditCard}
           variant="info"
           subtitle="تحصيلات بنكية وإلكترونية (خارج الدرج)"
@@ -1563,19 +1633,32 @@ export function Reports() {
         {/* Card 4: Total Expenses & Advances */}
         <StatCard
           title="إجمالي المصروفات والسلف 💸"
-          value={formatCurrency(
-            profitSummary.total_expenses_and_advances ??
-            (Number(profitSummary.expenses || 0) + Number(profitSummary.total_advances || 0))
-          )}
+          value={
+            <MaskedBalance
+              value={
+                profitSummary.total_expenses_and_advances ??
+                (Number(profitSummary.expenses || 0) + Number(profitSummary.total_advances || 0))
+              }
+              category="drawer"
+              format={formatCurrency}
+              suffix=""
+            />
+          }
           icon={TrendingDown}
           variant="danger"
-          subtitle={`مصروفات: ${formatCurrency(profitSummary.expenses || 0)} | سلف: ${formatCurrency(profitSummary.total_advances || 0)}`}
+          subtitle={
+            <>
+              مصروفات: <MaskedBalance value={profitSummary.expenses || 0} category="drawer" format={formatCurrency} suffix="" showIcon={false} />
+              {' | '}
+              سلف: <MaskedBalance value={profitSummary.total_advances || 0} category="drawer" format={formatCurrency} suffix="" showIcon={false} />
+            </>
+          }
         />
 
         {/* Card 5: Total Sales & Revenue */}
         <StatCard
           title="إجمالي المبيعات والإيرادات 📊"
-          value={formatCurrency(profitSummary.total_sales_and_revenue ?? profitSummary.revenue ?? 0)}
+          value={<MaskedBalance value={profitSummary.total_sales_and_revenue ?? profitSummary.revenue ?? 0} category="branch_financial" format={formatCurrency} suffix="" />}
           icon={TrendingUp}
           variant="default"
           subtitle="مبيعات الكاشير والتأجير والتفصيل"
@@ -2051,8 +2134,12 @@ export function Reports() {
                                             </td>
                                           </tr>
                                         ) : (
-                                          expandedDetails.extended.sales_invoices?.map((inv, idx) => (
-                                            <tr key={idx} className={`hover:bg-slate-50/80 transition-colors ${inv.transaction_type === 'return' ? 'bg-rose-50/30' : ''}`}>
+                                          expandedDetails.extended.sales_invoices?.map((inv, idx) => {
+                                            const isRet = ['return', 'rental_refund', 'cancellation_refund'].includes(inv.transaction_type);
+                                            const dispTotal = isRet ? Math.abs(Number(inv.total_amount || 0)) : Number(inv.total_amount || 0);
+                                            const dispPaid = isRet ? Math.abs(Number(inv.paid_amount || 0)) : Number(inv.paid_amount || 0);
+                                            return (
+                                            <tr key={idx} className={`hover:bg-slate-50/80 transition-colors ${isRet ? 'bg-rose-50/30' : ''}`}>
                                               <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{inv.invoice_date || inv.order_date_cairo || inv.date || day.date}</td>
                                               <td className="py-2 px-3 text-slate-900 font-black font-mono">#{inv.branch_invoice_number || inv.invoice_number}</td>
                                               <td className="py-2 px-3">
@@ -2063,17 +2150,20 @@ export function Reports() {
                                                     ? 'bg-purple-100 text-purple-800'
                                                     : inv.transaction_type === 'rental_fine'
                                                     ? 'bg-amber-100 text-amber-800'
-                                                    : inv.transaction_type === 'return'
+                                                    : isRet
                                                     ? 'bg-rose-100 text-rose-800'
                                                     : 'bg-slate-100 text-slate-800'
                                                 }`}>
-                                                  {inv.type_label || (inv.transaction_type === 'rental' ? 'إيجار' : inv.transaction_type === 'tailoring' ? 'تفصيل' : inv.transaction_type === 'return' ? 'مرتجع' : 'بيع')}
+                                                  {inv.type_label || (inv.transaction_type === 'rental' ? 'إيجار' : inv.transaction_type === 'tailoring' ? 'تفصيل' : isRet ? 'مرتجع' : 'بيع')}
                                                 </span>
                                               </td>
                                               <td className="py-2 px-3 text-slate-700 max-w-xs truncate" title={inv.description}>{inv.description || '-'}</td>
-                                              <td className={`py-2 px-3 font-black ${inv.total_amount < 0 ? 'text-rose-600' : 'text-slate-900'}`}>{formatCurrency(inv.total_amount)}</td>
-                                              <td className={`py-2 px-3 font-black ${inv.paid_amount < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{formatCurrency(inv.paid_amount)}</td>
-                                              <td className="py-2 px-3 text-rose-600 font-black">{formatCurrency(inv.remaining_amount || 0)}</td>
+                                              <td className={`py-2 px-3 font-black ${isRet ? 'text-amber-700' : 'text-slate-900'}`}>{formatCurrency(dispTotal)}</td>
+                                              <td className={`py-2 px-3 font-black ${isRet ? 'text-amber-700' : 'text-emerald-600'}`}>
+                                                {formatCurrency(dispPaid)}
+                                                {isRet && <span className="block text-[9px] font-bold text-rose-600">خارج الإجمالي</span>}
+                                              </td>
+                                              <td className="py-2 px-3 text-rose-600 font-black">{formatCurrency(isRet ? 0 : (inv.remaining_amount || 0))}</td>
                                               <td className="py-2 px-3">
                                                 <span className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
                                                   inv.payment_method === 'cash' ? 'bg-emerald-100 text-emerald-800' : 'bg-indigo-100 text-indigo-800'
@@ -2084,7 +2174,8 @@ export function Reports() {
                                               <td className="py-2 px-3 text-indigo-700 font-bold">{inv.seller_name || inv.cashier_name || '-'}</td>
                                               <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{inv.delivery_date || inv.pickup_date || '-'}</td>
                                             </tr>
-                                          ))
+                                            );
+                                          })
                                         )}
                                       </tbody>
                                     </table>
@@ -2201,6 +2292,21 @@ export function Reports() {
                                   </div>
 
                                   {/* Table 3: Expenses (Collapsible) */}
+                                  {(() => {
+                                    const expRows = [...(expandedDetails.extended.expenses || [])];
+                                    const retExpenseRows = (expandedDetails.extended.sales_invoices || [])
+                                      .filter((inv) => ['return', 'rental_refund', 'cancellation_refund'].includes(inv.transaction_type))
+                                      .filter((inv) => !['customer_credit', 'store_credit', 'wallet_credit'].includes(String(inv.raw_payment_method || inv.payment_method || '').toLowerCase()))
+                                      .map((inv) => ({
+                                        description: inv.description || inv.invoice_number || 'مرتجع',
+                                        amount: Math.abs(Number(inv.paid_amount ?? inv.total_amount ?? 0)),
+                                        payment_method: inv.raw_payment_method || inv.payment_method || 'cash',
+                                        is_return_refund: true,
+                                      }))
+                                      .filter((r) => r.amount > 0);
+                                    const combinedExpenses = [...expRows, ...retExpenseRows];
+                                    const combinedExpensesTotal = combinedExpenses.reduce((s, r) => s + Number(r.amount || 0), 0);
+                                    return (
                                   <div className="border border-slate-200 rounded-xl bg-white overflow-hidden shadow-sm">
                                     <div
                                       onClick={() => toggleSection('expenses')}
@@ -2208,11 +2314,11 @@ export function Reports() {
                                     >
                                       <span className="text-xs font-black text-rose-900 flex items-center gap-1.5">
                                         <TrendingDown className="w-4 h-4 text-rose-600" />
-                                        المصروفات وطرق السداد ({expandedDetails.extended.expenses?.length || 0})
+                                        المصروفات وطرق السداد ({combinedExpenses.length})
                                       </span>
                                       <div className="flex items-center gap-2">
                                         <span className="text-xs font-black text-rose-800">
-                                          الإجمالي: {formatCurrency(expandedDetails.extended.summary?.total_expenses || 0)}
+                                          الإجمالي: {formatCurrency(combinedExpensesTotal)}
                                         </span>
                                         <div className="w-6 h-6 rounded-md bg-white border border-rose-200 flex items-center justify-center text-rose-700">
                                           {sectionsOpen.expenses ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -2230,15 +2336,15 @@ export function Reports() {
                                           </tr>
                                         </thead>
                                         <tbody className="divide-y divide-slate-100 font-bold">
-                                          {expandedDetails.extended.expenses?.length === 0 ? (
+                                          {combinedExpenses.length === 0 ? (
                                             <tr>
                                               <td colSpan={3} className="py-6 text-center text-slate-400">
                                                 لا توجد مصروفات مسجلة في هذا اليوم
                                               </td>
                                             </tr>
                                           ) : (
-                                            expandedDetails.extended.expenses?.map((exp, idx) => (
-                                              <tr key={idx} className="hover:bg-slate-50/80">
+                                            combinedExpenses.map((exp, idx) => (
+                                              <tr key={idx} className={`hover:bg-slate-50/80 ${exp.is_return_refund ? 'bg-amber-50/40' : ''}`}>
                                                 <td className="py-2 px-3 text-slate-900 font-bold">{exp.description || exp.title || exp.category}</td>
                                                 <td className="py-2 px-3 text-rose-600 font-black">{formatCurrency(exp.amount)}</td>
                                                 <td className="py-2 px-3">
@@ -2256,6 +2362,8 @@ export function Reports() {
                                     </div>
                                     )}
                                   </div>
+                                    );
+                                  })()}
                                 </div>
 
                                 {/* Table: Tailoring Payments (Collapsible) */}
@@ -2605,7 +2713,7 @@ export function Reports() {
                                       <span className="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
                                       <span className="text-slate-300 font-bold">إجمالي الخصومات (سطر 77 - سلف + مصروفات + موردين):</span>
                                       <span className="text-rose-300 font-black text-sm">
-                                        {formatCurrency(expandedDetails.extended.summary?.total_deductions || 0)}
+                                        <MaskedBalance value={expandedDetails.extended.summary?.total_deductions || 0} category="drawer" format={formatCurrency} suffix="" />
                                       </span>
                                     </div>
 
@@ -2614,7 +2722,7 @@ export function Reports() {
                                         صافي كاش الدرج للتوريد (سطر 77) 💵 :
                                       </span>
                                       <span className="text-lg font-black text-emerald-400">
-                                        {formatCurrency(expandedDetails.extended.summary?.cash_in_drawer || 0)}
+                                        <MaskedBalance value={expandedDetails.extended.summary?.cash_in_drawer || 0} category="drawer" format={formatCurrency} suffix="" />
                                       </span>
                                       <span className="text-[10px] text-emerald-200/70 font-mono">
                                         [E76 - K77 = كاش المحصل - الخصومات]
@@ -2796,7 +2904,7 @@ export function Reports() {
                                           {formatCurrency(b.total_expenses)}
                                         </td>
                                         <td className="py-2 px-3 text-emerald-700 font-black">
-                                          {formatCurrency(b.cash_in_drawer || b.net_cash)}
+                                          <MaskedBalance value={b.cash_in_drawer || b.net_cash} category="drawer" format={formatCurrency} suffix="" showIcon={false} />
                                         </td>
                                       </tr>
                                     ))}
@@ -2925,42 +3033,42 @@ export function Reports() {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <StatCard
               title="إجمالي مبيعات الشهر"
-              value={formatCurrency(masterReport?.summary?.total_sales || 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_sales || 0} category="branch_financial" format={formatCurrency} suffix="" />}
               icon={TrendingUp}
               variant="default"
               subtitle={`${masterReport?.summary?.total_orders || 0} عملية بيع`}
             />
             <StatCard
               title="إجمالي النقدية المقبوضة"
-              value={formatCurrency(masterReport?.summary?.total_paid_cash ?? masterReport?.summary?.total_paid ?? 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_paid_cash ?? masterReport?.summary?.total_paid ?? 0} category="drawer" format={formatCurrency} suffix="" />}
               icon={DollarSign}
               variant="primary"
               subtitle="مجموع عمود E كاش"
             />
             <StatCard
               title="إجمالي السلف الشهرية"
-              value={formatCurrency(masterReport?.summary?.total_advances || 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_advances || 0} category="drawer" format={formatCurrency} suffix="" />}
               icon={Users}
               variant="danger"
               subtitle="مجموع عمود J سلف"
             />
             <StatCard
               title="إجمالي المصروفات والتشغيل"
-              value={formatCurrency(masterReport?.summary?.total_expenses || 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_expenses || 0} category="drawer" format={formatCurrency} suffix="" />}
               icon={TrendingDown}
               variant="warning"
               subtitle="مجموع عمود L مصاريف"
             />
             <StatCard
               title="كاش الدرج للتوريد (D77)"
-              value={formatCurrency(masterReport?.summary?.total_cash_drawer ?? masterReport?.summary?.net_cash_drawer ?? 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_cash_drawer ?? masterReport?.summary?.net_cash_drawer ?? 0} category="drawer" format={formatCurrency} suffix="" />}
               icon={Wallet}
               variant={(masterReport?.summary?.total_cash_drawer ?? masterReport?.summary?.net_cash_drawer ?? 0) >= 0 ? 'success' : 'danger'}
               subtitle="الصافي بعد خصم المنصرفات"
             />
             <StatCard
               title="مدفوعات إلكترونية / فيزا"
-              value={formatCurrency(masterReport?.summary?.total_electronic || 0)}
+              value={<MaskedBalance value={masterReport?.summary?.total_electronic || 0} category="branch_financial" format={formatCurrency} suffix="" />}
               icon={CreditCard}
               variant="info"
               subtitle="تحصيلات خارج الدرج"
@@ -3060,13 +3168,13 @@ export function Reports() {
                   {/* Cash Drawer Reconciliation Summary for the Day */}
                   <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
                     <div className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">
-                      نقدية مقبوضة (E76): <span className="font-black font-mono">{formatCurrency(currentDay.summary?.total_paid_cash ?? currentDay.summary?.total_paid ?? 0)}</span>
+                      نقدية مقبوضة (E76): <span className="font-black font-mono"><MaskedBalance value={currentDay.summary?.total_paid_cash ?? currentDay.summary?.total_paid ?? 0} category="drawer" format={formatCurrency} suffix="" /></span>
                     </div>
                     <div className="px-3 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">
-                      منصرف الدرج (K77): <span className="font-black font-mono">{formatCurrency(currentDay.summary?.total_drawer_deductions ?? 0)}</span>
+                      منصرف الدرج (K77): <span className="font-black font-mono"><MaskedBalance value={currentDay.summary?.total_drawer_deductions ?? 0} category="drawer" format={formatCurrency} suffix="" /></span>
                     </div>
                     <div className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-900">
-                      صافي التوريد (D77): <span className="font-black font-mono">{formatCurrency(currentDay.summary?.net_cash_drawer ?? currentDay.data?.summary?.cash_in_drawer ?? 0)}</span>
+                      صافي التوريد (D77): <span className="font-black font-mono"><MaskedBalance value={currentDay.summary?.net_cash_drawer ?? currentDay.data?.summary?.cash_in_drawer ?? 0} category="drawer" format={formatCurrency} suffix="" /></span>
                     </div>
                   </div>
                 </div>
@@ -3142,8 +3250,9 @@ export function Reports() {
                             <td className="py-2 px-1.5 text-center font-mono text-slate-800">{r.col_b_invoice_number || '-'}</td>
                             <td className="py-2 px-2.5 text-slate-900">{r.col_c_description || r.a_customer_name || '-'}</td>
                             <td className="py-2 px-2 text-center font-mono font-bold text-slate-800">{r.col_d_total != null ? formatCurrency(r.col_d_total) : (r.d_total_order ? formatCurrency(r.d_total_order) : '-')}</td>
-                            <td className="py-2 px-2 text-center font-mono font-black text-emerald-700 bg-emerald-50/30">
+                            <td className={`py-2 px-2 text-center font-mono font-black ${r.is_return_row ? 'text-amber-700 bg-amber-50/40' : 'text-emerald-700 bg-emerald-50/30'}`}>
                               {r.col_e_paid != null ? formatCurrency(r.col_e_paid) : (r.e_paid_cash ? formatCurrency(r.e_paid_cash) : '-')}
+                              {r.is_return_row && <span className="block text-[9px] font-bold text-rose-600">خارج الإجمالي</span>}
                             </td>
                             <td className="py-2 px-2 text-center font-mono text-slate-500">{r.col_f_remaining != null ? formatCurrency(r.col_f_remaining) : (r.f_remaining ? formatCurrency(r.f_remaining) : '-')}</td>
                             <td className="py-2 px-1.5 text-center text-slate-700">{r.col_g_seller || r.b_seller_name || '-'}</td>
@@ -3157,7 +3266,7 @@ export function Reports() {
 
                             {/* Expenses */}
                             <td className="py-2 px-2.5 text-slate-700">{r.col_k_expense_desc || r.m_expense_notes || '-'}</td>
-                            <td className="py-2 px-2 text-center font-mono font-black text-amber-800 bg-amber-50/30">
+                            <td className={`py-2 px-2 text-center font-mono font-black ${r.is_return_expense ? 'text-rose-700 bg-rose-50/40' : 'text-amber-800 bg-amber-50/30'}`}>
                               {r.col_l_expense_amount != null ? formatCurrency(r.col_l_expense_amount) : (r.l_expense_amount ? formatCurrency(r.l_expense_amount) : '-')}
                             </td>
 
@@ -3211,13 +3320,13 @@ export function Reports() {
                         <td colSpan={8} className="py-3.5 px-4 text-emerald-300 text-xs">
                           <span className="text-slate-400 font-normal">معادلة الدرج D77 (صافي الكاش المتبقي للتوريد = المدفوع E76 - إجمالي المنصرف K77): </span>
                           <span className="font-mono text-sm underline mr-2">
-                            {formatCurrency(currentDay.summary?.net_cash_drawer ?? currentDay.data?.summary?.cash_in_drawer ?? 0)}
+                            <MaskedBalance value={currentDay.summary?.net_cash_drawer ?? currentDay.data?.summary?.cash_in_drawer ?? 0} category="drawer" format={formatCurrency} suffix="" />
                           </span>
                         </td>
                         <td colSpan={12} className="py-3.5 px-4 text-rose-300 text-xs text-left">
                           <span className="text-slate-400 font-normal">معادلة المنصرف K77 (السلف J76 + المصروفات L76 + الإلكتروني O76): </span>
                           <span className="font-mono text-sm underline mr-2">
-                            {formatCurrency(currentDay.summary?.total_drawer_deductions ?? ((currentDay.summary?.total_advances || 0) + (currentDay.summary?.total_expenses || 0) + (currentDay.summary?.total_electronic || 0)))}
+                            <MaskedBalance value={currentDay.summary?.total_drawer_deductions ?? ((currentDay.summary?.total_advances || 0) + (currentDay.summary?.total_expenses || 0) + (currentDay.summary?.total_electronic || 0))} category="drawer" format={formatCurrency} suffix="" />
                           </span>
                         </td>
                       </tr>
@@ -3334,22 +3443,22 @@ export function Reports() {
                         </td>
                       ))}
                       <td className="py-2.5 px-2.5 text-center font-mono text-amber-700 bg-amber-50/40">
-                        {formatCurrency(emp.advances_1_to_10)}
+                        <MaskedBalance value={emp.advances_1_to_10} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                       </td>
                       <td className="py-2.5 px-2.5 text-center font-mono text-amber-700 bg-amber-50/40">
-                        {formatCurrency(emp.advances_11_to_20)}
+                        <MaskedBalance value={emp.advances_11_to_20} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                       </td>
                       <td className="py-2.5 px-2.5 text-center font-mono text-amber-700 bg-amber-50/40">
-                        {formatCurrency(emp.advances_21_to_31)}
+                        <MaskedBalance value={emp.advances_21_to_31} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                       </td>
                       <td className="py-2.5 px-3 text-center font-black font-mono text-rose-600 bg-rose-50/40">
-                        {formatCurrency(emp.total_advances)}
+                        <MaskedBalance value={emp.total_advances} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                       </td>
                       <td className="py-2.5 px-2.5 text-center font-black text-emerald-700 bg-slate-50/60">
                         {emp.total_attendance} يوم
                       </td>
                       <td className="py-2.5 px-3 text-center font-black font-mono text-emerald-700 bg-emerald-50/40">
-                        {formatCurrency(emp.month_entitlement)}
+                        <MaskedBalance value={emp.month_entitlement} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                       </td>
                     </tr>
                   ))
@@ -3373,22 +3482,22 @@ export function Reports() {
                       );
                     })}
                     <td className="py-3 px-2.5 text-center text-amber-800 font-mono">
-                      {formatCurrency(ohdaReport.employees.reduce((sum, e) => sum + (e.advances_1_to_10 || 0), 0))}
+                      <MaskedBalance value={ohdaReport.employees.reduce((sum, e) => sum + (e.advances_1_to_10 || 0), 0)} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                     </td>
                     <td className="py-3 px-2.5 text-center text-amber-800 font-mono">
-                      {formatCurrency(ohdaReport.employees.reduce((sum, e) => sum + (e.advances_11_to_20 || 0), 0))}
+                      <MaskedBalance value={ohdaReport.employees.reduce((sum, e) => sum + (e.advances_11_to_20 || 0), 0)} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                     </td>
                     <td className="py-3 px-2.5 text-center text-amber-800 font-mono">
-                      {formatCurrency(ohdaReport.employees.reduce((sum, e) => sum + (e.advances_21_to_31 || 0), 0))}
+                      <MaskedBalance value={ohdaReport.employees.reduce((sum, e) => sum + (e.advances_21_to_31 || 0), 0)} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                     </td>
                     <td className="py-3 px-3 text-center text-rose-700 font-mono font-black">
-                      {formatCurrency(ohdaReport.employees.reduce((sum, e) => sum + (e.total_advances || 0), 0))}
+                      <MaskedBalance value={ohdaReport.employees.reduce((sum, e) => sum + (e.total_advances || 0), 0)} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                     </td>
                     <td className="py-3 px-2.5 text-center text-slate-700">
                       {ohdaReport.employees.reduce((sum, e) => sum + (e.total_attendance || 0), 0)} يوم
                     </td>
                     <td className="py-3 px-3 text-center text-emerald-800 font-mono font-black">
-                      {formatCurrency(ohdaReport.employees.reduce((sum, e) => sum + (e.month_entitlement || 0), 0))}
+                      <MaskedBalance value={ohdaReport.employees.reduce((sum, e) => sum + (e.month_entitlement || 0), 0)} category="branch_financial" format={formatCurrency} suffix="" showIcon={false} />
                     </td>
                   </tr>
                 </tfoot>
@@ -3718,47 +3827,66 @@ export function Reports() {
       )}
 
       {/* Tab: تقييم وأداء البائعين (KPI) */}
-      {activeTab === 'kpi' && (
+      {activeTab === 'kpi' && (() => {
+        const defaultKpiTarget = Number(kpiReport?.summary?.default_target ?? 50000);
+        const totalKpiSales = Number(kpiReport?.summary?.total_sales ?? 0);
+        const totalKpiReturned = Number(kpiReport?.summary?.total_returned ?? 0);
+        const totalKpiOrders = Number(kpiReport?.summary?.total_orders ?? 0);
+        const totalKpiTarget = Number(kpiReport?.summary?.total_target ?? 0);
+        const overallAchievement = Number(kpiReport?.summary?.overall_achievement ?? 0);
+        const averageAchievement = Number(kpiReport?.summary?.average_achievement ?? 0);
+        const overallAvgInvoice = totalKpiOrders > 0 ? Math.round(totalKpiSales / totalKpiOrders) : 0;
+
+        return (
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <StatCard
-              title="إجمالي مبيعات البائعين"
-              value={formatCurrency(kpiReport?.summary?.total_sales || 0)}
+              title="صافي مبيعات البائعين"
+              value={formatCurrency(totalKpiSales)}
               icon={TrendingUp}
               variant="success"
+              subtitle={
+                totalKpiReturned > 0
+                  ? `مرتجعات مخصومة: ${formatCurrency(totalKpiReturned)}`
+                  : 'بعد خصم المرتجعات والإلغاءات'
+              }
             />
             <StatCard
               title="عدد فواتير البيع"
-              value={Number(kpiReport?.summary?.total_orders || 0).toLocaleString('en-US')}
+              value={totalKpiOrders.toLocaleString('en-US')}
               icon={ShoppingBag}
               variant="primary"
             />
             <StatCard
-              title="مستهدف البائع الشهري"
-              value={formatCurrency(50000)}
+              title="إجمالي المستهدف الشهري"
+              value={formatCurrency(totalKpiTarget)}
               icon={Target}
               variant="info"
-              subtitle="التارجت الشهري المحدد للفرع"
+              subtitle={`الافتراضي للبائع: ${formatCurrency(defaultKpiTarget)}`}
             />
             <StatCard
-              title="متوسط تحقيق المستهدف"
-              value={`${kpiReport?.summary?.average_achievement || 0}%`}
+              title="نسبة التحقيق الإجمالية"
+              value={`${overallAchievement}%`}
               icon={Award}
-              variant={(kpiReport?.summary?.average_achievement || 0) >= 100 ? 'success' : 'warning'}
-              subtitle="نسبة تحقيق تارجت الفرع"
+              variant={overallAchievement >= 100 ? 'success' : 'warning'}
+              subtitle={`متوسط البائعين: ${averageAchievement}%`}
             />
           </div>
 
           <Card>
             <CardHeader
               title="تقييم وأداء البائعين (KPI)"
-              subtitle={`مقارنة مبيعات البائعين بالمستهدف الشهري (50,000 ج.م) ونسب التحقيق - نطاق: ${currentBranchLabel}`}
+              subtitle={`مقارنة صافي مبيعات البائعين بالمستهدف الشهري لكل موظف (الافتراضي: ${formatCurrency(defaultKpiTarget)}) - نطاق: ${currentBranchLabel}`}
             />
 
             <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 border-b border-slate-100">
               {kpiReport?.sellers?.map((seller, idx) => {
-                const pct = seller.achievement_percentage || 0;
-                const isTargetAchieved = pct >= 100;
+                const targetVal = Number(seller.target ?? 0);
+                const hasTarget = targetVal > 0;
+                const pct = hasTarget ? Number(seller.achievement_percentage || 0) : 0;
+                const isTargetAchieved = hasTarget && pct >= 100;
+                const returnedAmt = Number(seller.returned_amount || 0);
+                const isCustomTarget = Boolean(seller.has_custom_target);
                 return (
                   <div
                     key={seller.seller_id || idx}
@@ -3774,31 +3902,56 @@ export function Reports() {
                           <div className="text-[11px] text-slate-400 font-bold">{seller.branch_name}</div>
                         </div>
                       </div>
-                      <Badge variant={isTargetAchieved ? 'success' : pct >= 70 ? 'warning' : 'danger'}>
-                        {pct}%
-                      </Badge>
+                      {hasTarget ? (
+                        <Badge variant={isTargetAchieved ? 'success' : pct >= 70 ? 'warning' : 'danger'}>
+                          {pct}%
+                        </Badge>
+                      ) : (
+                        <Badge variant="neutral">بدون تارجت</Badge>
+                      )}
                     </div>
 
                     <div className="space-y-1">
                       <div className="flex justify-between text-xs font-bold">
-                        <span className="text-slate-500">المبيعات المحققة</span>
+                        <span className="text-slate-500">صافي المبيعات</span>
                         <span className="font-black text-slate-900">{formatCurrency(seller.total_sales)}</span>
                       </div>
+                      {returnedAmt > 0 && (
+                        <div className="flex justify-between text-[11px] font-bold text-rose-600">
+                          <span>مرتجعات مخصومة</span>
+                          <span>-{formatCurrency(returnedAmt)}</span>
+                        </div>
+                      )}
                       <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            isTargetAchieved
-                              ? 'bg-emerald-500'
-                              : pct >= 70
-                              ? 'bg-amber-500'
-                              : 'bg-rose-500'
-                          }`}
-                          style={{ width: `${Math.min(100, pct)}%` }}
-                        />
+                        {hasTarget && (
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              isTargetAchieved
+                                ? 'bg-emerald-500'
+                                : pct >= 70
+                                ? 'bg-amber-500'
+                                : 'bg-rose-500'
+                            }`}
+                            style={{ width: `${Math.min(100, pct)}%` }}
+                          />
+                        )}
                       </div>
-                      <div className="flex justify-between text-[11px] text-slate-400">
-                        <span>الهدف: 50,000 ج.م</span>
-                        <span>{seller.orders_count} فاتورة</span>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 gap-2 pt-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>
+                            الهدف: {hasTarget ? formatCurrency(targetVal) : 'بدون تارجت'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                              isCustomTarget
+                                ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                                : 'bg-slate-100 text-slate-500 border border-slate-200'
+                            }`}
+                          >
+                            {isCustomTarget ? 'مخصص' : 'افتراضي'}
+                          </span>
+                        </div>
+                        <span className="shrink-0">{seller.orders_count} فاتورة</span>
                       </div>
                     </div>
                   </div>
@@ -3814,7 +3967,7 @@ export function Reports() {
                     <th className="py-3 px-3">اسم البائع</th>
                     <th className="py-3 px-3">الفرع</th>
                     <th className="py-3 px-3">عدد الفواتير</th>
-                    <th className="py-3 px-3">إجمالي المبيعات</th>
+                    <th className="py-3 px-3">صافي المبيعات</th>
                     <th className="py-3 px-3">المستهدف الشهري</th>
                     <th className="py-3 px-3">نسبة التحقيق (%)</th>
                     <th className="py-3 px-3">متوسط قيمة الفاتورة</th>
@@ -3836,24 +3989,113 @@ export function Reports() {
                   ) : (
                     kpiReport.sellers.map((s, idx) => {
                       const avgInvoice = s.orders_count > 0 ? Math.round(s.total_sales / s.orders_count) : 0;
+                      const targetVal = Number(s.target ?? 0);
+                      const hasTarget = targetVal > 0;
+                      const pct = hasTarget ? Number(s.achievement_percentage || 0) : 0;
+                      const returnedAmt = Number(s.returned_amount || 0);
+                      const isCustomTarget = Boolean(s.has_custom_target);
+                      const isEditingThis = editingTargetSellerId === s.seller_id;
+                      const isSavingThis = savingTargetSellerId === s.seller_id;
                       return (
                         <tr key={s.seller_id || idx} className="hover:bg-slate-50/80 transition-colors">
                           <td className="py-3 px-3 font-mono font-black text-slate-400">#{idx + 1}</td>
                           <td className="py-3 px-3 font-black text-slate-900">{s.seller_name}</td>
                           <td className="py-3 px-3 text-slate-500">{s.branch_name}</td>
                           <td className="py-3 px-3 font-mono text-indigo-700">{s.orders_count}</td>
-                          <td className="py-3 px-3 font-mono font-black text-slate-900">{formatCurrency(s.total_sales)}</td>
-                          <td className="py-3 px-3 font-mono text-slate-500">{formatCurrency(50000)}</td>
+                          <td className="py-3 px-3 font-mono">
+                            <div className="font-black text-slate-900">{formatCurrency(s.total_sales)}</div>
+                            {returnedAmt > 0 && (
+                              <div className="text-[10px] font-bold text-rose-600 mt-0.5">
+                                مرتجعات مخصومة: {formatCurrency(returnedAmt)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            {isEditingThis ? (
+                              <div className="flex items-center gap-1.5 min-w-[200px]">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="100"
+                                  autoFocus
+                                  disabled={isSavingThis}
+                                  placeholder={`افتراضي: ${defaultKpiTarget.toLocaleString('en-US')}`}
+                                  value={editingTargetValue}
+                                  onChange={(e) => setEditingTargetValue(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleSaveEditTarget(s);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      handleCancelEditTarget();
+                                    }
+                                  }}
+                                  className="w-28 h-8 px-2 rounded-lg border border-sky-400 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveEditTarget(s)}
+                                  disabled={isSavingThis}
+                                  title="حفظ التارجت (Enter)"
+                                  className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleCancelEditTarget}
+                                  disabled={isSavingThis}
+                                  title="إلغاء (Esc)"
+                                  className="p-1.5 rounded-lg bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-50 transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-slate-700">
+                                  {hasTarget ? formatCurrency(targetVal) : 'بدون تارجت'}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                                    isCustomTarget
+                                      ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                                      : 'bg-slate-100 text-slate-500 border border-slate-200'
+                                  }`}
+                                >
+                                  {isCustomTarget ? 'مخصص' : 'افتراضي'}
+                                </span>
+                                {canEditEmployeeTarget && s.seller_id != null && Number(s.seller_id) > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditTarget(s)}
+                                    title="تعديل التارجت الشهري"
+                                    aria-label={`تعديل التارجت الشهري لـ ${s.seller_name}`}
+                                    className="p-1 rounded-md text-slate-400 hover:text-sky-700 hover:bg-sky-50 transition-colors"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
                           <td className="py-3 px-3 font-mono font-black">
-                            <span className={`px-2 py-0.5 rounded-full text-xs ${
-                              s.achievement_percentage >= 100
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : s.achievement_percentage >= 70
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}>
-                              {s.achievement_percentage}%
-                            </span>
+                            {hasTarget ? (
+                              <span className={`px-2 py-0.5 rounded-full text-xs ${
+                                pct >= 100
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : pct >= 70
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-rose-100 text-rose-800'
+                              }`}>
+                                {pct}%
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-500">
+                                بدون تارجت
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 font-mono text-slate-600">{formatCurrency(avgInvoice)}</td>
                         </tr>
@@ -3861,11 +4103,46 @@ export function Reports() {
                     })
                   )}
                 </tbody>
+                {!loadingKpi && kpiReport?.sellers?.length > 0 && (
+                  <tfoot>
+                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-black text-slate-900">
+                      <td className="py-3 px-3" colSpan={3}>الإجمالي</td>
+                      <td className="py-3 px-3 font-mono text-indigo-800">{totalKpiOrders.toLocaleString('en-US')}</td>
+                      <td className="py-3 px-3 font-mono">
+                        <div>{formatCurrency(totalKpiSales)}</div>
+                        {totalKpiReturned > 0 && (
+                          <div className="text-[10px] font-bold text-rose-600 mt-0.5">
+                            إجمالي المرتجعات: {formatCurrency(totalKpiReturned)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 font-mono">{formatCurrency(totalKpiTarget)}</td>
+                      <td className="py-3 px-3 font-mono">
+                        <div className="flex flex-col gap-0.5">
+                          <span className={`inline-block w-fit px-2 py-0.5 rounded-full text-xs ${
+                            overallAchievement >= 100
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : overallAchievement >= 70
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}>
+                            {overallAchievement}%
+                          </span>
+                          <span className="text-[10px] font-bold text-slate-500">
+                            متوسط: {averageAchievement}%
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 font-mono text-slate-700">{formatCurrency(overallAvgInvoice)}</td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </Card>
         </div>
-      )}
+        );
+      })()}
 
       {/* Tab 2: Monthly Financial Overview */}
       {activeTab === 'monthly' && (
@@ -4775,28 +5052,28 @@ export function Reports() {
             />
             <StatCard
               title="إجمالي التوريدات والمشتريات"
-              value={formatCurrency(ledgerData?.summary?.grand_total_purchases || 0)}
+              value={<MaskedBalance value={ledgerData?.summary?.grand_total_purchases || 0} category="suppliers" format={formatCurrency} suffix="" />}
               icon={ShoppingBag}
               variant="default"
               subtitle="حركات الاستلام الفعلية"
             />
             <StatCard
               title="إجمالي المرتجعات"
-              value={formatCurrency(ledgerData?.summary?.grand_total_returns || 0)}
+              value={<MaskedBalance value={ledgerData?.summary?.grand_total_returns || 0} category="suppliers" format={formatCurrency} suffix="" />}
               icon={RotateCcw}
               variant="default"
               subtitle="بضائع مرتجعة للموردين"
             />
             <StatCard
               title="إجمالي المسدد"
-              value={formatCurrency(ledgerData?.summary?.grand_total_paid || 0)}
+              value={<MaskedBalance value={ledgerData?.summary?.grand_total_paid || 0} category="suppliers" format={formatCurrency} suffix="" />}
               icon={Wallet}
               variant="default"
               subtitle="دفعات نقدية وبنكية"
             />
             <StatCard
               title="صافي الرصيد المستحق"
-              value={formatCurrency(ledgerData?.summary?.grand_total_balance || 0)}
+              value={<MaskedBalance value={ledgerData?.summary?.grand_total_balance || 0} category="suppliers" format={formatCurrency} suffix="" />}
               icon={DollarSign}
               variant={Number(ledgerData?.summary?.grand_total_balance || 0) > 0 ? 'danger' : 'success'}
               subtitle={ledgerData?.summary?.grand_total_balance_type || 'الرصيد التراكمي'}
@@ -4866,18 +5143,18 @@ export function Reports() {
                             {sup.phone || '-'}
                           </td>
                           <td className="py-3 px-4 font-black text-slate-900">
-                            {formatCurrency(sup.total_purchases || 0)}
+                            <MaskedBalance value={sup.total_purchases || 0} category="suppliers" format={formatCurrency} suffix="" showIcon={false} />
                           </td>
                           <td className="py-3 px-4 font-bold text-slate-600">
-                            {formatCurrency(sup.total_returns || 0)}
+                            <MaskedBalance value={sup.total_returns || 0} category="suppliers" format={formatCurrency} suffix="" showIcon={false} />
                           </td>
                           <td className="py-3 px-4 font-black text-emerald-600">
-                            {formatCurrency(sup.total_paid || 0)}
+                            <MaskedBalance value={sup.total_paid || 0} category="suppliers" format={formatCurrency} suffix="" showIcon={false} />
                           </td>
                           <td className={`py-3 px-4 font-black text-sm ${
                             isPayable ? 'text-rose-600' : (isReceivable ? 'text-blue-600' : 'text-slate-700')
                           }`}>
-                            {formatCurrency(balance)}
+                            <MaskedBalance value={balance} category="suppliers" format={formatCurrency} suffix="" />
                           </td>
                           <td className="py-3 px-4">
                             <span className={`px-2.5 py-1 rounded-full text-[11px] font-black ${
@@ -4946,7 +5223,12 @@ export function Reports() {
                       <span className={`text-lg font-black ${
                         Number(selectedSupplierStatement.supplier?.balance || 0) > 0 ? 'text-rose-600' : 'text-slate-900'
                       }`}>
-                        {formatCurrency(selectedSupplierStatement.supplier?.balance || selectedSupplierStatement.summary?.balance || 0)}
+                        <MaskedBalance
+                          value={selectedSupplierStatement.supplier?.balance || selectedSupplierStatement.summary?.balance || 0}
+                          category="suppliers"
+                          format={formatCurrency}
+                          suffix=""
+                        />
                       </span>
                     </div>
                   </div>
@@ -5040,7 +5322,7 @@ export function Reports() {
                               {formatCurrency(tx.movement || 0)}
                             </td>
                             <td className="p-3 font-black text-sm text-indigo-700 bg-indigo-50/40 font-mono">
-                              {formatCurrency(tx.cumulative_balance || 0)}
+                              <MaskedBalance value={tx.cumulative_balance || 0} category="suppliers" format={formatCurrency} suffix="" showIcon={false} />
                             </td>
                           </tr>
                         ))
@@ -5069,7 +5351,7 @@ export function Reports() {
                             {formatCurrency((selectedSupplierStatement.summary?.total_purchases || 0) - (selectedSupplierStatement.summary?.total_returns || 0) - (selectedSupplierStatement.summary?.total_paid || selectedSupplierStatement.summary?.total_payments || 0))}
                           </td>
                           <td className="p-3 font-mono font-black text-indigo-800 bg-indigo-100/50">
-                            {formatCurrency(selectedSupplierStatement.summary?.balance || selectedSupplierStatement.summary?.current_balance || 0)}
+                            <MaskedBalance value={selectedSupplierStatement.summary?.balance || selectedSupplierStatement.summary?.current_balance || 0} category="suppliers" format={formatCurrency} suffix="" />
                           </td>
                         </tr>
                       </tfoot>

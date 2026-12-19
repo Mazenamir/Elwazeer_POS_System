@@ -33,7 +33,7 @@ router.get('/orders/by-invoice/:invoiceNumber', requirePermission('pos.invoices.
 router.get('/orders', requirePermission('pos.invoices.view'), controller.listOrders);
 router.post('/orders', requirePermission('pos.sales.create'), controller.createOrder);
 router.get('/orders/:id/details', requirePermission('pos.invoices.view', 'pos.returns.view', 'pos.invoices.refund'), controller.getOrderDetails);
-router.post('/orders/:id/pay-remaining', requirePermission('pos.invoices.view', 'pos.invoices.edit'), controller.payRemaining);
+router.post('/orders/:id/pay-remaining', requirePermission('pos.invoices.pay_remaining', 'pos.invoices.edit'), controller.payRemaining);
 router.put('/orders/:id', requirePermission('pos.invoices.edit'), requireInvoiceEditPassword, controller.updateOrder);
 
 // Returns

@@ -36,6 +36,7 @@ import StatCard from '../../components/ui/StatCard';
 import { Card, CardHeader } from '../../components/ui/Card';
 import Badge from '../../components/ui/Badge';
 import Button from '../../components/ui/Button';
+import MaskedBalance from '../../components/common/MaskedBalance';
 import { SalesTrendChart, TopProductsChart } from '../../components/charts';
 
 const RANGE_OPTIONS = [
@@ -253,24 +254,24 @@ export function Dashboard() {
   const kpis = [
     {
       title: 'إيرادات المبيعات:',
-      value: `${dashboardData.totalSales.toLocaleString()} ج.م`,
+      value: <MaskedBalance value={dashboardData.totalSales} category="branch_financial" suffix="ج.م" />,
       icon: DollarSign,
       variant: 'pastel-yellow',
       trend: currentRangeLabel,
       trendType: 'positive',
       metrics: [
         {
-          value: `${dashboardData.totalSales.toLocaleString()} ج.م`,
+          value: <MaskedBalance value={dashboardData.totalSales} category="branch_financial" suffix="ج.م" />,
           label: 'إجمالي المبيعات',
           sublabel: selectedRange === 'today' ? 'اليوم' : currentRangeLabel,
         },
         {
-          value: `${Math.round(dashboardData.totalSales * 0.75).toLocaleString()} ج.م`,
+          value: <MaskedBalance value={Math.round(dashboardData.totalSales * 0.75)} category="branch_financial" suffix="ج.م" showIcon={false} />,
           label: 'نقدي (كاش)',
           sublabel: 'درج الكاشير',
         },
         {
-          value: `${Math.round(dashboardData.totalSales * 0.25).toLocaleString()} ج.م`,
+          value: <MaskedBalance value={Math.round(dashboardData.totalSales * 0.25)} category="branch_financial" suffix="ج.م" showIcon={false} />,
           label: 'شبكة وفيزا',
           sublabel: 'إلكتروني',
         },
@@ -279,14 +280,14 @@ export function Dashboard() {
     },
     {
       title: 'تحليلات الأرباح:',
-      value: `${dashboardData.netProfit.toLocaleString()} ج.م`,
+      value: <MaskedBalance value={dashboardData.netProfit} category="branch_financial" suffix="ج.م" />,
       icon: TrendingUp,
       variant: 'pastel-pink',
       trend: dashboardData.netProfit >= 0 ? '+موجب' : '-سالب',
       trendType: dashboardData.netProfit >= 0 ? 'positive' : 'negative',
       metrics: [
         {
-          value: `${dashboardData.netProfit.toLocaleString()} ج.م`,
+          value: <MaskedBalance value={dashboardData.netProfit} category="branch_financial" suffix="ج.م" />,
           label: 'صافي الأرباح',
           sublabel: dashboardData.netProfit >= 0 ? 'أداء ممتاز' : 'عجز مؤقت',
         },
@@ -296,7 +297,7 @@ export function Dashboard() {
           sublabel: 'نسبة الإيراد',
         },
         {
-          value: `${dashboardData.recentOrders.length > 0 ? Math.round(dashboardData.totalSales / dashboardData.recentOrders.length).toLocaleString() : 0} ج.م`,
+          value: <MaskedBalance value={dashboardData.recentOrders.length > 0 ? Math.round(dashboardData.totalSales / dashboardData.recentOrders.length) : 0} category="branch_financial" suffix="ج.م" showIcon={false} />,
           label: 'متوسط الفاتورة',
           sublabel: 'لكل عميل',
         },
@@ -305,24 +306,24 @@ export function Dashboard() {
     },
     {
       title: 'المصروفات والتكاليف:',
-      value: `${dashboardData.totalExpenses.toLocaleString()} ج.م`,
+      value: <MaskedBalance value={dashboardData.totalExpenses} category="branch_financial" suffix="ج.م" />,
       icon: Receipt,
       variant: 'pastel-green',
       trend: currentRangeLabel,
       trendType: 'neutral',
       metrics: [
         {
-          value: `${dashboardData.totalExpenses.toLocaleString()} ج.م`,
+          value: <MaskedBalance value={dashboardData.totalExpenses} category="branch_financial" suffix="ج.م" />,
           label: 'إجمالي المصروفات',
           sublabel: 'خزينة الفرع',
         },
         {
-          value: `${(dashboardData.dailyReturns || 0).toLocaleString()} ج.م`,
+          value: <MaskedBalance value={dashboardData.dailyReturns || 0} category="branch_financial" suffix="ج.م" showIcon={false} />,
           label: 'المرتجعات',
           sublabel: 'إرجاع نقدي',
         },
         {
-          value: `${Math.max(0, dashboardData.totalSales - dashboardData.totalExpenses).toLocaleString()} ج.م`,
+          value: <MaskedBalance value={Math.max(0, dashboardData.totalSales - dashboardData.totalExpenses)} category="branch_financial" suffix="ج.م" showIcon={false} />,
           label: 'الفائض التشغيلي',
           sublabel: 'السيولة الصافية',
         },
@@ -663,7 +664,7 @@ export function Dashboard() {
 
                         <div className="flex flex-col items-end gap-1">
                           <span className="px-2.5 py-0.5 rounded-full bg-white/90 text-[#24221F] font-black text-[11px] border border-black/5 shadow-xs font-display">
-                            {Number(order.total_amount || order.amount || 0).toLocaleString()} ج.م
+                            <MaskedBalance value={Number(order.total_amount || order.amount || 0)} category="branch_financial" suffix="ج.م" showIcon={false} />
                           </span>
                           <span className="text-[10px] font-bold text-[#24221F]/60" dir="ltr">
                             {timeFormatted}
@@ -755,7 +756,7 @@ export function Dashboard() {
                     <div className="flex justify-between items-center py-1">
                       <span className="text-[#777266] font-semibold">إجمالي الفاتورة:</span>
                       <span className="text-base font-black text-[#24221F] font-display">
-                        {Number(activeOrder?.total_amount || activeOrder?.amount || 0).toLocaleString()} ج.م
+                        <MaskedBalance value={Number(activeOrder?.total_amount || activeOrder?.amount || 0)} category="branch_financial" suffix="ج.م" />
                       </span>
                     </div>
                   </div>
@@ -1008,7 +1009,7 @@ export function Dashboard() {
                         </div>
                       </div>
                       <div className="text-left font-black text-xs sm:text-sm text-[#24221F] font-display">
-                        {Number(item.total_revenue || item.price || 0).toLocaleString()} ج.م
+                        <MaskedBalance value={Number(item.total_revenue || item.price || 0)} category="branch_financial" suffix="ج.م" showIcon={false} />
                       </div>
                     </div>
                   );
@@ -1079,7 +1080,7 @@ export function Dashboard() {
                             {order.branch_name || 'الفرع الرئيسي'}
                           </td>
                           <td className="py-3.5 font-black text-[#24221F] font-display">
-                            {Number(order.total_amount || order.amount || 0).toLocaleString()} ج.م
+                            <MaskedBalance value={Number(order.total_amount || order.amount || 0)} category="branch_financial" suffix="ج.م" showIcon={false} />
                           </td>
                           <td className="py-3.5">
                             <Badge variant={statusInfo.variant} dot>
@@ -1170,7 +1171,7 @@ export function Dashboard() {
                         </div>
                       </div>
                       <div className="text-left font-black text-sm text-[#24221F] font-display">
-                        {Number(item.total_revenue || item.price || 0).toLocaleString()} ج.م
+                        <MaskedBalance value={Number(item.total_revenue || item.price || 0)} category="branch_financial" suffix="ج.م" showIcon={false} />
                       </div>
                     </div>
                   );

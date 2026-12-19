@@ -374,13 +374,75 @@ async function verifyInventoryPassword(req, res, next) {
   }
 }
 
+async function verifyBalancesPassword(req, res, next) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ ok: false, valid: false, error: 'يجب تسجيل الدخول أولاً' });
+    }
+
+    const { password } = req.body || {};
+    const targetBranch = req.body?.branch_id || req.user?.branch_id;
+    const { hasBranchAccess } = require('../../middleware/branchScope.middleware');
+    if (targetBranch && !hasBranchAccess(req.user, targetBranch)) {
+      return res.status(403).json({ ok: false, valid: false, error: 'غير مصرح لك بالوصول لبيانات هذا الفرع' });
+    }
+
+    const hasPasswordInput = password !== null && password !== undefined && String(password) !== '';
+    const isAdmin = req.user.role === 'admin';
+    const hasBypass = hasPermission(req.user, 'balances.bypass_password');
+    const isDisabled = await sensitiveService.isPasswordDisabled('balances');
+
+    if (isDisabled || ((isAdmin || hasBypass) && !hasPasswordInput)) {
+      const approval = sensitiveService.generateApprovalToken({
+        op: 'balances',
+        user: req.user,
+        branchId: targetBranch,
+      });
+      return res.json({
+        ok: true,
+        valid: true,
+        bypassed: !isDisabled && (isAdmin || hasBypass),
+        message: 'تم التحقق بنجاح',
+        ...approval,
+      });
+    }
+
+    if (!hasPasswordInput) {
+      return res.status(400).json({ ok: false, valid: false, error: 'كلمة المرور مطلوبة' });
+    }
+
+    const ok = await sensitiveService.verifyPassword('balances', password, {
+      user: req.user,
+      req,
+      branchId: targetBranch,
+    });
+    if (!ok) {
+      return res.status(403).json({ ok: false, valid: false, error: 'كلمة مرور الأرصدة غير صحيحة' });
+    }
+
+    const approval = sensitiveService.generateApprovalToken({
+      op: 'balances',
+      user: req.user,
+      branchId: targetBranch,
+    });
+
+    res.json({ ok: true, valid: true, message: 'تم التحقق بنجاح', ...approval });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function getSensitivePasswordStatus(req, res, next) {
   try {
     if (!req.user) {
       return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً' });
     }
     const status = await sensitiveService.getSensitivePasswordStatus({ req, user: req.user });
-    res.json(status);
+    const balances_mask_config = await sensitiveService.getBalancesMaskConfig();
+    res.json({
+      ...status,
+      balances_mask_config,
+    });
   } catch (err) {
     next(err);
   }
@@ -549,6 +611,7 @@ module.exports = {
   verifyProfitPassword,
   verifyReturnPassword,
   verifyInventoryPassword,
+  verifyBalancesPassword,
   getSensitivePasswordStatus,
   updateSensitivePassword,
   deleteSensitivePassword,

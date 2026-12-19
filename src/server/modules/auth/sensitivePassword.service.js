@@ -6,6 +6,7 @@
  *   3. Invoice returns / refunds
  *   4. Inventory management (edit, delete, duplicate)
  *   5. Salary / Payroll access
+ *   6. Financial & Branch Balances visibility
  *
  * Implements:
  *   - Secure bcrypt hashing
@@ -47,6 +48,16 @@ const PASSWORD_KEY_MAP = {
   return: 'return_password',
   inventory: 'inventory_password',
   salary: 'salary_password',
+  balances: 'balances_password',
+};
+
+const DEFAULT_BALANCES_MASK_CONFIG = {
+  drawer: true,
+  branch_financial: true,
+  branch_matrix: true,
+  suppliers: true,
+  customers: true,
+  payroll: true,
 };
 
 function isBranchMode() {
@@ -248,7 +259,7 @@ async function verifyPassword(type, inputPassword, context = {}) {
   const cleanPassword = String(inputPassword).trim();
   let storedHash = await getStoredPasswordHash(type);
 
-  if (!storedHash) {
+  if (!storedHash && type !== 'balances') {
     const baseKey = PASSWORD_KEY_MAP[type] || `${type}_password`;
     const defaultPass = DEFAULT_SETTINGS?.[baseKey] || '123';
     if (cleanPassword === String(defaultPass) || cleanPassword === '123') {
@@ -520,7 +531,7 @@ async function updateSensitivePassword(type, passwordsInput, adminUser = null) {
  * Returns whether each sensitive password has been configured and its lockout status
  */
 async function getSensitivePasswordStatus(context = {}) {
-  const operations = ['profit', 'invoice_edit', 'return', 'inventory', 'salary'];
+  const operations = ['profit', 'invoice_edit', 'return', 'inventory', 'salary', 'balances'];
   const configuredMap = {};
   const disabledMap = {};
   for (const op of operations) {
@@ -678,8 +689,40 @@ function getOperationStatus(type, ip = null, userId = null) {
   };
 }
 
+async function getBalancesMaskConfig() {
+  const configResult = { ...DEFAULT_BALANCES_MASK_CONFIG };
+  try {
+    let raw = null;
+    if (isBranchMode()) {
+      if (db.sqlite) {
+        const row = db.sqlite.prepare('SELECT value FROM settings WHERE key = ?').get('balances_mask_config');
+        raw = row?.value || null;
+      }
+    } else {
+      const { rows } = await db.query('SELECT value FROM settings WHERE key = $1', ['balances_mask_config']);
+      raw = rows[0]?.value || null;
+    }
+
+    if (raw) {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const key of Object.keys(DEFAULT_BALANCES_MASK_CONFIG)) {
+          if (typeof parsed[key] === 'boolean') {
+            configResult[key] = parsed[key];
+          }
+        }
+      }
+    }
+  } catch {
+    // Fallback to defaults if setting is missing or malformed JSON
+  }
+  return configResult;
+}
+
 module.exports = {
   DISABLED_SENTINEL,
+  PASSWORD_KEY_MAP,
+  DEFAULT_BALANCES_MASK_CONFIG,
   isPasswordDisabled,
   verifyPassword,
   verifySensitivePassword,
@@ -689,6 +732,7 @@ module.exports = {
   removeSensitivePassword,
   setSensitivePassword,
   getSensitivePasswordStatus,
+  getBalancesMaskConfig,
   getStoredPasswordHash,
   resetLockoutForTesting,
   getOperationStatus,

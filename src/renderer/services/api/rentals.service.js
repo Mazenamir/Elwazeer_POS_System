@@ -20,6 +20,7 @@ export const rentalsService = {
   createInventoryItem: (data) => api.post('/rental-inventory', data),
   updateInventoryItem: (id, data) => api.put(`/rental-inventory/${id}`, data),
   deleteInventoryItem: (id) => api.delete(`/rental-inventory/${id}`),
+  getBranchAvailability: (id) => api.get(`/rental-inventory/${id}/branch-availability`),
 };
 
 export default rentalsService;

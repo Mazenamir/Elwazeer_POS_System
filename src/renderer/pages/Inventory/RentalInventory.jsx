@@ -27,6 +27,7 @@ import Badge from '../../components/ui/Badge';
 import { Card, CardHeader } from '../../components/ui/Card';
 import ProductBarcodePrintModal from '../../components/modals/ProductBarcodePrintModal';
 import ImageLightboxModal from '../../components/modals/ImageLightboxModal';
+import SmartStockRequestModal from '../../components/inventory/SmartStockRequestModal';
 
 const CATEGORY_DISPLAY_MAP = {
   'الكل': 'كل الأصناف',
@@ -46,7 +47,8 @@ const CATEGORY_DISPLAY_MAP = {
 
 export function RentalInventory() {
   const { user, isAdmin, hasPermission } = useAuth();
-  const { activeBranchId, branches } = useBranch();
+  const { activeBranchId, branches, allBranches } = useBranch();
+  const transferBranches = Array.isArray(allBranches) && allBranches.length > 0 ? allBranches : branches;
   const toast = useToast();
 
   const [items, setItems] = useState([]);
@@ -73,6 +75,8 @@ export function RentalInventory() {
   const [isBarcodeNewlyCreated, setIsBarcodeNewlyCreated] = useState(false);
   const [selectedRentalMap, setSelectedRentalMap] = useState({});
   const [lightboxState, setLightboxState] = useState({ open: false, items: [], index: 0 });
+  const [showTransferModal, setShowTransferModal] = useState(false);
+  const [transferRentalItem, setTransferRentalItem] = useState(null);
 
   const openRentalLightbox = useCallback((clickedItem) => {
     if (!clickedItem?.image_url) return;
@@ -664,6 +668,17 @@ export function RentalInventory() {
                         <button
                           type="button"
                           onClick={() => {
+                            setTransferRentalItem(item);
+                            setShowTransferModal(true);
+                          }}
+                          className="p-1.5 text-purple-600 hover:text-purple-700 hover:bg-purple-50 rounded-lg transition-colors cursor-pointer"
+                          title="تحويل / طلب بين الفروع"
+                        >
+                          <ArrowRightLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             const numStock = resolveItemBranchStock(item);
                             setSelectedRentalForBarcode({
                               ...item,
@@ -929,6 +944,23 @@ export function RentalInventory() {
         branchId={activeBranchId}
         isNewlyCreated={isBarcodeNewlyCreated}
         defaultCopiesToStock={Boolean(selectedRentalForBarcode?.is_rental_batch)}
+      />
+
+      {/* RENTAL INVENTORY INTER-BRANCH TRANSFER MODAL */}
+      <SmartStockRequestModal
+        isOpen={showTransferModal}
+        onClose={() => {
+          setShowTransferModal(false);
+          setTransferRentalItem(null);
+        }}
+        product={transferRentalItem}
+        inventoryType="rental"
+        activeBranchId={activeBranchId}
+        branches={transferBranches}
+        onSuccess={() => {
+          fetchItems();
+          fetchCategories();
+        }}
       />
 
       {/* IMAGE LIGHTBOX MODAL */}

@@ -33,9 +33,11 @@ export function SmartStockRequestModal({
   preselectedSize = null,
   activeBranchId = 'all',
   branches = [],
+  inventoryType = 'sales',
   onSuccess,
 }) {
   const { toast } = useToast();
+  const isRental = inventoryType === 'rental';
 
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -63,19 +65,22 @@ export function SmartStockRequestModal({
     }
 
     setPriority('normal');
-    setNotes(preselectedSize?.size_name ? `طلب مقاس ${preselectedSize.size_name}` : '');
+    setNotes(isRental ? '' : (preselectedSize?.size_name ? `طلب مقاس ${preselectedSize.size_name}` : ''));
     setPlainQuantity('1');
     setSizeQuantities({});
-    setSelectedColorFilter(preselectedSize?.color_name ? String(preselectedSize.color_name).trim() : 'ALL');
+    setSelectedColorFilter(!isRental && preselectedSize?.color_name ? String(preselectedSize.color_name).trim() : 'ALL');
     setSourceBranchId('');
-  }, [isOpen, product, activeBranchId, isAllBranchesMode, branches, preselectedSize]);
+  }, [isOpen, product, activeBranchId, isAllBranchesMode, branches, preselectedSize, isRental]);
 
   // Fetch real-time branch, color & size availability + pending transfers
   useEffect(() => {
     if (!isOpen || !product?.id) return;
     let cancelled = false;
     setLoading(true);
-    api.get(`/inventory/${product.id}/branch-availability`)
+    const endpoint = isRental
+      ? `/rental-inventory/${product.id}/branch-availability`
+      : `/inventory/${product.id}/branch-availability`;
+    api.get(endpoint)
       .then((res) => {
         if (!cancelled) setAvailability(res?.data || res || null);
       })
@@ -88,7 +93,7 @@ export function SmartStockRequestModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, product?.id]);
+  }, [isOpen, product?.id, isRental]);
 
   // Candidate source branches (exclude receiving targetBranchId), sorted by availability
   const sourceBranches = useMemo(() => {
@@ -161,7 +166,7 @@ export function SmartStockRequestModal({
   );
 
   const availableSizesInSource = useMemo(() => {
-    if (!selectedSourceBranch) return [];
+    if (isRental || !selectedSourceBranch) return [];
     const raw = (selectedSourceBranch.sizes || []).filter((sz) => Number(sz.stock_level || 0) > 0);
     if (raw.length > 0) {
       return [...raw].sort((a, b) =>
@@ -180,7 +185,7 @@ export function SmartStockRequestModal({
       ];
     }
     return [];
-  }, [selectedSourceBranch, product]);
+  }, [isRental, selectedSourceBranch, product]);
 
   const { availableSourceBranches, unavailableSourceBranches } = useMemo(() => {
     const availList = [];
@@ -268,7 +273,7 @@ export function SmartStockRequestModal({
     return b ? Number(b.stock_level || 0) : Number(product?.stock_level ?? 0);
   }, [availability, targetBranchId, product]);
 
-  const hasSizesMode = availableSizesInSource.length > 0;
+  const hasSizesMode = !isRental && availableSizesInSource.length > 0;
 
   const selectedSizesArray = useMemo(() => {
     if (!hasSizesMode) return [];
@@ -319,7 +324,18 @@ export function SmartStockRequestModal({
 
     try {
       setSubmitting(true);
-      if (hasSizesMode && selectedSizesArray.length > 0) {
+      if (isRental) {
+        await api.post('/inventory/transfer', {
+          inventory_type: 'rental',
+          rental_inventory_id: product.id,
+          from_branch_id: Number(sourceBranchId),
+          to_branch_id: Number(targetBranchId),
+          quantity: totalRequestedQty,
+          priority,
+          notes: notes.trim() || undefined,
+          is_request: true,
+        });
+      } else if (hasSizesMode && selectedSizesArray.length > 0) {
         // Group selected sizes by exact inventory_id (supports both single-product & sibling variant records)
         const byInvId = new Map();
         for (const item of selectedSizesArray) {
@@ -379,18 +395,28 @@ export function SmartStockRequestModal({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="طلب بضاعة ذكي من الفروع 🚚"
-      subtitle={`طلب تحويل للصنف: ${product.name}`}
+      title={isRental ? 'طلب / تحويل قطعة تأجير بين الفروع 🚚' : 'طلب بضاعة ذكي من الفروع 🚚'}
+      subtitle={isRental ? `طلب تحويل قطعة التأجير: ${product.name}` : `طلب تحويل للصنف: ${product.name}`}
       maxWidth="max-w-3xl"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {/* Product & Target Branch Summary */}
         <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-sm font-black text-slate-900 flex items-center gap-2">
-              <Package className="w-4 h-4 text-indigo-600 shrink-0" />
+            <div className="text-sm font-black text-slate-900 flex items-center gap-2 flex-wrap">
+              <Package className={`w-4 h-4 shrink-0 ${isRental ? 'text-purple-600' : 'text-indigo-600'}`} />
               <span className="truncate">{product.name}</span>
-              {preselectedSize?.size_name && (
+              {isRental && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">
+                  تأجير
+                </span>
+              )}
+              {isRental && (product.color || product.size_cut) && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white text-slate-700 border border-slate-200">
+                  {[product.color, product.size_cut].filter(Boolean).join(' • ')}
+                </span>
+              )}
+              {!isRental && preselectedSize?.size_name && (
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-black bg-indigo-100 text-indigo-800 border border-indigo-200">
                   مقاس مطلوب: {preselectedSize.size_name}
                 </span>
@@ -449,7 +475,11 @@ export function SmartStockRequestModal({
         {loading ? (
           <div className="py-10 flex flex-col items-center justify-center text-slate-400 gap-2">
             <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
-            <span className="text-xs font-bold">جاري فحص أرصدة وألوان ومقاسات الفروع لحظياً...</span>
+            <span className="text-xs font-bold">
+              {isRental
+                ? 'جاري فحص أرصدة قطع التأجير في الفروع لحظياً...'
+                : 'جاري فحص أرصدة وألوان ومقاسات الفروع لحظياً...'}
+            </span>
           </div>
         ) : !anyOtherBranchHasStock ? (
           <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-center space-y-1.5">
@@ -467,7 +497,11 @@ export function SmartStockRequestModal({
             {/* 1. Source Branch Cards (only branches with stock are shown prominently) */}
             <div className="space-y-2">
               <label className="text-xs font-black text-slate-700 flex items-center justify-between">
-                <span>1. اضغط على الفرع المصدر المتاح ({availableSourceBranches.length}) لعرض ألوانه ومقاساته *</span>
+                <span>
+                  {isRental
+                    ? `1. اختر الفرع المصدر المتاح (${availableSourceBranches.length}) *`
+                    : `1. اضغط على الفرع المصدر المتاح (${availableSourceBranches.length}) لعرض ألوانه ومقاساته *`}
+                </span>
                 <span className="text-[10px] font-bold text-indigo-600">مرتّبة من الأعلى توفراً ✨</span>
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -500,11 +534,16 @@ export function SmartStockRequestModal({
                           <div className="text-[11px] font-bold text-slate-500 mt-1">
                             المتاح: <strong className="font-mono text-emerald-700">{b.stock_level}</strong> قطعة
                           </div>
+                          {isRental && (Number(b.rented_count || 0) > 0 || Number(b.reserved_count || 0) > 0 || Number(b.active_rentals || 0) > 0) && (
+                            <div className="text-[10px] font-bold text-amber-700 mt-0.5">
+                              مؤجر/محجوز: <span className="font-mono">{Number(b.rented_count ?? b.active_rentals ?? 0) + Number(b.reserved_count ?? 0)}</span>
+                            </div>
+                          )}
                         </div>
                         {isSelected && <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />}
                       </div>
 
-                      {branchColors.length > 0 && (
+                      {!isRental && branchColors.length > 0 && (
                         <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-200/70 w-full">
                           {branchColors.slice(0, 3).map((c) => (
                             <span
@@ -534,13 +573,21 @@ export function SmartStockRequestModal({
               )}
             </div>
 
-            {/* 2. Dedicated Selected Branch Details Panel (Colors + Sizes + Available Quantities) ABOVE Quantity & Priority */}
+            {/* 2. Dedicated Selected Branch Details Panel */}
             {selectedSourceBranch && (
               <div className="p-4 rounded-2xl bg-indigo-50/40 border-2 border-indigo-200 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-black text-indigo-950 flex items-center gap-1.5">
-                    <Palette className="w-4 h-4 text-indigo-600" />
-                    <span>2. الألوان والمقاسات المتوفرة في: {selectedSourceBranch.branch_name}</span>
+                    {isRental ? (
+                      <Package className="w-4 h-4 text-purple-600" />
+                    ) : (
+                      <Palette className="w-4 h-4 text-indigo-600" />
+                    )}
+                    <span>
+                      {isRental
+                        ? `2. تحديد الكمية المطلوبة من: ${selectedSourceBranch.branch_name}`
+                        : `2. الألوان والمقاسات المتوفرة في: ${selectedSourceBranch.branch_name}`}
+                    </span>
                   </div>
                   <div className="text-[11px] font-black text-indigo-700">
                     الكمية المحددة للطلب: <span className="font-mono text-sm">{totalRequestedQty}</span> قطعة
@@ -548,7 +595,7 @@ export function SmartStockRequestModal({
                 </div>
 
                 {/* Color Tabs inside Selected Branch */}
-                {colorsInSelectedBranch.length > 0 && (
+                {!isRental && colorsInSelectedBranch.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-bold text-slate-600">الألوان المتاحة في هذا الفرع:</div>
                     <div className="flex flex-wrap gap-1.5">
@@ -582,7 +629,7 @@ export function SmartStockRequestModal({
                 )}
 
                 {/* Sizes & Quantities Grid for Selected Branch / Color */}
-                {filteredSizesInSource.length > 0 ? (
+                {!isRental && filteredSizesInSource.length > 0 ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto p-1 bg-white/80 rounded-xl border border-indigo-100">
                     {filteredSizesInSource.map((sz) => {
                       const key = makeVariantKey(sz, product?.id);

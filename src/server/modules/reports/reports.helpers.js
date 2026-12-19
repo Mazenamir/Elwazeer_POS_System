@@ -145,7 +145,7 @@ function normalizedPaymentMethodSql(column = 'payment_method') {
     WHEN ${normCol} IN ('bank_transfer', 'bank', 'transfer', 'انستاباي', 'instapay', 'تحويل بنكي', 'تحويل', 'انستاباي / تحويل بنكي', 'تحويل بنكي / انستاباي', 'انستاباي / بنكي') THEN 'bank_transfer'
     WHEN ${normCol} IN ('split', 'مجزأ', 'mixed', 'دفع مجزأ') THEN 'split'
     WHEN ${normCol} IN ('debt', 'credit_customer', 'آجل', 'آجل / مديونية') THEN 'debt'
-    WHEN ${normCol} IN ('customer_credit', 'wallet_credit', 'customer_wallet', 'محفظة العميل', 'رصيد العميل') THEN 'customer_credit'
+    WHEN ${normCol} IN ('customer_credit', 'store_credit', 'wallet_credit', 'customer_wallet', 'رصيد_عميل', 'رصيد عميل', 'محفظة العميل', 'رصيد العميل', 'إضافة لرصيد محفظة العميل') THEN 'customer_credit'
     ELSE 'cash'
   END`;
 }
@@ -598,6 +598,29 @@ function classifyElectronicLabel(method) {
     return 'إلكتروني';
   }
 
+function isReturnOrRefundInvoice(inv) {
+  if (!inv) return false;
+  const tt = String(inv.transaction_type || '').toLowerCase().trim();
+  return tt === 'return' || tt === 'rental_refund' || tt === 'cancellation_refund';
+}
+
+function getReturnRefundMethodLabelAr(inv) {
+  const m = String(inv?.raw_payment_method || inv?.payment_method || 'cash').toLowerCase().trim();
+  if (['bank_transfer', 'bank', 'transfer', 'instapay', 'انستاباي', 'تحويل بنكي', 'انستاباي / تحويل بنكي', 'تحويل بنكي / انستاباي', 'انستاباي / بنكي'].includes(m)) {
+    return 'انستاباي';
+  }
+  if (['visa', 'card', 'credit', 'فيزا', 'بطاقة', 'بطاقة (فيزا)', 'فيزا / بطاقة', 'فيزا / بطاقات'].includes(m)) {
+    return 'فيزا';
+  }
+  if (['wallet', 'mobile_wallet', 'smart_wallet', 'vodafone', 'vodafone_cash', 'vodafone cash', 'vodafonecash', 'فودافون', 'فودافون كاش', 'محفظة', 'محفظه', 'محافظ', 'محافظ إلكترونية', 'محفظة إلكترونية', 'فودافون كاش / محفظة'].includes(m)) {
+    return 'فودافون كاش';
+  }
+  if (['customer_credit', 'store_credit', 'wallet_credit', 'customer_wallet', 'رصيد_عميل', 'رصيد عميل', 'محفظة العميل', 'رصيد العميل'].includes(m)) {
+    return 'رصيد عميل';
+  }
+  return 'كاش';
+}
+
 function extractDailyTrackItems(d) {
   const deductionItems = [];
   (d?.expenses || []).forEach((exp) => {
@@ -622,8 +645,28 @@ function extractDailyTrackItems(d) {
     });
   });
 
+  // Returns & rental cancellation refunds appear positive in "مصروفات أخرى" (K-L).
+  // For non-cash refunds (visa/instapay/wallet), electronicPayments keeps the negative refund
+  // so L76 (+refund) and O76 (-refund) cancel out inside K77, keeping cash drawer D77 exact.
+  (d?.sales_invoices || []).forEach((inv) => {
+    if (!isReturnOrRefundInvoice(inv)) return;
+    const rawAmt = Number(inv.paid_amount ?? inv.total_amount ?? 0);
+    const absAmt = Math.abs(rawAmt);
+    if (!(absAmt > 0)) return;
+    const methodLabel = getReturnRefundMethodLabelAr(inv);
+    if (methodLabel === 'رصيد عميل') return;
+    const baseDesc = inv.description || inv.invoice_number || 'مرتجع';
+    deductionItems.push({
+      description: baseDesc.includes(methodLabel) ? baseDesc : `${baseDesc} (${methodLabel})`,
+      amount: Math.round(absAmt * 100) / 100,
+      is_return_refund: true,
+      payment_method: methodLabel,
+    });
+  });
+
   const electronicPayments = [];
   (d?.sales_invoices || []).forEach((inv) => {
+    if (isReturnOrRefundInvoice(inv) && getReturnRefundMethodLabelAr(inv) === 'رصيد عميل') return;
     const ref = inv.invoice_number || inv.id;
     const notes = inv.seller_name || '';
     if (inv.payment_splits && Array.isArray(inv.payment_splits) && inv.payment_splits.length > 0) {
@@ -732,17 +775,24 @@ function buildDaily20ColumnRows(d, options = {}) {
       }
     }
 
+    const isRetRow = isReturnOrRefundInvoice(inv);
+    const dispTotal = inv ? (isRetRow ? Math.abs(Number(inv.total_amount || 0)) : Number(inv.total_amount || 0)) : null;
+    const dispPaid = inv ? (isRetRow ? Math.abs(Number(inv.paid_amount || 0)) : Number(inv.paid_amount || 0)) : null;
+    const dispRem = inv
+      ? ((isRetRow || ['order_payment', 'rental_payment'].includes(inv.transaction_type))
+          ? 0
+          : Math.max(0, Number(inv.total_amount || 0) - Number(inv.paid_amount || 0)))
+      : null;
+
     const rowObj = {
+      is_return_row: isRetRow,
+      is_return_expense: Boolean(ded?.is_return_refund),
       col_a_date: inv?.invoice_date || options.date || (inv ? d?.date : '') || '',
       col_b_invoice_number: inv ? (inv.invoice_number || '') : '',
       col_c_description: inv ? (inv.description || '') : '',
-      col_d_total: inv ? Number(inv.total_amount || 0) : null,
-      col_e_paid: inv ? Number(inv.paid_amount || 0) : null,
-      col_f_remaining: inv
-        ? (['order_payment', 'rental_payment'].includes(inv.transaction_type)
-            ? 0
-            : Math.max(0, Number(inv.total_amount || 0) - Number(inv.paid_amount || 0)))
-        : null,
+      col_d_total: dispTotal,
+      col_e_paid: dispPaid,
+      col_f_remaining: dispRem,
       col_g_seller: inv ? (inv.seller_name || '') : '',
       col_h_delivery_date: inv ? (inv.delivery_date || inv.invoice_date || '') : '',
       col_i_advance_emp: staff ? staff.employee_name : '',
@@ -761,14 +811,10 @@ function buildDaily20ColumnRows(d, options = {}) {
       // Legacy field aliases
       a_customer_name: inv ? (inv.description || inv.invoice_number || '') : '',
       b_seller_name: inv ? (inv.seller_name || '') : '',
-      c_deposit: inv ? Number(inv.paid_amount || 0) : null,
-      d_total_order: inv ? Number(inv.total_amount || 0) : null,
-      e_paid_cash: inv ? Number(inv.paid_amount || 0) : null,
-      f_remaining: inv
-        ? (['order_payment', 'rental_payment'].includes(inv.transaction_type)
-            ? 0
-            : Math.max(0, Number(inv.total_amount || 0) - Number(inv.paid_amount || 0)))
-        : null,
+      c_deposit: dispPaid,
+      d_total_order: dispTotal,
+      e_paid_cash: dispPaid,
+      f_remaining: dispRem,
       g_seller_tracker: inv ? (inv.seller_name || '') : '',
       h_advance_collector: staff ? staff.employee_name : '',
       i_advance_emp_name: staff ? staff.employee_name : '',
@@ -787,22 +833,19 @@ function buildDaily20ColumnRows(d, options = {}) {
     rows.push(rowObj);
   }
 
-  const totalD76 = d?.summary?.total_sales || 0;
-  const totalE76 = d?.summary?.total_paid || 0;
-  const totalJ76 = d?.summary?.total_advances || 0;
-  const cashExpensesFallback = d?.expenses
-    ? (d.expenses || []).reduce((sum, exp) => {
-        const pm = String(exp.payment_method || 'cash').toLowerCase().trim();
-        return ['cash', 'نقدي', 'كاش', 'نقدي (كاش)', 'كاش (بالدرج)'].includes(pm) ? sum + Number(exp.amount || 0) : sum;
-      }, 0)
-    : Number(d?.summary?.total_expenses || 0);
-  const cashExpensesTotal = d?.summary?.cash_expenses !== undefined && d?.summary?.cash_expenses !== null
-    ? Number(d.summary.cash_expenses || 0)
-    : cashExpensesFallback;
-  const totalL76 = cashExpensesTotal + (d?.summary?.total_supplier_cash_payments || 0) + (d?.summary?.total_salary_cash_payments || 0);
-  const totalO76 = Number(d?.summary?.electronic_collections || 0);
-  const totalK77 = totalJ76 + totalL76 + totalO76;
-  const totalD77 = totalE76 - totalK77;
+  const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const nonReturnInvoices = (d?.sales_invoices || []).filter((inv) => !isReturnOrRefundInvoice(inv));
+  const totalD76 = Array.isArray(d?.sales_invoices)
+    ? round2(nonReturnInvoices.reduce((s, inv) => s + Number(inv.total_amount || 0), 0))
+    : Number(d?.summary?.total_sales || 0);
+  const totalE76 = Array.isArray(d?.sales_invoices)
+    ? round2(nonReturnInvoices.reduce((s, inv) => s + Number(inv.paid_amount || 0), 0))
+    : Number(d?.summary?.total_paid || 0);
+  const totalJ76 = Number(d?.summary?.total_advances || 0);
+  const totalL76 = round2(deductionItems.reduce((s, item) => s + Number(item.amount || 0), 0));
+  const totalO76 = round2(electronicPayments.reduce((s, item) => s + Number(item.amount || 0), 0));
+  const totalK77 = round2(totalJ76 + totalL76 + totalO76);
+  const totalD77 = round2(totalE76 - totalK77);
 
   return {
     rows,
@@ -849,6 +892,8 @@ module.exports = {
   generateReportBrandingMetadata: getBranchBranding,
   formatPaymentMethodLabel,
   classifyElectronicLabel,
+  isReturnOrRefundInvoice,
+  getReturnRefundMethodLabelAr,
   extractDailyTrackItems,
   buildDaily20ColumnRows,
 };

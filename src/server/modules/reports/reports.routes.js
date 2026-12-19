@@ -34,10 +34,10 @@ const masterSheetRoutes = [
 router.get(masterSheetRoutes, requirePermission('reports.master_sheet.view'), reportsController.getMonthlyMasterReport);
 
 router.get(['/reports/extended-daily', '/extended-daily'], requirePermission('reports.daily.view', 'reports.sales.view', 'cash_drawer.settlement.view'), reportsController.getExtendedDailyReport);
-router.get(['/reports/ohda', '/ohda'], requirePermission('reports.sales.view', 'reports.monthly.view', 'expenses.list.view', 'employees.payroll.view'), reportsController.getMonthlyOhdaReport);
+router.get(['/reports/ohda', '/ohda'], requirePermission('reports.ohda.view', 'reports.sales.view', 'reports.monthly.view', 'expenses.list.view', 'employees.payroll.view'), reportsController.getMonthlyOhdaReport);
 router.get(['/reports/salary-sheet', '/salary-sheet'], requirePermission('employees.payroll.view', 'reports.sales.view'), reportsController.getMonthlySalarySheet);
-router.get(['/reports/kpi', '/kpi'], requirePermission('reports.sales.view', 'reports.monthly.view'), reportsController.getSalesKpiReport);
-router.get(['/reports/suppliers-ledger', '/suppliers-ledger'], requirePermission('suppliers.list.view', 'reports.sales.view'), reportsController.getSuppliersLedger);
+router.get(['/reports/kpi', '/kpi'], requirePermission('reports.kpi.view', 'reports.sales.view', 'reports.monthly.view'), reportsController.getSalesKpiReport);
+router.get(['/reports/suppliers-ledger', '/suppliers-ledger'], requirePermission('reports.suppliers_ledger.view', 'suppliers.list.view', 'reports.sales.view'), reportsController.getSuppliersLedger);
 router.post(['/reports/attendance-quick-log', '/attendance-quick-log'], requirePermission('employees.attendance.edit', 'employees.attendance.view'), reportsController.updateDailyAttendanceQuick);
 
 // Exports (.xlsx and printable HTML)

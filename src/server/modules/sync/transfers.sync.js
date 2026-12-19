@@ -15,7 +15,10 @@ async function exportTransfersDelta(since = null) {
     // 30s safety window for clock skew / uncommitted inflight transactions
     const safeSince = new Date(Date.parse(since) - 30000).toISOString();
     transfersRes = await db.query(
-      `SELECT id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
+      `SELECT id, inventory_id,
+              COALESCE(inventory_type, CASE WHEN rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) AS inventory_type,
+              rental_inventory_id,
+              from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
               sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
               notes, COALESCE(priority, 'normal') AS priority, offline_uuid
        FROM stock_transfers
@@ -26,7 +29,10 @@ async function exportTransfersDelta(since = null) {
     );
   } else {
     transfersRes = await db.query(
-      `SELECT id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
+      `SELECT id, inventory_id,
+              COALESCE(inventory_type, CASE WHEN rental_inventory_id IS NOT NULL THEN 'rental' ELSE 'sales' END) AS inventory_type,
+              rental_inventory_id,
+              from_branch_id, to_branch_id, quantity, transfer_date, status, updated_at,
               sizes_data, created_by, sender_id, received_by, sender_name, received_by_name, created_by_name,
               notes, COALESCE(priority, 'normal') AS priority, offline_uuid
        FROM stock_transfers
@@ -37,21 +43,33 @@ async function exportTransfersDelta(since = null) {
 
   const transfers = transfersRes.rows || [];
   const invIds = Array.from(new Set(transfers.map((t) => Number(t.inventory_id)).filter((id) => Number.isInteger(id) && id > 0)));
+  const rentalInvIds = Array.from(new Set(transfers.map((t) => Number(t.rental_inventory_id)).filter((id) => Number.isInteger(id) && id > 0)));
   let inventoryBranches = [];
   let inventorySizes = [];
+  let rentalInventoryBranches = [];
+  const queries = [];
   if (invIds.length > 0) {
-    const [ibRes, isRes] = await Promise.all([
+    queries.push(
       db.query(
         'SELECT inventory_id, branch_id, stock_level FROM inventory_branches WHERE inventory_id = ANY($1::int[])',
         [invIds]
-      ),
+      ).then((r) => { inventoryBranches = r.rows || []; }),
       db.query(
         'SELECT id, inventory_id, size_id, size_name, color_name, barcode, stock_level, branch_id FROM inventory_sizes WHERE inventory_id = ANY($1::int[])',
         [invIds]
-      ),
-    ]);
-    inventoryBranches = ibRes.rows || [];
-    inventorySizes = isRes.rows || [];
+      ).then((r) => { inventorySizes = r.rows || []; })
+    );
+  }
+  if (rentalInvIds.length > 0) {
+    queries.push(
+      db.query(
+        'SELECT rental_inventory_id, branch_id, stock_level FROM rental_inventory_branches WHERE rental_inventory_id = ANY($1::int[])',
+        [rentalInvIds]
+      ).then((r) => { rentalInventoryBranches = r.rows || []; })
+    );
+  }
+  if (queries.length > 0) {
+    await Promise.all(queries);
   }
 
   return {
@@ -59,6 +77,7 @@ async function exportTransfersDelta(since = null) {
     stock_transfers: transfers,
     inventory_branches: inventoryBranches,
     inventory_sizes: inventorySizes,
+    rental_inventory_branches: rentalInventoryBranches,
   };
 }
 
@@ -69,8 +88,9 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
   const transfers = Array.isArray(delta.stock_transfers) ? delta.stock_transfers : [];
   const invBranches = Array.isArray(delta.inventory_branches) ? delta.inventory_branches : [];
   const invSizes = Array.isArray(delta.inventory_sizes) ? delta.inventory_sizes : [];
+  const rentalInvBranches = Array.isArray(delta.rental_inventory_branches) ? delta.rental_inventory_branches : [];
 
-  if (transfers.length === 0 && invBranches.length === 0 && invSizes.length === 0) {
+  if (transfers.length === 0 && invBranches.length === 0 && invSizes.length === 0 && rentalInvBranches.length === 0) {
     return { ok: true, updated: 0 };
   }
 
@@ -88,6 +108,8 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
   const applyDelta = (sqlite) => {
     const pendingTransferIds = new Set();
     const pendingTransferUuids = new Set();
+    const pendingInvIds = new Set();
+    const pendingRentalInvIds = new Set();
     try {
       const pendingRows = sqlite.prepare(
         "SELECT entity_id, payload FROM sync_queue WHERE entity_type = 'stock_transfer' AND status IN ('pending', 'processing', 'retry', 'failed')"
@@ -98,6 +120,11 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
           const p = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
           if (p?.id) pendingTransferIds.add(Number(p.id));
           if (p?.offline_uuid) pendingTransferUuids.add(String(p.offline_uuid));
+          if (p?.inventory_type === 'rental' && p?.rental_inventory_id) {
+            pendingRentalInvIds.add(Number(p.rental_inventory_id));
+          } else if (p?.inventory_id) {
+            pendingInvIds.add(Number(p.inventory_id));
+          }
         } catch {}
       }
     } catch {}
@@ -105,13 +132,15 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
     const cleanUuidStmt = sqlite.prepare('DELETE FROM stock_transfers WHERE offline_uuid = ? AND id != ?');
     const trStmt = sqlite.prepare(`
       INSERT INTO stock_transfers (
-        id, inventory_id, from_branch_id, to_branch_id, quantity, transfer_date,
+        id, inventory_id, inventory_type, rental_inventory_id, from_branch_id, to_branch_id, quantity, transfer_date,
         status, updated_at, sizes_data, created_by, sender_id, received_by,
         sender_name, received_by_name, created_by_name, notes, priority, offline_uuid
       )
-      VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         inventory_id = excluded.inventory_id,
+        inventory_type = excluded.inventory_type,
+        rental_inventory_id = excluded.rental_inventory_id,
         from_branch_id = excluded.from_branch_id,
         to_branch_id = excluded.to_branch_id,
         quantity = excluded.quantity,
@@ -135,9 +164,12 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
         continue;
       }
       if (tr.offline_uuid) cleanUuidStmt.run(tr.offline_uuid, tr.id);
+      const trType = tr.inventory_type === 'rental' || (tr.rental_inventory_id && !tr.inventory_id) ? 'rental' : 'sales';
       trStmt.run(
         tr.id,
         tr.inventory_id || null,
+        trType,
+        tr.rental_inventory_id || null,
         tr.from_branch_id || null,
         tr.to_branch_id || null,
         Number(tr.quantity || 0),
@@ -164,14 +196,24 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
     `);
     const affectedInvIds = new Set();
     for (const ib of invBranches) {
+      if (pendingInvIds.has(Number(ib.inventory_id))) continue;
       ibStmt.run(ib.inventory_id, ib.branch_id, Number(ib.stock_level || 0));
       if (ib.inventory_id) affectedInvIds.add(Number(ib.inventory_id));
     }
 
+    const delConflictingSizeStmt = sqlite.prepare(`
+      DELETE FROM inventory_sizes
+      WHERE id != ?
+        AND inventory_id = ?
+        AND LOWER(TRIM(COALESCE(size_name, ''))) = LOWER(TRIM(COALESCE(?, '')))
+        AND LOWER(TRIM(COALESCE(color_name, ''))) = LOWER(TRIM(COALESCE(?, '')))
+        AND COALESCE(branch_id, 1) = COALESCE(?, 1)
+    `);
     const isStmt = sqlite.prepare(`
       INSERT INTO inventory_sizes (id, inventory_id, size_id, size_name, color_name, barcode, stock_level, branch_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        inventory_id = excluded.inventory_id,
         size_id = excluded.size_id,
         size_name = excluded.size_name,
         color_name = excluded.color_name,
@@ -180,16 +222,31 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
         branch_id = excluded.branch_id
     `);
     for (const sz of invSizes) {
-      isStmt.run(
-        sz.id,
-        sz.inventory_id,
-        sz.size_id || null,
-        sz.size_name || '',
-        sz.color_name || '',
-        sz.barcode || null,
-        Number(sz.stock_level || 0),
-        sz.branch_id || 1
-      );
+      if (pendingInvIds.has(Number(sz.inventory_id))) continue;
+      const sName = String(sz.size_name ?? '');
+      const cName = String(sz.color_name ?? '');
+      const bId = sz.branch_id || 1;
+      delConflictingSizeStmt.run(sz.id, sz.inventory_id, sName, cName, bId);
+      try {
+        isStmt.run(
+          sz.id,
+          sz.inventory_id,
+          sz.size_id || null,
+          sName,
+          cName,
+          sz.barcode || null,
+          Number(sz.stock_level || 0),
+          bId
+        );
+      } catch (szErr) {
+        if (String(szErr.message).includes('UNIQUE')) {
+          const conflicting = sqlite.prepare(
+            'SELECT id, inventory_id, size_name, color_name, branch_id FROM inventory_sizes WHERE id = ? OR (inventory_id = ? AND COALESCE(branch_id,1) = ?)'
+          ).all(sz.id, sz.inventory_id, bId);
+          console.error('[transfers.sync] size unique conflict:', { incoming: sz, conflicting });
+        }
+        throw szErr;
+      }
       if (sz.inventory_id) affectedInvIds.add(Number(sz.inventory_id));
     }
 
@@ -200,7 +257,28 @@ async function importTransfersDeltaIntoBranch(delta, targetSqlite = null) {
       updInvStmt.run(invId, invId);
     }
 
-    if (transfers.length > 0 || affectedInvIds.size > 0) {
+    const ribStmt = sqlite.prepare(`
+      INSERT INTO rental_inventory_branches (rental_inventory_id, branch_id, stock_level)
+      VALUES (?, ?, ?)
+      ON CONFLICT(rental_inventory_id, branch_id) DO UPDATE SET stock_level = excluded.stock_level
+    `);
+    const affectedRentalInvIds = new Set();
+    for (const rib of rentalInvBranches) {
+      if (!rib.rental_inventory_id || !rib.branch_id) continue;
+      if (pendingRentalInvIds.has(Number(rib.rental_inventory_id))) continue;
+      ribStmt.run(rib.rental_inventory_id, rib.branch_id, Number(rib.stock_level || 0));
+      affectedRentalInvIds.add(Number(rib.rental_inventory_id));
+    }
+    if (affectedRentalInvIds.size > 0) {
+      const updRentalInvStmt = sqlite.prepare(
+        'UPDATE rental_inventory SET stock_level = COALESCE((SELECT SUM(stock_level) FROM rental_inventory_branches WHERE rental_inventory_id = ?), 0) WHERE id = ?'
+      );
+      for (const rId of affectedRentalInvIds) {
+        try { updRentalInvStmt.run(rId, rId); } catch {}
+      }
+    }
+
+    if (transfers.length > 0 || affectedInvIds.size > 0 || affectedRentalInvIds.size > 0) {
       state.lastCatalogImportedAt = new Date().toISOString();
     }
     return { ok: true, updated: transfers.length };
@@ -243,7 +321,9 @@ async function pullTransfersDeltaFromCentral() {
     if (delta?.server_time) {
       state.lastTransfersDeltaAt = delta.server_time;
     }
-    if (!Array.isArray(delta?.stock_transfers) || delta.stock_transfers.length === 0) {
+    const hasTransfers = Array.isArray(delta?.stock_transfers) && delta.stock_transfers.length > 0;
+    const hasRentalBranches = Array.isArray(delta?.rental_inventory_branches) && delta.rental_inventory_branches.length > 0;
+    if (!hasTransfers && !hasRentalBranches) {
       return { ok: true, updated: 0 };
     }
     return await importTransfersDeltaIntoBranch(delta);

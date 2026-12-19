@@ -16,7 +16,7 @@ async function exportCatalogForBranch(branchId = null) {
   );
 
   const employeesPromise = db.query(
-    `SELECT id, name, position, branch_id, branch_scope, branch_ids, basic_salary, COALESCE(commission_rate, 0) AS commission_rate, phone,
+    `SELECT id, name, position, branch_id, branch_scope, branch_ids, basic_salary, COALESCE(commission_rate, 0) AS commission_rate, monthly_target, phone,
             TO_CHAR(join_date, 'YYYY-MM-DD') AS join_date,
             TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
             status, shift_start, shift_end, offline_uuid

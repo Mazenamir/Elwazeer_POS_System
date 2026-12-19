@@ -19,9 +19,9 @@ router.post('/supply-records', requirePermission('suppliers.purchases.create', '
 router.post('/inventory/bulk-restock', requirePermission('suppliers.purchases.create', 'suppliers.create'), controller.bulkRestock);
 
 // Transactions, Returns & Statements
-router.post('/suppliers/transactions', requirePermission('suppliers.purchases.create', 'suppliers.edit'), controller.createTransaction);
-router.post('/suppliers/returns', requirePermission('suppliers.purchases.create', 'suppliers.edit'), controller.processReturn);
-router.get('/suppliers/:id/statement', requirePermission('suppliers.list.view'), controller.getStatement);
+router.post('/suppliers/transactions', requirePermission('suppliers.payments.create', 'suppliers.purchases.create'), controller.createTransaction);
+router.post('/suppliers/returns', requirePermission('suppliers.returns.create', 'suppliers.purchases.create'), controller.processReturn);
+router.get('/suppliers/:id/statement', requirePermission('suppliers.statement.view', 'suppliers.list.view'), controller.getStatement);
 router.get('/suppliers/ledger', requirePermission('suppliers.list.view'), controller.getSuppliersLedger);
 
 module.exports = router;

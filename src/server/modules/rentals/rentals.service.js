@@ -28,6 +28,31 @@ async function markRentalsPendingSyncIfBranch(tx, rentalIds) {
   } catch {}
 }
 
+function touchSyncActivity() {
+  if (config.IS_BRANCH_MODE || db.sqlite) return;
+  try {
+    const { touchServerMutation } = require('../sync/sync.state');
+    if (typeof touchServerMutation === 'function') {
+      touchServerMutation();
+    }
+  } catch {}
+}
+
+let _pgHasRemainingAmountCol = null;
+async function hasRentalsRemainingAmountCol(tx) {
+  if (tx?.sqlite || db.sqlite) return true;
+  if (_pgHasRemainingAmountCol !== null) return _pgHasRemainingAmountCol;
+  try {
+    const r = await tx.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'rentals' AND column_name = 'remaining_amount' LIMIT 1"
+    );
+    _pgHasRemainingAmountCol = r.rows.length > 0;
+  } catch {
+    _pgHasRemainingAmountCol = false;
+  }
+  return _pgHasRemainingAmountCol;
+}
+
 function resolveTargetRentalBranch(body, branchStocks, user) {
   const firstStockBranch = Array.isArray(branchStocks) && branchStocks[0]?.branch_id;
   const requestedBranchId = Number(body?.branch_id || firstStockBranch || user?.branch_id || config.BRANCH_ID || 1) || 1;
@@ -365,6 +390,7 @@ async function createRentalInventory(body, user) {
     };
   });
 
+  touchSyncActivity();
   if (user) {
     await logActivity(
       user.id,
@@ -493,6 +519,7 @@ async function updateRentalInventory(id, body, user) {
     return rows[0];
   });
 
+  touchSyncActivity();
   if (user) {
     await logActivity(user.id, user.username, 'تعديل منتج تأجير', `تم تعديل "${name}"`, 'RentalInventory');
   }
@@ -519,6 +546,7 @@ async function deleteRentalInventory(id, user) {
     }
   } else {
     await db.query('UPDATE rental_inventory SET is_deleted = TRUE WHERE id = $1', [id]);
+    touchSyncActivity();
   }
   if (user) {
     await logActivity(user.id, user.username, 'حذف منتج تأجير', `تم حذف المنتج #${id}`, 'RentalInventory');
@@ -893,6 +921,7 @@ async function transferFromSales(body, user) {
     }
   });
 
+  touchSyncActivity();
   const totalTransferred = createdItems.reduce((sum, it) => sum + Number(it.transferred_qty || 0), 0);
 
   return {
@@ -1022,9 +1051,11 @@ async function listRentals(query = {}, user = null, req = null) {
              r.prepared_at,
              r.prep_notes,
              so.branch_invoice_number as sale_branch_invoice_number,
+             so.total_amount as sale_total_amount,
              so.order_date as sale_order_date,
              so.payment_method as sale_payment_method,
              so.paid_amount as sale_paid_amount,
+             GREATEST(COALESCE(so.total_amount, 0) - COALESCE(so.paid_amount, 0), 0) as sale_remaining_amount,
              so.change_amount as sale_change_amount
       FROM rentals r
       LEFT JOIN customers c ON r.customer_id = c.id
@@ -1188,9 +1219,11 @@ async function listRentals(query = {}, user = null, req = null) {
       MIN(seller_name) as seller_name,
       MIN(sale_order_id) as sale_order_id,
       MIN(sale_branch_invoice_number) as sale_branch_invoice_number,
+      MIN(sale_total_amount) as sale_total_amount,
       MIN(sale_order_date) as sale_order_date,
       MIN(sale_payment_method) as sale_payment_method,
       MIN(sale_paid_amount) as sale_paid_amount,
+      MIN(sale_remaining_amount) as sale_remaining_amount,
       MIN(sale_change_amount) as sale_change_amount,
       MAX(rental_days) as rental_days,
       MAX(delay_days) as delay_days,
@@ -1765,6 +1798,7 @@ async function createRental(body, user, req) {
     };
   });
 
+  touchSyncActivity();
   return rental;
 }
 
@@ -1831,6 +1865,7 @@ async function pickupRental(id, user) {
     }
   });
 
+  touchSyncActivity();
   return { success: true };
 }
 
@@ -1934,6 +1969,7 @@ async function cancelRental(id, bodyOrUser = {}, maybeUser = null, maybeReq = nu
     });
   });
 
+  touchSyncActivity();
   return { success: true };
 }
 
@@ -2131,12 +2167,14 @@ async function returnRental(id, bodyOrFine, user, req) {
 
     const explicitReturnDate = options.actual_return_date ? dateOnly(options.actual_return_date) : null;
 
+    const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
     await tx.query(
       `UPDATE rentals
        SET status = 'returned',
            actual_return_date = COALESCE($13::date, ${CAIRO_DATE_SQL}),
            fine_amount = CASE WHEN id = $2 THEN $1 ELSE 0 END,
            remaining = CASE WHEN id = $2 THEN $4 ELSE 0 END,
+           ${hasRemAmtCol ? 'remaining_amount = CASE WHEN id = $2 THEN $4 ELSE 0 END,' : ''}
            paid_amount = CASE WHEN id = $2 THEN $6 ELSE paid_amount END,
            cash_amount = CASE WHEN id = $2 THEN $7 ELSE cash_amount END,
            card_amount = CASE WHEN id = $2 THEN $8 ELSE card_amount END,
@@ -2259,6 +2297,7 @@ async function returnRental(id, bodyOrFine, user, req) {
     }
   });
 
+  touchSyncActivity();
   return { success: true, fine: calculatedFine, fine_amount: calculatedFine, remaining: remainingAfterReturn, paid_amount: newPaidAmount, payment_method: finalPaymentMethod, deposit_refund: depositRefund, deposit_refund_method: depositRefundMethod };
 }
 
@@ -2388,10 +2427,13 @@ async function settleRentalPayment(id, body, user, req) {
 
     const methodStr = payment_method || 'نقدي';
     const noteMsg = `[سداد دفعة من المتبقي: ${pay} ج.م (${methodStr})${notes ? ` - ${notes}` : ''}]`;
+    const updatedNotes = [r0.notes, noteMsg].filter((s) => s && String(s).trim()).join(' ').trim();
 
+    const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
     await tx.query(
       `UPDATE rentals
        SET remaining = CASE WHEN id = $1 THEN $2 ELSE 0 END,
+           ${hasRemAmtCol ? 'remaining_amount = CASE WHEN id = $1 THEN $2 ELSE 0 END,' : ''}
            paid_amount = CASE WHEN id = $1 THEN $4 ELSE paid_amount END,
            cash_amount = CASE WHEN id = $1 THEN $5 ELSE cash_amount END,
            card_amount = CASE WHEN id = $1 THEN $6 ELSE card_amount END,
@@ -2444,11 +2486,14 @@ async function settleRentalPayment(id, body, user, req) {
       rental_group_uuid: rentals[0].rental_group_uuid || null,
       rental_ids: rentals.map((r) => r.id),
       remaining: updatedRemaining,
+      remaining_amount: updatedRemaining,
       paid_amount: newPaidAmount,
       cash_amount: currentCash,
       card_amount: currentCard,
       wallet_amount: currentWallet,
       bank_transfer_amount: currentBank,
+      customer_credit_amount: currentCustomerCredit,
+      notes: updatedNotes,
       payment_method: finalPaymentMethod,
       payment_splits: finalSplitsJson,
       settled_payments: syncSettledPayments,
@@ -2472,6 +2517,7 @@ async function settleRentalPayment(id, body, user, req) {
     }
   });
 
+  touchSyncActivity();
   return { success: true, remaining: updatedRemaining, paid_amount: newPaidAmount, payment_method: finalPaymentMethod };
 }
 
@@ -2521,6 +2567,11 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
   let soldBranchInvoiceNumber = null;
   let deductedPaid = 0;
   let netAmountDue = price;
+  let paidNow = price;
+  let totalOrderPaid = price;
+  let remainingAfterSale = 0;
+  let soldBucketsPayload = null;
+  let remBucketsPayload = null;
   let isPartial = false;
   let paymentSplitsJson = null;
   let r_cash = 0;
@@ -2694,7 +2745,19 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
     deductedPaid = Math.min(price, alreadyPaid, Math.max(0, requestedDeduct));
     netAmountDue = Math.max(0, roundCurrency(price - deductedPaid));
 
-    // Calculate payment breakdown strictly for netAmountDue collected now
+    // Support partial payment / deferred pickup via optional paid_now (defaults to netAmountDue)
+    const hasExplicitPaidNow = body.paid_now !== undefined && body.paid_now !== null && body.paid_now !== '';
+    paidNow = hasExplicitPaidNow ? roundCurrency(Number(body.paid_now)) : netAmountDue;
+    if (!Number.isFinite(paidNow) || paidNow < 0 || paidNow > netAmountDue + 0.01) {
+      const err = new Error(`المبلغ المدفوع الآن (${paidNow}) يجب أن يكون بين 0 والصافي المطلوب (${netAmountDue})`);
+      err.statusCode = 400;
+      throw err;
+    }
+    paidNow = Math.min(netAmountDue, Math.max(0, paidNow));
+    totalOrderPaid = Math.min(price, roundCurrency(deductedPaid + paidNow));
+    remainingAfterSale = Math.max(0, roundCurrency(netAmountDue - paidNow));
+
+    // Calculate payment breakdown strictly for paidNow collected now (no double-counting prior deposit)
     const rawMethod = body.payment_method ?? body.paymentMethod;
     r_cash = 0;
     r_card = 0;
@@ -2703,7 +2766,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
     r_customer_credit = 0;
     paymentSplitsJson = null;
 
-    if (netAmountDue > 0) {
+    if (paidNow > 0) {
       if (rawMethod === 'split') {
         let splits = body.payment_splits;
         if (typeof splits === 'string') {
@@ -2724,8 +2787,8 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
           throw err;
         }
         const splitsSum = roundCurrency(cleanSplits.reduce((s, x) => s + x.amount, 0));
-        if (Math.abs(splitsSum - netAmountDue) > 0.05) {
-          const err = new Error(`مجموع مبالغ الدفع المجزأ (${splitsSum}) لا يساوي الصافي المطلوب (${netAmountDue})`);
+        if (Math.abs(splitsSum - paidNow) > 0.05) {
+          const err = new Error(`مجموع مبالغ الدفع المجزأ (${splitsSum}) لا يساوي المبلغ المدفوع الآن (${paidNow})`);
           err.statusCode = 400;
           throw err;
         }
@@ -2743,11 +2806,11 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
       } else {
         const normM = normalizePaymentMethod(rawMethod || primary.payment_method || 'cash');
         finalPaymentMethod = normM === 'split' ? 'cash' : normM;
-        if (finalPaymentMethod === 'card') r_card = netAmountDue;
-        else if (finalPaymentMethod === 'wallet') r_wallet = netAmountDue;
-        else if (finalPaymentMethod === 'bank_transfer') r_bank = netAmountDue;
-        else if (finalPaymentMethod === 'customer_credit') r_customer_credit = netAmountDue;
-        else r_cash = netAmountDue;
+        if (finalPaymentMethod === 'card') r_card = paidNow;
+        else if (finalPaymentMethod === 'wallet') r_wallet = paidNow;
+        else if (finalPaymentMethod === 'bank_transfer') r_bank = paidNow;
+        else if (finalPaymentMethod === 'customer_credit') r_customer_credit = paidNow;
+        else r_cash = paidNow;
       }
     } else {
       const normM = normalizePaymentMethod(rawMethod || primary.payment_method || 'cash');
@@ -2755,13 +2818,14 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
     }
 
     const orderOfflineUuid = newUuid(body.offline_uuid);
+    const branchInvNoStr = String(soldBranchInvoiceNumber);
     const orderResult = await tx.query(
       `INSERT INTO orders (
         customer_id, total_amount, order_date, branch_id, payment_method, seller_id,
         paid_amount, change_amount, order_source, branch_invoice_number, offline_uuid,
         cash_amount, card_amount, wallet_amount, bank_transfer_amount, customer_credit_amount, payment_splits
       )
-       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, 0, 'rental_sale', NULL, $7, $8, $9, $10, $11, $12, $13)
+       VALUES ($1, $2, ${CAIRO_NOW_SQL}, $3, $4, $5, $6, 0, 'rental_sale', $14, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id`,
       [
         primary.customer_id,
@@ -2769,14 +2833,15 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
         primary.branch_id,
         finalPaymentMethod,
         primary.seller_id || null,
+        totalOrderPaid,
         orderOfflineUuid,
-        netAmountDue,
         r_cash,
         r_card,
         r_wallet,
         r_bank,
         r_customer_credit,
         paymentSplitsJson,
+        branchInvNoStr,
       ]
     );
     createdOrderId = orderResult.rows[0].id;
@@ -2815,6 +2880,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
     let remainingRentalPaid = null;
     let remainingRentalBalance = null;
     const origGroupUuid = primary.rental_group_uuid || newUuid();
+    const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
 
     if (!isPartial) {
       await tx.query(
@@ -2823,6 +2889,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
              actual_return_date = ${CAIRO_DATE_SQL},
              total_price = CASE WHEN id = $2 THEN $1 ELSE 0 END,
              remaining = 0,
+             ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
              sale_order_id = $3
          WHERE id = ANY($4::int[])`,
         [price, primary.id, createdOrderId, rentals.map((r) => r.id)]
@@ -2870,6 +2937,8 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
       // Guarantee exact sum match for paid_amount
       soldBuckets.paid_amount = deductedPaid;
       remBuckets.paid_amount = Math.max(0, roundCurrency(alreadyPaid - deductedPaid));
+      soldBucketsPayload = soldBuckets;
+      remBucketsPayload = remBuckets;
 
       remainingRentalPaid = remBuckets.paid_amount;
       remainingRentalBalance = Math.max(0, roundCurrency(remainingRentalTotal - remainingRentalPaid));
@@ -2884,6 +2953,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
                paid_amount = $3,
                deposit = $4,
                remaining = $5,
+               ${hasRemAmtCol ? 'remaining_amount = $5,' : ''}
                cash_amount = $6,
                card_amount = $7,
                wallet_amount = $8,
@@ -2915,6 +2985,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
                  paid_amount = 0,
                  deposit = 0,
                  remaining = 0,
+                 ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
                  cash_amount = 0,
                  card_amount = 0,
                  wallet_amount = 0,
@@ -2943,6 +3014,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
                paid_amount = $3,
                deposit = $4,
                remaining = 0,
+               ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
                cash_amount = $5,
                card_amount = $6,
                wallet_amount = $7,
@@ -2977,6 +3049,7 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
                  paid_amount = 0,
                  deposit = 0,
                  remaining = 0,
+                 ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
                  cash_amount = 0,
                  card_amount = 0,
                  wallet_amount = 0,
@@ -3018,11 +3091,18 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
       selected_offline_uuids: selectedRows.map((r) => r.offline_uuid).filter(Boolean),
       was_booked: wasBooked,
       sell_price: price,
+      branch_invoice_number: String(soldBranchInvoiceNumber),
+      deducted_paid: deductedPaid,
       deducted_paid_amount: deductedPaid,
       net_amount_due: netAmountDue,
+      paid_now: paidNow,
+      paid_amount: totalOrderPaid,
+      remaining_amount: remainingAfterSale,
       remaining_rental_total: remainingRentalTotal,
       remaining_rental_paid: remainingRentalPaid,
       remaining_rental_balance: remainingRentalBalance,
+      sold_rental_buckets: soldBucketsPayload,
+      remaining_rental_buckets: remBucketsPayload,
       remaining_custom_items: remainingCustomItems,
       selected_custom_items: selectedCustomItems,
       payment_method: finalPaymentMethod,
@@ -3038,16 +3118,22 @@ async function sellRental(id, sellPriceOrBody, paymentMethodOrUser, offlineUuidO
     });
   });
 
+  touchSyncActivity();
   return {
     success: true,
     orderId: createdOrderId,
     order_id: createdOrderId,
+    branch_invoice_number: String(soldBranchInvoiceNumber || id),
     invoice_number: `RENT#${soldBranchInvoiceNumber || id}`,
     branch_id: soldBranchId,
     seller_id: soldSellerId,
     sell_price: price,
+    deducted_paid: deductedPaid,
     deducted_paid_amount: deductedPaid,
     net_amount_due: netAmountDue,
+    paid_now: paidNow,
+    paid_amount: totalOrderPaid,
+    remaining_amount: remainingAfterSale,
     is_partial: isPartial,
     payment_method: finalPaymentMethod,
     payment_splits: paymentSplitsJson ? JSON.parse(paymentSplitsJson) : null,
@@ -3166,6 +3252,7 @@ async function updateRentalStatus(id, newStatus, options = {}, user = null, req 
     });
   });
 
+  touchSyncActivity();
   return { success: true, newStatus };
 }
 
@@ -3432,6 +3519,7 @@ async function setRentalPrepared(id, body = {}, user = null) {
     );
   }
 
+  touchSyncActivity();
   const fullRow = await db.query(`
     SELECT r.id, r.is_prepared, r.prepared_at, r.prepared_by, ep.name as prep_employee_name, r.prep_notes
     FROM rentals r
@@ -4051,6 +4139,7 @@ async function addRentalItems(id, body, user) {
       );
     }
 
+    touchSyncActivity();
     return {
       success: true,
       rental_id: id,
@@ -4064,7 +4153,7 @@ async function addRentalItems(id, body, user) {
 }
 
 async function updateRental(id, body = {}, user = null, req = null) {
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     const existingRows = await getRentalGroupRows(tx, id, { forUpdate: true });
     const primary = existingRows[0];
     const branchId = Number(primary.branch_id || 1);
@@ -4453,6 +4542,7 @@ async function updateRental(id, body = {}, user = null, req = null) {
     const customItemsJson = nextCustomItems.length > 0 ? JSON.stringify(nextCustomItems) : null;
 
     // Update primary row (index 0)
+    const hasRemAmtCol = await hasRentalsRemainingAmountCol(tx);
     await tx.query(
       `UPDATE rentals
        SET rental_inventory_id = $1,
@@ -4462,6 +4552,7 @@ async function updateRental(id, body = {}, user = null, req = null) {
            deposit = $5,
            paid_amount = $6,
            remaining = $7,
+           ${hasRemAmtCol ? 'remaining_amount = $7,' : ''}
            daily_fine = $8,
            seller_id = $9,
            notes = $10,
@@ -4522,6 +4613,7 @@ async function updateRental(id, body = {}, user = null, req = null) {
                deposit = 0,
                paid_amount = 0,
                remaining = 0,
+               ${hasRemAmtCol ? 'remaining_amount = 0,' : ''}
                daily_fine = $4,
                seller_id = $5,
                notes = $6,
@@ -4652,6 +4744,9 @@ async function updateRental(id, body = {}, user = null, req = null) {
       message: 'تم تعديل فاتورة الإيجار بنجاح ✨',
     };
   });
+
+  touchSyncActivity();
+  return result;
 }
 
 async function getNextRentalInvoiceNumber(branchId, user) {
@@ -4714,6 +4809,7 @@ async function resetRentalInvoiceCounter(body = {}, user = null, req = null) {
     );
   });
 
+  touchSyncActivity();
   return {
     success: true,
     reset_at: nowIso,
@@ -4725,6 +4821,130 @@ async function resetRentalInvoiceCounter(body = {}, user = null, req = null) {
   };
 }
 
+async function getRentalBranchAvailability(rentalInventoryId) {
+  const numericId = Number(rentalInventoryId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    const err = new Error('معرّف صنف التأجير غير صالح');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const prodRes = await db.query(
+    'SELECT id, name, category, barcode, price, color, size_cut, image_url FROM rental_inventory WHERE id = $1',
+    [numericId]
+  );
+  if (!prodRes.rows.length) {
+    const err = new Error('صنف التأجير غير موجود');
+    err.statusCode = 404;
+    throw err;
+  }
+  const product = prodRes.rows[0];
+
+  const [branchesRes, ribRes, activeRentalsRes] = await Promise.all([
+    db.query('SELECT id, name, type, is_main_warehouse FROM branches ORDER BY is_main_warehouse DESC, id ASC'),
+    db.query(
+      'SELECT branch_id, stock_level FROM rental_inventory_branches WHERE rental_inventory_id = $1',
+      [numericId]
+    ),
+    db.query(
+      `SELECT branch_id, status, COUNT(*)::int AS cnt
+       FROM rentals
+       WHERE rental_inventory_id = $1 AND status IN ('active', 'booked')
+       GROUP BY branch_id, status`,
+      [numericId]
+    ),
+  ]);
+
+  let pendingTransfers = [];
+  try {
+    const trRes = await db.query(
+      `SELECT st.id, st.rental_inventory_id, st.inventory_type, st.from_branch_id, st.to_branch_id,
+              st.quantity, st.status, COALESCE(st.priority, 'normal') AS priority,
+              st.notes, st.transfer_date,
+              b_from.name AS from_branch_name, b_to.name AS to_branch_name
+       FROM stock_transfers st
+       LEFT JOIN branches b_from ON st.from_branch_id = b_from.id
+       LEFT JOIN branches b_to ON st.to_branch_id = b_to.id
+       WHERE st.inventory_type = 'rental'
+         AND st.rental_inventory_id = $1
+         AND st.status IN ('requested', 'pending', 'shipped', 'in_transit')
+       ORDER BY st.transfer_date DESC`,
+      [numericId]
+    );
+    pendingTransfers = trRes.rows || [];
+  } catch {
+    pendingTransfers = [];
+  }
+
+  const stockMap = new Map();
+  for (const r of ribRes.rows || []) {
+    stockMap.set(Number(r.branch_id), Number(r.stock_level || 0));
+  }
+
+  const rentedMap = new Map();
+  const reservedMap = new Map();
+  for (const r of activeRentalsRes.rows || []) {
+    const bId = Number(r.branch_id);
+    if (r.status === 'active') rentedMap.set(bId, (rentedMap.get(bId) || 0) + Number(r.cnt || 0));
+    else if (r.status === 'booked') reservedMap.set(bId, (reservedMap.get(bId) || 0) + Number(r.cnt || 0));
+  }
+
+  const incomingMap = new Map();
+  const outgoingMap = new Map();
+  for (const t of pendingTransfers) {
+    const q = Number(t.quantity || 0);
+    if (t.to_branch_id) incomingMap.set(Number(t.to_branch_id), (incomingMap.get(Number(t.to_branch_id)) || 0) + q);
+    if (t.from_branch_id) outgoingMap.set(Number(t.from_branch_id), (outgoingMap.get(Number(t.from_branch_id)) || 0) + q);
+  }
+
+  const branches = (branchesRes.rows || []).map((b) => {
+    const bId = Number(b.id);
+    const stockLevel = stockMap.get(bId) || 0;
+    const rentedCount = rentedMap.get(bId) || 0;
+    const reservedCount = reservedMap.get(bId) || 0;
+    const pendingIncoming = incomingMap.get(bId) || 0;
+    const pendingOutgoing = outgoingMap.get(bId) || 0;
+    const sizeLabel = String(product.size_cut || 'موحد').trim();
+    const colorLabel = String(product.color || '').trim();
+    return {
+      branch_id: bId,
+      branch_name: b.name,
+      is_main_warehouse: Boolean(b.is_main_warehouse),
+      type: b.type || null,
+      stock_level: stockLevel,
+      rented_count: rentedCount,
+      reserved_count: reservedCount,
+      pending_incoming: pendingIncoming,
+      pending_outgoing: pendingOutgoing,
+      sizes: [
+        {
+          rental_inventory_id: numericId,
+          size_name: sizeLabel,
+          color_name: colorLabel,
+          stock_level: stockLevel,
+          barcode: product.barcode || null,
+        },
+      ],
+      available_colors: colorLabel
+        ? [{ color_name: colorLabel, stock_level: stockLevel }]
+        : (stockLevel > 0 ? [{ color_name: 'بدون لون', stock_level: stockLevel }] : []),
+    };
+  });
+
+  branches.sort((a, b) => {
+    if (b.stock_level !== a.stock_level) return b.stock_level - a.stock_level;
+    if (a.is_main_warehouse !== b.is_main_warehouse) return a.is_main_warehouse ? -1 : 1;
+    return a.branch_id - b.branch_id;
+  });
+
+  return {
+    product: { ...product, inventory_type: 'rental', rental_inventory_id: numericId },
+    branches,
+    pending_requests: pendingTransfers,
+    pending_transfers: pendingTransfers,
+  };
+}
+
 module.exports = {
   addRentalItems,
   updateRental,
@@ -4733,6 +4953,7 @@ module.exports = {
   listRentalInventory,
   createRentalInventory,
   checkAvailability,
+  getRentalBranchAvailability,
   updateRentalInventory,
   deleteRentalInventory,
   transferFromSales,

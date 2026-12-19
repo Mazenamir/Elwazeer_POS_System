@@ -11,7 +11,7 @@ const { normalizePaymentMethod } = require('../reports/reports.helpers');
 const { applyWalletMutationPg } = require('../customers/customers.service');
 const { adjustInventoryStock } = require('../inventory/inventory.helpers');
 const { resolveEffectiveBranchId, validateBranchAccess, hasBranchAccess } = require('../../middleware/branchScope.middleware');
-const { isBranchScopedUser } = require('../../../shared/constants/permissions');
+const { isBranchScopedUser, hasPermission, getUserPermissions } = require('../../../shared/constants/permissions');
 
 async function enrichOrdersWithVariantDetails(ordersList = []) {
   try {
@@ -141,6 +141,7 @@ async function listOrders(query = {}, user = null, req = null) {
            b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
            json_agg(json_build_object(
              'id', i.id,
+             'order_item_id', oi.id,
              'inventory_id', oi.inventory_id,
              'name', i.name,
               'category', i.category,
@@ -169,10 +170,10 @@ async function listOrders(query = {}, user = null, req = null) {
   `;
 
   const params = [];
-  const where = [`COALESCE(o.order_source, 'cashier') = 'cashier'`];
+  const where = [`COALESCE(o.order_source, 'cashier') IN ('cashier', 'pos', 'rental_sale')`];
 
   if (user && user.role !== 'admin') {
-    if (!isBranchScopedUser(user) || user.branch_scope === 'all' || user.role === 'accountant') {
+    if (!isBranchScopedUser(user) || user.branch_scope === 'all' || user.role === 'accountant' || hasPermission(user, 'pos.invoices.view_all_branches')) {
       if (query.branch_id && query.branch_id !== 'all') {
         params.push(query.branch_id);
         where.push(`o.branch_id = $${params.length}`);
@@ -318,6 +319,18 @@ async function createOrder(body, user, req) {
     const err = new Error('Order must include at least one item');
     err.statusCode = 400;
     throw err;
+  }
+
+  const hasItemDiscount = items.some((item) => Math.max(0, Number(item?.discount || 0)) > 0);
+  const hasInvoiceDiscount = Math.max(0, Number(invoice_discount || 0)) > 0;
+  if ((hasItemDiscount || hasInvoiceDiscount) && user && user.role !== 'admin') {
+    const userPerms = getUserPermissions(user);
+    const hasGranularPos = userPerms.some((p) => typeof p === 'string' && p.startsWith('pos.'));
+    if (hasGranularPos && !hasPermission(user, 'pos.sales.discount')) {
+      const err = new Error('لا تملك صلاحية تطبيق خصم على الفاتورة');
+      err.statusCode = 403;
+      throw err;
+    }
   }
 
   const normalizedCustomerName = typeof customer_name === 'string' ? customer_name.trim() : '';
@@ -1004,10 +1017,11 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
       [newPaidAmount, newCash, newCard, newWallet, newBank, newCustomerCredit, splitsJson, newPaymentMethod, resolvedId]
     );
 
+    const paymentOfflineUuid = newUuid();
     await tx.query(
-      `INSERT INTO order_payments (order_id, amount, payment_method, payment_date, branch_id, seller_id, notes)
-       VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6)`,
-      [resolvedId, safeAmount, normM, order.branch_id, user?.employee_id || null, `سداد دفعة متبقية للطلب #${resolvedId}`]
+      `INSERT INTO order_payments (order_id, amount, payment_method, payment_date, branch_id, seller_id, notes, offline_uuid)
+       VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7)`,
+      [resolvedId, safeAmount, normM, order.branch_id, user?.employee_id || null, `سداد دفعة متبقية للطلب #${resolvedId}`, paymentOfflineUuid]
     );
 
     if (normM === 'customer_credit' && order.customer_id) {
@@ -1047,10 +1061,12 @@ async function payRemaining(id, amount, paymentMethod, user, req) {
       card_amount: newCard,
       wallet_amount: newWallet,
       bank_transfer_amount: newBank,
+      customer_credit_amount: newCustomerCredit,
       payment_splits: splits,
       payment_method: newPaymentMethod,
       settled_payment_amount: safeAmount,
       settled_payment_method: normM,
+      payment_offline_uuid: paymentOfflineUuid,
       seller_id: user?.employee_id || null,
     });
 
@@ -1582,7 +1598,7 @@ async function searchOrders(queryStr, branchId, user) {
     const offParams = isDirectUuid ? [offlinePart] : [offlinePart + '%', trimmed + '%'];
     const offWhere = [
       isDirectUuid ? `o.offline_uuid::text = $1` : `(o.offline_uuid::text LIKE $1 OR o.offline_uuid::text LIKE $2)`,
-      `COALESCE(o.order_source, 'cashier') = 'cashier'`,
+      `COALESCE(o.order_source, 'cashier') IN ('cashier', 'pos', 'rental_sale')`,
     ];
 
     if (user && user.role !== 'admin') {
@@ -1612,6 +1628,7 @@ async function searchOrders(queryStr, branchId, user) {
               b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
               json_agg(json_build_object(
                 'id', i.id,
+                'order_item_id', oi.id,
                 'inventory_id', oi.inventory_id,
                 'name', i.name,
                 'category', i.category,
@@ -1643,11 +1660,11 @@ async function searchOrders(queryStr, branchId, user) {
     return enrichOrdersWithVariantDetails(parsedRows);
   }
 
-  const cleanQuery = typeof queryStr === 'string' ? queryStr.replace(/^cashier-/i, '').replace(/^#/i, '').trim() : String(queryStr || '');
+  const cleanQuery = typeof queryStr === 'string' ? queryStr.replace(/^cashier-/i, '').replace(/^rent#/i, '').replace(/^#/i, '').trim() : String(queryStr || '');
   const params = [cleanQuery, likePattern(cleanQuery), likePattern(cleanQuery)];
   const where = [
     `(o.id::text = $1 OR o.branch_invoice_number::text = $1 OR o.offline_uuid::text = $1 OR c.name ILIKE $2 OR c.phone LIKE $3)`,
-    `COALESCE(o.order_source, 'cashier') = 'cashier'`,
+    `COALESCE(o.order_source, 'cashier') IN ('cashier', 'pos', 'rental_sale')`,
   ];
 
   if (user && user.role !== 'admin') {
@@ -1677,6 +1694,7 @@ async function searchOrders(queryStr, branchId, user) {
             b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
             json_agg(json_build_object(
               'id', i.id,
+              'order_item_id', oi.id,
               'inventory_id', oi.inventory_id,
               'name', i.name,
               'category', i.category,
@@ -1776,7 +1794,7 @@ async function createReturn(body, user, req) {
 
     // 2. Fetch original order items to validate return quantities and prices
     const { rows: originalOrderItems } = await tx.query(
-      `SELECT oi.inventory_id, oi.quantity, oi.price_at_time, oi.discount, oi.discount_type, oi.size, oi.color,
+      `SELECT oi.id AS order_item_id, oi.inventory_id, oi.quantity, oi.price_at_time, oi.discount, oi.discount_type, oi.size, oi.color,
               i.barcode, i.name
        FROM order_items oi
        LEFT JOIN inventory i ON i.id = oi.inventory_id
@@ -1788,11 +1806,17 @@ async function createReturn(body, user, req) {
 
     const origVariantMap = new Map();
     const origByItemIdMap = new Map();
+    const origByOrderItemIdMap = new Map();
     let totalOriginalQty = 0;
     for (const oi of originalOrderItems) {
+      const orderItemId = oi.order_item_id != null ? Number(oi.order_item_id) : null;
       const invId = Number(oi.inventory_id);
       const q = Number(oi.quantity || 0);
       totalOriginalQty += q;
+
+      if (orderItemId !== null && Number.isFinite(orderItemId)) {
+        origByOrderItemIdMap.set(orderItemId, { ...oi, quantity: q });
+      }
 
       const vKey = makeReturnVariantKey(invId, oi.size, oi.color);
       if (origVariantMap.has(vKey)) {
@@ -1856,6 +1880,7 @@ async function createReturn(body, user, req) {
     let orderOriginalNetSubtotal = 0;
     const itemLineNets = new Map();
     const variantLineNets = new Map();
+    const orderItemLineNets = new Map();
     for (const oi of originalOrderItems) {
       const oPrice = roundCurrency(Number(oi.price_at_time || 0));
       const oQty = Math.max(1, Number(oi.quantity || 1));
@@ -1867,8 +1892,12 @@ async function createReturn(body, user, req) {
         lDisc = isP ? roundCurrency((oPrice * oQty) * (dVal / 100)) : Math.min(roundCurrency(oPrice * oQty), roundCurrency(dVal));
       }
       const lNet = Math.max(0, roundCurrency((oPrice * oQty) - lDisc));
+      const orderItemId = oi.order_item_id != null ? Number(oi.order_item_id) : null;
       const invId = Number(oi.inventory_id);
       const vk = makeReturnVariantKey(invId, oi.size, oi.color);
+      if (orderItemId !== null && Number.isFinite(orderItemId)) {
+        orderItemLineNets.set(orderItemId, lNet);
+      }
       itemLineNets.set(invId, roundCurrency((itemLineNets.get(invId) || 0) + lNet));
       variantLineNets.set(vk, roundCurrency((variantLineNets.get(vk) || 0) + lNet));
       orderOriginalNetSubtotal = roundCurrency(orderOriginalNetSubtotal + lNet);
@@ -1883,17 +1912,29 @@ async function createReturn(body, user, req) {
     }
     const invDiscRatio = orderOriginalNetSubtotal > 0 ? (invDiscAmount / orderOriginalNetSubtotal) : 0;
 
-    // Pre-sort items by id ascending to prevent deadlocks
-    const sortedReturnItems = [...items].sort((a, b) => Number(a.id ?? a.inventory_id) - Number(b.id ?? b.inventory_id));
+    // Pre-sort items by resolved inventory_id ascending to prevent deadlocks
+    const sortedReturnItems = [...items].sort((a, b) => {
+      const aOi = a.order_item_id != null ? origByOrderItemIdMap.get(Number(a.order_item_id)) : null;
+      const bOi = b.order_item_id != null ? origByOrderItemIdMap.get(Number(b.order_item_id)) : null;
+      const aInv = Number(aOi?.inventory_id ?? a.inventory_id ?? a.id);
+      const bInv = Number(bOi?.inventory_id ?? b.inventory_id ?? b.id);
+      return aInv - bInv;
+    });
 
     let calculatedReturnTotal = 0;
     let currentReturnQty = 0;
     const validatedReturnItems = [];
     const batchReturnedByItem = new Map();
     const batchReturnedByVariant = new Map();
+    const batchReturnedByOrderItem = new Map();
 
     for (const item of sortedReturnItems) {
-      const itemId = Number(item.id ?? item.inventory_id);
+      const reqOrderItemId = item.order_item_id != null && item.order_item_id !== '' ? Number(item.order_item_id) : null;
+      const matchedByOrderItem = reqOrderItemId !== null && Number.isFinite(reqOrderItemId)
+        ? origByOrderItemIdMap.get(reqOrderItemId)
+        : null;
+      const fallbackItemId = Number(item.inventory_id ?? item.id);
+      const itemId = matchedByOrderItem ? Number(matchedByOrderItem.inventory_id) : fallbackItemId;
       const qty = parsePositiveInt(item.quantity, 'quantity');
       const reqSize = String(item.size || '').trim();
       const reqColor = String(item.color || item.color_name || '').trim();
@@ -1903,19 +1944,31 @@ async function createReturn(body, user, req) {
         ? Array.from(origVariantMap.values()).find((o) => Number(o.inventory_id) === itemId && String(o.size || '').trim().toLowerCase() === reqSize.toLowerCase())
         : null;
       const fallbackOrig = origByItemIdMap.get(itemId);
-      const origItem = exactOrig || sizeOnlyOrig || fallbackOrig;
+      const origItem = matchedByOrderItem || exactOrig || sizeOnlyOrig || fallbackOrig;
       if (!origItem) {
         const err = new Error(`الصنف #${itemId} غير موجود في الفاتورة الأصلية`);
         err.statusCode = 400;
         throw err;
       }
 
-      const useVariantKey = exactOrig ? exactKey : (sizeOnlyOrig ? makeReturnVariantKey(itemId, sizeOnlyOrig.size, sizeOnlyOrig.color) : null);
+      const useVariantKey = matchedByOrderItem
+        ? makeReturnVariantKey(itemId, matchedByOrderItem.size, matchedByOrderItem.color)
+        : (exactOrig ? exactKey : (sizeOnlyOrig ? makeReturnVariantKey(itemId, sizeOnlyOrig.size, sizeOnlyOrig.color) : null));
       const origQty = Number(origItem.quantity || 0);
-      const alreadyReturned = useVariantKey
-        ? ((priorReturnVariantMap.get(useVariantKey) || 0) + (batchReturnedByVariant.get(useVariantKey) || 0))
-        : ((priorReturnByItemMap.get(itemId) || 0) + (batchReturnedByItem.get(itemId) || 0));
-      const remainingReturnable = origQty - alreadyReturned;
+
+      let remainingReturnable;
+      if (matchedByOrderItem) {
+        const lineRemaining = origQty - (batchReturnedByOrderItem.get(reqOrderItemId) || 0);
+        const variantOrigQty = Number(origVariantMap.get(useVariantKey)?.quantity || origQty);
+        const variantAlreadyReturned = (priorReturnVariantMap.get(useVariantKey) || 0) + (batchReturnedByVariant.get(useVariantKey) || 0);
+        const variantRemaining = variantOrigQty - variantAlreadyReturned;
+        remainingReturnable = Math.min(lineRemaining, variantRemaining);
+      } else {
+        const alreadyReturned = useVariantKey
+          ? ((priorReturnVariantMap.get(useVariantKey) || 0) + (batchReturnedByVariant.get(useVariantKey) || 0))
+          : ((priorReturnByItemMap.get(itemId) || 0) + (batchReturnedByItem.get(itemId) || 0));
+        remainingReturnable = origQty - alreadyReturned;
+      }
 
       if (remainingReturnable <= 0) {
         const err = new Error(`الصنف #${itemId} تم إرجاعه بالكامل بالفعل`);
@@ -1927,13 +1980,18 @@ async function createReturn(body, user, req) {
         err.statusCode = 400;
         throw err;
       }
+      if (matchedByOrderItem) {
+        batchReturnedByOrderItem.set(reqOrderItemId, (batchReturnedByOrderItem.get(reqOrderItemId) || 0) + qty);
+      }
       batchReturnedByItem.set(itemId, (batchReturnedByItem.get(itemId) || 0) + qty);
       if (useVariantKey) {
         batchReturnedByVariant.set(useVariantKey, (batchReturnedByVariant.get(useVariantKey) || 0) + qty);
       }
 
       const origPrice = roundCurrency(Number(origItem.price_at_time || 0));
-      const itemLineNet = useVariantKey ? (variantLineNets.get(useVariantKey) || itemLineNets.get(itemId) || 0) : (itemLineNets.get(itemId) || 0);
+      const itemLineNet = matchedByOrderItem
+        ? (orderItemLineNets.get(reqOrderItemId) ?? itemLineNets.get(itemId) ?? 0)
+        : (useVariantKey ? (variantLineNets.get(useVariantKey) || itemLineNets.get(itemId) || 0) : (itemLineNets.get(itemId) || 0));
       const itemInvDiscShare = roundCurrency(itemLineNet * invDiscRatio);
       const itemEffectiveNet = Math.max(0, roundCurrency(itemLineNet - itemInvDiscShare));
       const effectiveUnitPrice = origQty > 0 ? roundCurrency(itemEffectiveNet / origQty) : origPrice;
@@ -1947,8 +2005,8 @@ async function createReturn(body, user, req) {
         name: origItem.name || item.name || null,
         quantity: qty,
         price: effectiveUnitPrice,
-        size: item.size || origItem.size || null,
-        color: (reqColor || origItem.color || null),
+        size: matchedByOrderItem ? (origItem.size || item.size || null) : (item.size || origItem.size || null),
+        color: matchedByOrderItem ? (origItem.color || reqColor || null) : (reqColor || origItem.color || null),
       });
 
       // Lock global inventory and branch stock rows in ascending order
@@ -2074,7 +2132,7 @@ async function listReturns(query = {}, user = null, req = null) {
   const pagination = parsePagination(req || { query }, 50, 200, true);
 
   let selectQuery = `
-    SELECT r.*, o.id as original_order_id, o.branch_invoice_number as original_branch_invoice_number,
+    SELECT r.*, o.id as original_order_id, o.branch_invoice_number as original_branch_invoice_number, o.order_source as original_order_source,
            c.name as customer_name, c.phone as customer_phone, e.name as seller_name, b.name as branch_name,
            b.logo_url as branch_logo_url, b.phone as branch_phone, b.location as branch_location,
            json_agg(json_build_object(
